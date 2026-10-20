@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import platform
 from pathlib import Path
@@ -9,6 +10,10 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
 from . import __version__
+from .aeve_bridge import (
+    aeve_tools_call as aeve_tools_call_impl,
+    aeve_tools_list as aeve_tools_list_impl,
+)
 from .audit import recent, record
 from .executor import run
 from .policy import Policy
@@ -40,6 +45,12 @@ LOCAL_ADDITIVE = ToolAnnotations(
     openWorldHint=False,
 )
 OPEN_WORLD_WRITE = ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=True,
+    idempotentHint=False,
+    openWorldHint=True,
+)
+AEVE_BRIDGE_CALL = ToolAnnotations(
     readOnlyHint=False,
     destructiveHint=True,
     idempotentHint=False,
@@ -142,6 +153,47 @@ def project_git_log(project: str, limit: int = 20) -> dict[str, Any]:
 def recent_audit_log(limit: int = 50) -> list[dict[str, Any]]:
     """Read recent Personal DC audit events with secret-looking fields redacted."""
     return recent(limit)
+
+
+@mcp.tool(annotations=READ_ONLY)
+def aeve_tools_list() -> dict[str, Any]:
+    """First step for an AEVE task: return the exact schemas and safety annotations available now.
+
+    Use only tools in this result. For a task, call aeve.routes.list, match the request to a route,
+    then call aeve.profiles.compose with its primary role and applicable skill conditions. AEVE
+    supplies profile/skill instructions and evidence plumbing; the connected model performs the
+    reasoning. Source, analyzer, and global-memory tools are hidden in the current configuration
+    pending provider-host authentication. Tool visibility or composition is not a behavior pass.
+    """
+    result = aeve_tools_list_impl()
+    record(
+        "aeve.tools.list",
+        "OK" if result.get("status") == "COMPLETE" else "BLOCKED",
+        count=len(result.get("tools", [])) if isinstance(result.get("tools"), list) else 0,
+    )
+    return result
+
+
+@mcp.tool(annotations=AEVE_BRIDGE_CALL)
+async def aeve_tools_call(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Call one exact tool returned by aeve_tools_list for the fixed AEVE project.
+
+    Use aeve.routes.list → aeve.profiles.compose → aeve.task.begin → aeve.project.snapshot, then
+    finish and retain the ledger. Read source only when an appropriate source tool appears in the
+    live catalog. In the current local configuration source and analyzer tools are hidden, so this
+    route cannot establish a source-based review; global memory is hidden too. Do not claim this
+    tool or a profile is a separate AI agent. No shell or arbitrary commands are accepted.
+    """
+    result = await asyncio.to_thread(aeve_tools_call_impl, tool_name, arguments)
+    logged_tool_name = result.get("tool_name")
+    if not isinstance(logged_tool_name, str):
+        logged_tool_name = "<not-invoked>"
+    record(
+        "aeve.tools.call",
+        "OK" if result.get("status") == "COMPLETE" else result.get("status", "ERROR"),
+        tool_name=logged_tool_name,
+    )
+    return result
 
 
 @mcp.tool(annotations=LOCAL_WRITE)

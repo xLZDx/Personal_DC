@@ -54,6 +54,17 @@ For persistent ChatGPT/OpenAI operation, Personal DC runs a stateless Streamable
 
 Secure MCP Tunnel connects to that loopback endpoint and makes an outbound HTTPS connection to OpenAI, so no new inbound public port is exposed.
 
+### AEVE Showcase bridge
+
+Loopback binding limits network reachability but does not authenticate individual local clients.
+The AEVE bridge therefore keeps `aeve.source.read`, `aeve.analyzer.run`, and `aeve.memory.read`
+hidden by default (`allow_source_disclosure=false`, `enable_memory=false`). Do not enable those
+routes until the HTTP or transport boundary proves the caller is an approved provider host. AEVE
+role/skill instructions remain visible through the profile tools because making those contracts
+available to connected model providers is the purpose of this integration; they are treated as
+non-confidential repository instructions. The bridge audit must never record memory or source
+content.
+
 ## Operator rule
 
 Deletion remains a human-controlled operation and is deliberately absent from this initial MCP surface.

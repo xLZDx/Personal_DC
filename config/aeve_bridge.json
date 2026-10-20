@@ -1,0 +1,7 @@
+{
+  "enabled": true,
+  "expected_runtime_file_sha256": "20a0f24cd60dbdacdd013f69416b9beebf0568b4b96cbc64ab6def9b2ee1e0c5",
+  "expected_aeve_source_tree_sha256": "f6fed079a821b403e7cc7c5fa51d919d010e2d206b15a91c485c74f3252bf3fe",
+  "allow_source_disclosure": false,
+  "enable_memory": false
+}
