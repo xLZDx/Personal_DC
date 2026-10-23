@@ -174,3 +174,8 @@ Durable decisions and evidence only. Newest entries at the bottom. Full per-comm
 * **Evidence:** 14 health-check failures and 6 `supervisor_fatal` events on 2026-10-23 in `logs/autostart-20261023.log`; no 429 in any local log, so the ChatGPT 429 comes from the gateway side.
 * **Decision:** `Test-McpHealthSustained` (3 probes, 2 s apart) guards the supervised loop; forced-stop wait raised from 5 s to 15 s. Operator approved this fix on 2026-10-23.
 * **Limits:** effect on the 429 is unproven; the running supervisor keeps old behaviour until the task is restarted; no restart was performed.
+
+## 2026-10-23 -- Production supervisor restarted to load the sustained health probe
+* **Evidence:** operator command "перезапуск" on 2026-10-23. After the restart the supervisor (PID 43360, started 18:05:11, later than the script edit at 18:00:26) logged `backend_ready` and `tunnel_ready`; tunnel `/healthz` live, `/readyz` ready, control-plane `consecutive_failures` 0.
+* **Decision:** the old supervisor (PID 15544) was stopped by PID because `Stop-ScheduledTask` did not stop it. Connection to ChatGPT was down for about two minutes during the restart.
+* **Limits:** whether the ChatGPT HTTP 429 is gone is not verified; it needs a new connection attempt from the operator.
