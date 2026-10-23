@@ -169,3 +169,8 @@ Durable decisions and evidence only. Newest entries at the bottom. Full per-comm
 
 - **Decision:** the uncommitted working-tree changes (AEVE bridge, config, docs, server.py) were committed to `wip-snapshot-2026-10-20`; the clean-merge candidate branch was then merged into it, and local `main` was moved to the same candidate. The server was stopped for the operation and restarted afterwards.
 - **Limits:** nothing was pushed, no tests or checks were run.
+
+## 2026-10-23 -- Supervisor restarts only after 3 consecutive failed health probes
+* **Evidence:** 14 health-check failures and 6 `supervisor_fatal` events on 2026-10-23 in `logs/autostart-20261023.log`; no 429 in any local log, so the ChatGPT 429 comes from the gateway side.
+* **Decision:** `Test-McpHealthSustained` (3 probes, 2 s apart) guards the supervised loop; forced-stop wait raised from 5 s to 15 s. Operator approved this fix on 2026-10-23.
+* **Limits:** effect on the 429 is unproven; the running supervisor keeps old behaviour until the task is restarted; no restart was performed.

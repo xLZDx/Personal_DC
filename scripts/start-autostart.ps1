@@ -155,6 +155,15 @@ function Test-McpHealth {
     return $false
 }
 
+function Test-McpHealthSustained {
+    # A single slow probe must not trigger a restart that drops live connections.
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        if (Test-McpHealth) { return $true }
+        if ($attempt -lt 3) { Start-Sleep -Seconds 2 }
+    }
+    return $false
+}
+
 function Test-TunnelReady {
     try {
         $health = Invoke-WebRequest -UseBasicParsing -Uri ($TunnelHealthBase + "/healthz") -TimeoutSec 3
@@ -172,7 +181,7 @@ function Stop-OwnedProcess($Process, [string]$Name) {
         $Process.Refresh()
         if (-not $Process.HasExited) {
             Stop-Process -Id $Process.Id -Force -ErrorAction Stop
-            $exited = $Process.WaitForExit(5000)
+            $exited = $Process.WaitForExit(15000)
             $Process.Refresh()
             if (-not $exited -or -not $Process.HasExited) {
                 try { Write-Event "ERROR" "owned_process_stop_timeout" @{ name = $Name; pid = $Process.Id } } catch { }
@@ -309,7 +318,7 @@ try {
                 $Tunnel.Refresh()
                 if ($Backend.HasExited) { throw "Personal DC backend exited with code $($Backend.ExitCode)." }
                 if ($Tunnel.HasExited) { throw "Secure MCP Tunnel exited with code $($Tunnel.ExitCode)." }
-                if (-not (Test-McpHealth)) { throw "Personal DC MCP health check failed." }
+                if (-not (Test-McpHealthSustained)) { throw "Personal DC MCP health check failed." }
                 if (-not (Test-TunnelReady)) { throw "Secure MCP Tunnel health or readiness check failed." }
                 if (((Get-Date) - $healthySince).TotalMinutes -ge 5) {
                     $FailureCount = 0
