@@ -249,6 +249,7 @@ try {
         $ownedProcessesStopped = $true
         $Backend = $null
         $Tunnel = $null
+        $LegacyTunnel = $null
         $env:CONTROL_PLANE_API_KEY = $null
         try {
             Write-Event "INFO" "backend_starting" @{ port = 18765; python = $Python }
@@ -288,6 +289,20 @@ try {
             $TunnelOut = Get-PersonalDCLogPath -Directory $LogDirectory -Stream "tunnel.stdout" -TimestampUtc ([DateTime]::UtcNow)
             $TunnelErr = Get-PersonalDCLogPath -Directory $LogDirectory -Stream "tunnel.stderr" -TimestampUtc ([DateTime]::UtcNow)
             $Tunnel = Start-ManagedProcess $Client @("run", "--profile", "personal-dc") $Repo $TunnelOut $TunnelErr
+            # The ChatGPT app "DC_MCP" is bound to a second tunnel (tunnel_6ac6060b..., created 2026-10-07). With no
+            # client attached OpenAI answers HTTP 429 for it. Serve it from the same backend; best effort only,
+            # a failure here never takes the main tunnel down. Profile: %APPDATA%/tunnel-client/dc-mcp-legacy.yaml.
+            if (Test-Path -LiteralPath (Join-Path $env:APPDATA "tunnel-client\dc-mcp-legacy.yaml") -PathType Leaf) {
+                try {
+                    $LegacyOut = Join-Path $LogDirectory "tunnel-dc-mcp.stdout.log"
+                    $LegacyErr = Join-Path $LogDirectory "tunnel-dc-mcp.stderr.log"
+                    $LegacyTunnel = Start-ManagedProcess $Client @("run", "--profile", "dc-mcp-legacy") $Repo $LegacyOut $LegacyErr
+                    Write-Event "INFO" "legacy_tunnel_starting" @{ profile = "dc-mcp-legacy"; health_port = 18082 }
+                }
+                catch {
+                    Write-Event "WARN" "legacy_tunnel_start_failed" @{ error = (Redact-Message $_.Exception.Message) }
+                }
+            }
             $env:CONTROL_PLANE_API_KEY = $null
 
             $tunnelDeadline = (Get-Date).AddSeconds(180)
@@ -323,6 +338,13 @@ try {
                 $Tunnel.Refresh()
                 if ($Backend.HasExited) { throw "Personal DC backend exited with code $($Backend.ExitCode)." }
                 if ($Tunnel.HasExited) { throw "Secure MCP Tunnel exited with code $($Tunnel.ExitCode)." }
+                if ($LegacyTunnel) {
+                    $LegacyTunnel.Refresh()
+                    if ($LegacyTunnel.HasExited) {
+                        Write-Event "WARN" "legacy_tunnel_exited" @{ exit_code = $LegacyTunnel.ExitCode }
+                        $LegacyTunnel = $null
+                    }
+                }
                 if (-not (Test-McpHealthSustained)) { throw "Personal DC MCP health check failed." }
                 if (-not (Test-TunnelReady)) { throw "Secure MCP Tunnel health or readiness check failed." }
                 if (((Get-Date) - $healthySince).TotalMinutes -ge 5) {
@@ -338,6 +360,7 @@ try {
         }
         finally {
             $env:CONTROL_PLANE_API_KEY = $null
+            if ($LegacyTunnel) { [void](Stop-OwnedProcess $LegacyTunnel "tunnel-client-dc-mcp"); $LegacyTunnel = $null }
             if (Stop-OwnedProcess $Tunnel "tunnel-client") { $Tunnel = $null }
             else { $ownedProcessesStopped = $false }
             if (Stop-OwnedProcess $Backend "personal-dc-backend") { $Backend = $null }
