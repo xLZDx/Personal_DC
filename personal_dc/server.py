@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import functools
+import inspect
 import os
 import re
 import platform
@@ -16,7 +18,7 @@ from .aeve_bridge import (
     aeve_tools_list as aeve_tools_list_impl,
 )
 from .audit import recent, record
-from .executor import run
+from .executor import check_remote_path, run, run_scp, run_ssh
 from .policy import Policy
 from .projects import describe_projects, project_path
 
@@ -59,12 +61,34 @@ AEVE_BRIDGE_CALL = ToolAnnotations(
 )
 
 
+def _tool(annotations: ToolAnnotations):
+    """Register an MCP tool. Sync tools run in a worker thread.
+
+    FastMCP calls a sync tool inline on the event loop, so one slow git/ssh/file call froze the health probe;
+    the supervisor then restarted the backend AND the tunnel and every client saw errors (rate-limited retries).
+    The returned function stays the plain sync one so direct callers and tests are unchanged.
+    """
+    def decorate(fn):
+        if inspect.iscoroutinefunction(fn):
+            mcp.tool(annotations=annotations)(fn)
+            return fn
+
+        @functools.wraps(fn)
+        async def threaded(*args, **kwargs):
+            return await asyncio.to_thread(fn, *args, **kwargs)
+
+        mcp.tool(annotations=annotations)(threaded)
+        return fn
+
+    return decorate
+
+
 def _bounded(value: str, limit: int, maximum: int = 100000) -> str:
     safe_limit = max(100, min(int(limit), maximum))
     return value[:safe_limit]
 
 
-@mcp.tool(annotations=READ_ONLY)
+@_tool(READ_ONLY)
 def health() -> dict[str, Any]:
     """Return Personal DC health and version information."""
     return {
@@ -77,13 +101,13 @@ def health() -> dict[str, Any]:
     }
 
 
-@mcp.tool(annotations=READ_ONLY)
+@_tool(READ_ONLY)
 def list_projects() -> list[dict[str, Any]]:
     """List configured project aliases and whether each project exists."""
     return describe_projects()
 
 
-@mcp.tool(annotations=READ_ONLY)
+@_tool(READ_ONLY)
 def list_directory(path: str, limit: int = 250) -> list[dict[str, Any]]:
     """List a directory inside allowed roots. Protected paths are rejected."""
     policy = Policy()
@@ -114,7 +138,7 @@ def list_directory(path: str, limit: int = 250) -> list[dict[str, Any]]:
     return result
 
 
-@mcp.tool(annotations=READ_ONLY)
+@_tool(READ_ONLY)
 def read_text_file(path: str, max_chars: int = 30000) -> dict[str, Any]:
     """Read a UTF-8 text file inside allowed roots with a bounded response."""
     safe = Policy().resolve_path(path)
@@ -128,13 +152,13 @@ def read_text_file(path: str, max_chars: int = 30000) -> dict[str, Any]:
     return {"path": str(safe), "content": content, "truncated": len(content) < len(data)}
 
 
-@mcp.tool(annotations=READ_ONLY)
+@_tool(READ_ONLY)
 def project_git_status(project: str) -> dict[str, Any]:
     """Return git status for a configured project alias or allowed path."""
     return run("git", ["status", "--short", "--branch"], project_path(project), 30)
 
 
-@mcp.tool(annotations=READ_ONLY)
+@_tool(READ_ONLY)
 def project_git_diff(project: str, staged: bool = False, max_chars: int = 40000) -> dict[str, Any]:
     """Return a bounded git diff for a configured project."""
     args = ["diff", "--cached"] if staged else ["diff"]
@@ -144,7 +168,7 @@ def project_git_diff(project: str, staged: bool = False, max_chars: int = 40000)
     return result
 
 
-@mcp.tool(annotations=READ_ONLY)
+@_tool(READ_ONLY)
 def project_git_log(project: str, limit: int = 20) -> dict[str, Any]:
     """Return recent git history for a configured project."""
     count = max(1, min(int(limit), 100))
@@ -156,13 +180,13 @@ def project_git_log(project: str, limit: int = 20) -> dict[str, Any]:
     )
 
 
-@mcp.tool(annotations=READ_ONLY)
+@_tool(READ_ONLY)
 def recent_audit_log(limit: int = 50) -> list[dict[str, Any]]:
     """Read recent Personal DC audit events with secret-looking fields redacted."""
     return recent(limit)
 
 
-@mcp.tool(annotations=READ_ONLY)
+@_tool(READ_ONLY)
 def aeve_tools_list() -> dict[str, Any]:
     """First step for an AEVE task: return the exact schemas and safety annotations available now.
 
@@ -181,7 +205,7 @@ def aeve_tools_list() -> dict[str, Any]:
     return result
 
 
-@mcp.tool(annotations=AEVE_BRIDGE_CALL)
+@_tool(AEVE_BRIDGE_CALL)
 async def aeve_tools_call(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     """Call one exact tool returned by aeve_tools_list for the fixed AEVE project.
 
@@ -203,7 +227,7 @@ async def aeve_tools_call(tool_name: str, arguments: dict[str, Any]) -> dict[str
     return result
 
 
-@mcp.tool(annotations=LOCAL_WRITE)
+@_tool(LOCAL_WRITE)
 def write_text_file(path: str, content: str, overwrite: bool = False) -> dict[str, Any]:
     """Create a text file, or replace one only when overwrite=true."""
     safe = Policy().resolve_path(path, write=True)
@@ -215,7 +239,7 @@ def write_text_file(path: str, content: str, overwrite: bool = False) -> dict[st
     return {"ok": True, "path": str(safe), "chars": len(content)}
 
 
-@mcp.tool(annotations=LOCAL_WRITE)
+@_tool(LOCAL_WRITE)
 def replace_text(path: str, old: str, new: str, expected_replacements: int = 1) -> dict[str, Any]:
     """Replace exact text in a UTF-8 file, only when the expected match count agrees."""
     if not old:
@@ -236,7 +260,7 @@ def replace_text(path: str, old: str, new: str, expected_replacements: int = 1) 
     return {"ok": True, "path": str(safe), "replacements": actual}
 
 
-@mcp.tool(annotations=LOCAL_ADDITIVE)
+@_tool(LOCAL_ADDITIVE)
 def create_directory(path: str) -> dict[str, Any]:
     """Create a directory inside allowed roots. Existing directories remain intact."""
     safe = Policy().resolve_path(path, write=True)
@@ -245,7 +269,7 @@ def create_directory(path: str) -> dict[str, Any]:
     return {"ok": True, "path": str(safe)}
 
 
-@mcp.tool(annotations=LOCAL_ADDITIVE)
+@_tool(LOCAL_ADDITIVE)
 def git_create_branch(project: str, branch: str) -> dict[str, Any]:
     """Create and switch to a new git branch. No branch is deleted."""
     if not branch or any(ch in branch for ch in (" ", "..", "~", "^", ":", "?", "*", "[", "\\")):
@@ -253,7 +277,7 @@ def git_create_branch(project: str, branch: str) -> dict[str, Any]:
     return run("git", ["switch", "-c", branch], project_path(project), 30)
 
 
-@mcp.tool(annotations=LOCAL_ADDITIVE)
+@_tool(LOCAL_ADDITIVE)
 def git_stage_paths(project: str, paths: list[str]) -> dict[str, Any]:
     """Stage selected files inside a configured git project."""
     if not paths or len(paths) > 200:
@@ -272,7 +296,7 @@ def git_stage_paths(project: str, paths: list[str]) -> dict[str, Any]:
     return run("git", ["add", "--", *relative_paths], cwd, 60)
 
 
-@mcp.tool(annotations=LOCAL_ADDITIVE)
+@_tool(LOCAL_ADDITIVE)
 def git_commit(project: str, message: str) -> dict[str, Any]:
     """Commit changes that are already staged by the user or another approved workflow."""
     if not message.strip():
@@ -280,7 +304,7 @@ def git_commit(project: str, message: str) -> dict[str, Any]:
     return run("git", ["commit", "-m", message], project_path(project), 120)
 
 
-@mcp.tool(annotations=OPEN_WORLD_WRITE)
+@_tool(OPEN_WORLD_WRITE)
 def git_push(project: str, remote: str = "origin", branch: str = "HEAD") -> dict[str, Any]:
     """Perform a normal git push. This tool does not expose force options."""
     cwd = project_path(project)
@@ -296,15 +320,69 @@ def git_push(project: str, remote: str = "origin", branch: str = "HEAD") -> dict
     return run("git", ["push", remote, branch], cwd, 300)
 
 
-@mcp.tool(annotations=LOCAL_WRITE)
+@_tool(LOCAL_WRITE)
 def run_project_tests(project: str, runner: str = "pytest", timeout: int = 600) -> dict[str, Any]:
-    """Run a bounded predefined test command in a configured project."""
+    """Run a bounded predefined test command in a configured project.
+
+    The pytest runner is disabled in the production backend (operator 2026-10-28): the suite ran inside this
+    process on a worker that blocked the health probe, the supervisor killed the backend, and the suite's own
+    test server (which inherits PERSONAL_DC_TRANSPORT/PORT) then took port 18765 and kept it, so the backend
+    could no longer bind and the tunnel flapped for the rest of the day (see core/LESSONS_LOG.md).
+    """
     cwd = project_path(project)
     if runner == "pytest":
-        return run("python", ["-m", "pytest", "-q"], cwd, timeout)
+        raise ValueError(
+            "pytest is disabled in the production backend: running the suite here blocks the MCP health probe "
+            "and leaves a test server on the production port. Run tests outside this process."
+        )
     if runner == "npm_test":
         return run("npm.cmd", ["test"], cwd, timeout)
     raise ValueError("runner must be 'pytest' or 'npm_test'")
+
+
+@_tool(READ_ONLY)
+def ssh_hosts_list() -> list[dict[str, Any]]:
+    """List the SSH host aliases this gateway may reach (alias, host, user, port). Keys are never returned."""
+    policy = Policy()
+    return [
+        {"alias": alias, "host": e.get("host"), "user": e.get("user"), "port": int(e.get("port", 22))}
+        for alias, e in sorted(policy.ssh_hosts.items())
+    ]
+
+
+@_tool(OPEN_WORLD_WRITE)
+def ssh_run(host: str, command: str, timeout: int = 120) -> dict[str, Any]:
+    """Run one command on an allowlisted SSH host (see ssh_hosts_list).
+
+    Key authentication only, no prompts, no port forwarding, strict host-key checking. Destructive commands
+    (rm, dd, mkfs, shutdown/reboot, docker prune/rm, git clean/reset --hard, DROP/TRUNCATE) are refused.
+    """
+    return run_ssh(host, command, timeout)
+
+
+@_tool(OPEN_WORLD_WRITE)
+def ssh_upload(host: str, local_path: str, remote_path: str, overwrite: bool = False, timeout: int = 600) -> dict[str, Any]:
+    """Copy one local file (inside the allowed roots) to an allowlisted SSH host with scp."""
+    policy = Policy()
+    local = policy.resolve_path(local_path)
+    if not local.is_file():
+        raise ValueError("local_path must be an existing file.")
+    check_remote_path(remote_path)
+    if not overwrite:
+        probe = run_ssh(host, f"test ! -e {remote_path}", 30)
+        if probe.get("exit_code") != 0:
+            raise ValueError("Remote path already exists or cannot be checked; pass overwrite=true to replace it.")
+    return run_scp(host, local, remote_path, upload=True, timeout=timeout)
+
+
+@_tool(OPEN_WORLD_WRITE)
+def ssh_download(host: str, remote_path: str, local_path: str, overwrite: bool = False, timeout: int = 600) -> dict[str, Any]:
+    """Copy one file from an allowlisted SSH host into the allowed local roots with scp."""
+    policy = Policy()
+    local = policy.resolve_path(local_path, write=True)
+    if local.exists() and not overwrite:
+        raise ValueError("local_path already exists; pass overwrite=true to replace it.")
+    return run_scp(host, local, remote_path, upload=False, timeout=timeout)
 
 
 def main() -> None:

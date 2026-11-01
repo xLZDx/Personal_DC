@@ -55,6 +55,10 @@ class Policy:
             re.compile(str(x), re.IGNORECASE)
             for x in cfg.get("blocked_command_patterns", [])
         ]
+        self.ssh_hosts = {str(k): dict(v) for k, v in (cfg.get("ssh_hosts") or {}).items()}
+        self.ssh_blocked_patterns = [
+            re.compile(str(x), re.IGNORECASE) for x in cfg.get("ssh_blocked_command_patterns", [])
+        ]
         # The gateway's own control files are never writable through the model-facing file tools.
         base = home()
         self.write_protected = [(base / "config").resolve(strict=False), (base / "logs").resolve(strict=False)]
@@ -86,6 +90,32 @@ class Policy:
         if write and any(self._inside(path, root) for root in self.write_protected):
             raise PolicyError("GATEWAY_CONTROL_PATH_PROTECTED")
         return path
+
+    def ssh_target(self, alias: str) -> dict:
+        """Return the configured SSH target for an alias. Only aliases in policy.json `ssh_hosts` are reachable."""
+        entry = self.ssh_hosts.get(str(alias))
+        if entry is None:
+            raise PolicyError(f"SSH host alias is not allowlisted: {alias}")
+        host, user = str(entry.get("host", "")), str(entry.get("user", ""))
+        if not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", host) or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user):
+            raise PolicyError("SSH host entry is malformed")
+        port = int(entry.get("port", 22))
+        if not 1 <= port <= 65535:
+            raise PolicyError("SSH host entry is malformed")
+        key = Path(str(entry.get("key", ""))).expanduser()
+        if not key.is_file():
+            raise PolicyError(f"SSH key for alias {alias} is not available on this machine")
+        return {"host": host, "user": user, "port": port, "key": str(key)}
+
+    def validate_remote_command(self, command: str) -> str:
+        """Best-effort denylist of destructive remote commands. The key's own privileges stay the real boundary."""
+        text = str(command)
+        if not text.strip() or len(text) > 8000 or "\x00" in text:
+            raise PolicyError("Remote command is empty, too long or contains a NUL byte")
+        for pattern in self.ssh_blocked_patterns:
+            if pattern.search(text):
+                raise PolicyError(f"Remote command blocked by policy: {pattern.pattern}")
+        return text
 
     def validate_command(self, executable: str, args: Iterable[str]) -> tuple[str, list[str]]:
         exe_name = Path(executable).name.casefold()

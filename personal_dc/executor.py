@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -20,6 +21,82 @@ def _child_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items()
             if not k.upper().startswith(("PDC_", "CONTROL_PLANE_", "OPENAI_"))
             and not any(m in k.upper() for m in _SECRET_ENV_MARKERS)}
+
+
+_SSH_OPTIONS = (
+    "-o", "BatchMode=yes",              # never prompt: a prompt would hang until the timeout
+    "-o", "IdentitiesOnly=yes",         # offer only the configured key (the wrong key may be tried first otherwise)
+    "-o", "StrictHostKeyChecking=yes",  # unknown or changed host keys are refused, never auto-accepted
+    "-o", "ConnectTimeout=15",
+    "-o", "ClearAllForwardings=yes",    # no port/agent/X11 tunnels through the model-facing tool
+    "-o", "PermitLocalCommand=no",
+    "-o", "ServerAliveInterval=15",
+)
+_REMOTE_PATH = re.compile(r"[A-Za-z0-9._/~@:+=,-]{1,500}")
+
+
+def _run_ssh_family(argv: list[str], timeout: int, record_args: dict[str, Any]) -> dict[str, Any]:
+    timeout = max(1, min(int(timeout), 1800))
+    started = time.monotonic()
+    record("ssh", "START", timeout=timeout, **record_args)
+    try:
+        proc = subprocess.run(
+            argv,
+            env=_child_env(),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+            shell=False,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        record("ssh", "OK" if proc.returncode == 0 else "ERROR", exit_code=proc.returncode, **record_args)
+        return {
+            "exit_code": proc.returncode,
+            "stdout": proc.stdout[-MAX_CAPTURE:],
+            "stderr": proc.stderr[-MAX_CAPTURE:],
+            "duration_s": round(time.monotonic() - started, 3),
+        }
+    except subprocess.TimeoutExpired as exc:
+        record("ssh", "TIMEOUT", timeout=timeout, **record_args)
+        return {
+            "exit_code": None,
+            "stdout": (exc.stdout or "")[-MAX_CAPTURE:] if isinstance(exc.stdout, str) else "",
+            "stderr": (exc.stderr or "")[-MAX_CAPTURE:] if isinstance(exc.stderr, str) else "",
+            "duration_s": round(time.monotonic() - started, 3),
+            "timeout": True,
+        }
+
+
+def check_remote_path(remote_path: str) -> str:
+    if not _REMOTE_PATH.fullmatch(remote_path) or remote_path.startswith("-") or ".." in remote_path.split("/"):
+        raise ValueError("Invalid remote path.")
+    return remote_path
+
+
+def run_ssh(alias: str, command: str, timeout: int = 120) -> dict[str, Any]:
+    """Run one remote command on an allowlisted host. Host, key and options come only from policy.json."""
+    policy = Policy()
+    target = policy.ssh_target(alias)
+    remote = policy.validate_remote_command(command)
+    argv = [
+        "ssh", "-i", target["key"], "-p", str(target["port"]), *_SSH_OPTIONS,
+        f"{target['user']}@{target['host']}", remote,
+    ]
+    return _run_ssh_family(argv, timeout, {"alias": alias, "command": remote})
+
+
+def run_scp(alias: str, local: Path, remote_path: str, upload: bool = True, timeout: int = 600) -> dict[str, Any]:
+    """Copy one file to (upload) or from (download) an allowlisted host. `local` must already be policy-resolved."""
+    policy = Policy()
+    target = policy.ssh_target(alias)
+    check_remote_path(remote_path)
+    remote = f"{target['user']}@{target['host']}:{remote_path}"
+    pair = [str(local), remote] if upload else [remote, str(local)]
+    argv = ["scp", "-i", target["key"], "-P", str(target["port"]), *_SSH_OPTIONS, "--", *pair]
+    return _run_ssh_family(argv, timeout, {"alias": alias, "direction": "upload" if upload else "download",
+                                           "local": str(local), "remote": remote_path})
 
 
 def run(executable: str, args: list[str], cwd: str | Path, timeout: int = 120) -> dict[str, Any]:

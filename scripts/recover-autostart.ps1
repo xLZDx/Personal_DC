@@ -1,6 +1,7 @@
 param()
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"   # progress rendering needs a console buffer; headless conhost has none (0xE9)
 $TaskName = "Personal_DC_V2_Tunnel"
 $LogDirectory = Join-Path (Split-Path -Parent $PSScriptRoot) "logs"
 . (Join-Path $PSScriptRoot "PersonalDCLogRetention.ps1")
