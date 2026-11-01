@@ -38,3 +38,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts:** the 2026-10-23 entry blamed the 429 on gateway-side effects of local flapping and never identified which tunnel returned it. The operator's tunnel list on 2026-11-01 showed a second Personal DC tunnel (`DC_MCP`, tunnel_6ac6060b...) that no local profile served.
 - **Root cause:** the consolidation on 2026-10-20 kept one tunnel profile (`personal-dc` -> `DC_MCP2`); the older ChatGPT app still pointed at the unserved tunnel. Layer that missed it: author (I inferred the cause from local logs for several rounds instead of asking for the ChatGPT-side tunnel/app list).
 - **Rule for next time:** for a 429/unreachable report, first map each ChatGPT app to its tunnel id and check a local client exists for every tunnel id; ask for the tunnel list screenshot at once.
+
+## 2026-11-01 -- Built a second tunnel before confirming the operator wanted the old app
+- **Kind:** SHORTCOMING
+- **Facts:** I attached a client to tunnel DC_MCP and committed it (00b090b); the operator then said they had already deleted that app and only use DC_MCP2.
+- **Root cause:** I treated "fix the 429" as "make every listed tunnel work" instead of asking which ChatGPT app the operator actually uses. Layer that missed it: author.
+- **Rule for next time:** when several apps/tunnels exist, confirm which one is in use before building anything for the others.
