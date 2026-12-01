@@ -18,6 +18,7 @@ from .classify import classify_argv, classify_shell, trusted_tool
 from .gate import GATE, Cancelled, TreeUnverified, current_op, file_sha256, gated
 from .scope import fs_path, mentions_protected_state
 from . import proc as proc_mod
+from . import unresolved
 from .proc import child_env
 
 from dc_v2.winops import command_tools, procs
@@ -168,7 +169,15 @@ def _stop_verified(managed: Any, reason: str) -> dict[str, Any]:
     PM-S1-18-R5: the recorded identities (in-memory AND durable) are snapshotted before the legacy stop, and
     the final verification probes the union of that snapshot and the re-read durable record, so a stop that
     drops or rewrites an identity cannot hide a survivor; an unreadable durable record is never a success."""
+    mid = managed.meta.get("id")
     snapshot = _union(_identities(managed.meta), _identities(_reread_meta(managed)))
+    # PM-S1-18-R6: identities go into the extension-owned durable registry BEFORE the legacy stop (which may
+    # drop an unqueryable orphan from dc_v2's metadata) and leave it only when the probe proves them gone.
+    reg_error: str | None = None
+    try:
+        snapshot = _union(snapshot, unresolved.add(mid, snapshot))
+    except unresolved.RegistryError as exc:
+        reg_error = str(exc)
     res = stop_managed(managed, reason)
     if res.get("status") == "STOP_INCOMPLETE":
         return res
@@ -185,9 +194,32 @@ def _stop_verified(managed: Any, reason: str) -> dict[str, Any]:
     if durable is None:
         return {**res, "status": "STOP_INCOMPLETE", "stop_incomplete": "METADATA_UNREADABLE"}
     problem = _tree_problem(durable) or _identities_problem(ids)
+    if problem is None:
+        problem = reg_error or _registry_problem(mid)  # the registry may hold more than the records list
     if problem is not None:
+        with contextlib.suppress(unresolved.RegistryError):
+            _settle(mid, ids)  # keep unresolved ones registered, drop the proven-gone ones
         return {**res, "status": "STOP_INCOMPLETE", "stop_incomplete": problem}
     return {**res, "status": "ALREADY_EXITED" if res.get("already_ended") else "STOPPED"}
+
+
+def _settle(mid: Any, ids: list[tuple[int, int, str | None, bool]]) -> None:
+    """Remove from the registry exactly the identities the probe proves exited / identity_changed."""
+    unresolved.remove(mid, [(p, c) for p, c, _e, _r in ids if _probe(p, c) in _GONE])
+
+
+def _registry_problem(mid: Any) -> str | None:
+    """PM-S1-18-R6: why the registered identities of ``mid`` are not all proven gone, or None. Proven-gone
+    ones are dropped (and an emptied id disappears); an unreadable or unwritable registry is unverifiable."""
+    try:
+        rows = unresolved.entries(mid)
+        if not rows:
+            return None
+        problem = _identities_problem(rows)
+        _settle(mid, rows)
+        return problem
+    except unresolved.RegistryError as exc:
+        return str(exc)
 
 
 def _reread_meta(managed: Any) -> dict[str, Any] | None:
@@ -321,6 +353,8 @@ def command_start(shell: str = "exec", argv: list[str] | None = None, command: s
     managed = _start(shell, command, argv, cwd, timeout_s)
     if isinstance(managed, dict):
         return managed
+    with contextlib.suppress(unresolved.RegistryError):  # best effort; _stop_verified registers again (fail closed)
+        unresolved.add(managed.meta.get("id"), _identities(managed.meta))
     op = current_op()
     if op is not None:
         GATE.adopt_background(op, managed.meta["id"],
@@ -372,7 +406,7 @@ def _background_done(managed: Any) -> Any:
     state = managed.meta["state"]
     if state not in TERMINAL:
         return False
-    problem = _tree_problem(managed.meta)
+    problem = _tree_problem(managed.meta) or _registry_problem(managed.meta.get("id"))
     if problem:
         raise TreeUnverified(f"TERMINATION_UNVERIFIED:{problem}")
     if state == "stopped":  # command_cancel or a stop by the owner
@@ -570,6 +604,11 @@ def reconcile_orphans() -> dict[str, Any]:
 
     stopped: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
+    try:  # PM-S1-18-R6: registered identities first, even when dc_v2 no longer lists them or the record is gone
+        _reconcile_registry(stopped, failed)
+    except Exception as exc:
+        failed.append({"record": "unresolved-procs.json", "status": "UNVERIFIABLE",
+                       "error": f"REGISTRY_FAILED:{type(exc).__name__}"})
     try:
         process_tools.ensure_recovered()
         with process_tools._REG_LOCK:
@@ -605,6 +644,29 @@ def reconcile_orphans() -> dict[str, Any]:
         failed.append({"error": f"INVENTORY_FAILED:{type(exc).__name__}: {exc}"[:300]})
     GATE._audit_safe("reconcile", "FAILED" if failed else "OK", stopped=stopped, failed=failed)
     return {"stopped": stopped, "failed": failed}
+
+
+def _reconcile_registry(stopped: list[dict[str, Any]], failed: list[dict[str, Any]]) -> None:
+    """Terminate by identity every registered identity not proven gone, re-probe, and drop the proven ones.
+    Unresolved ones (id and pid only) and a corrupt registry go to ``failed`` (startup is refused)."""
+    try:
+        data = unresolved.snapshot()
+    except unresolved.RegistryError as exc:
+        failed.append({"record": "unresolved-procs.json", "status": "UNVERIFIABLE", "error": str(exc)})
+        return
+    for mid, rows in data.items():
+        try:
+            if any(_probe(p, c) not in _GONE for p, c, _e, _r in rows):
+                _terminate_identities(_union(rows))
+            left = [r for r in rows if _probe(r[0], r[1]) not in _GONE]
+            unresolved.remove(mid, [(p, c) for p, c, _e, _r in rows if (p, c, _e, _r) not in left])
+        except Exception as exc:
+            failed.append({"id": mid, "status": "UNVERIFIABLE", "error": type(exc).__name__})
+            continue
+        if left:
+            failed.extend({"id": mid, "pid": r[0], "status": "STOP_INCOMPLETE"} for r in left)
+        else:
+            stopped.append({"id": mid, "status": "REGISTRY_RESOLVED"})
 
 
 def _reconcile_store(skip_ids: set[Any], stopped: list[dict[str, Any]], failed: list[dict[str, Any]]) -> None:

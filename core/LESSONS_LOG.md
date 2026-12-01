@@ -176,3 +176,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: findings per round 27, 16, 11, 6, 4; most late findings were incomplete coverage of an accepted mechanism (a reservation not held over every staging write, a probe not shared by every caller, a fallback that bypassed a new check), not new ideas.
 - **Root cause**: each fix was verified against its reported scenario; the new mechanism was not applied by a systematic sweep over every call site that creates a temp file, probes a process or reads durable state. Layer that caught it: GPT-PM fix checks.
 - Rule next time: when a fix introduces a shared primitive (reservation, probe, durable read), grep every call site of the old pattern in the same batch and list them in the disposition; a fallback to in-memory state is never evidence for a durability check.
+
+## 2026-12-02 -- Evidence kept in a store owned by the code under supervision gets erased by that code
+- **Kind**: SHORTCOMING
+- **Facts**: the round-5 fix kept the process identities for the final check in a per-call snapshot; the legacy stop removed an unverifiable orphan from the very records the snapshot was built from, so the second attempt had nothing to verify (found by GPT-PM round 6, not by our tests, which covered only the first attempt).
+- **Root cause**: the unresolved-identity evidence lived in the legacy component's data. Layer that caught it: GPT-PM fix check.
+- Rule next time: evidence that a supervised component may erase belongs in a store owned by the supervisor; a test for "retry after failure" must run the second attempt after the failing component has already mutated its records.
