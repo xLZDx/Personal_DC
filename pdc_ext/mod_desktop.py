@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from . import state_root
-from .classify import classify_argv
+from .classify import _sys32, classify_argv
 from .gate import checkpoint, gated
 from .scope import ensure_dir, fs_path
 
@@ -30,8 +30,14 @@ PROTECTED_PROCESSES = {"consent.exe", "credentialuibroker.exe", "logonui.exe", "
 PROTECTED_TITLE = re.compile(r"(?i)personal dc control center|user account control|windows security|"
                              r"credential|password|passphrase|sign in|log ?in|контроль учетных|пароль")
 DEFAULT_DIR = r"D:\Temp\pdc_ext\captures"
-SAFE_APPS = {"notepad": "notepad.exe", "calc": "calc.exe", "mspaint": "mspaint.exe", "charmap": "charmap.exe",
-             "snippingtool": "SnippingTool.exe"}
+# Absolute System32 paths: a bare name would be searched in the cwd and PATH first.
+SAFE_APPS = {k: str(_sys32() / v) for k, v in {
+    "notepad": "notepad.exe", "calc": "calc.exe", "mspaint": "mspaint.exe", "charmap": "charmap.exe",
+    "snippingtool": "SnippingTool.exe"}.items()}
+# Input into these windows would be command execution outside the Terminal module's mediation.
+SHELL_PROCESSES = {"cmd.exe", "powershell.exe", "pwsh.exe", "conhost.exe", "windowsterminal.exe",
+                   "openconsole.exe", "wsl.exe", "bash.exe", "mintty.exe", "powershell_ise.exe", "wslhost.exe"}
+RUN_DIALOG_TITLES = {"run", "выполнить"}
 
 
 def _tray_pid() -> int | None:
@@ -72,20 +78,34 @@ def _protected(info: dict[str, Any]) -> str | None:
     return None
 
 
+def _input_refused(info: dict[str, Any]) -> str | None:
+    """Protected windows plus shells/terminals and the Run dialog: no input, no activation."""
+    reason = _protected(info)
+    if reason:
+        return reason
+    if info["process"] in SHELL_PROCESSES:
+        return "SHELL_WINDOW"
+    if info.get("class") == "#32770" and (info["title"] or "").strip().casefold() in RUN_DIALOG_TITLES:
+        return "RUN_DIALOG"
+    if info.get("class") in ("ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS"):
+        return "SHELL_WINDOW"
+    return None
+
+
 def _guard_foreground(point: tuple[int, int] | None = None) -> None:
     import win32gui
 
     checkpoint()
     fg = win32gui.GetForegroundWindow()
     if fg:
-        reason = _protected(_describe(fg))
+        reason = _input_refused(_describe(fg))
         if reason:
             raise PermissionError(f"INPUT_REFUSED:{reason}")
     if point is not None:
         hwnd = win32gui.WindowFromPoint(point)
         if hwnd:
             root = win32gui.GetAncestor(hwnd, 2)  # GA_ROOT
-            reason = _protected(_describe(root or hwnd))
+            reason = _input_refused(_describe(root or hwnd))
             if reason:
                 raise PermissionError(f"INPUT_REFUSED:{reason}")
 
@@ -105,6 +125,8 @@ def desktop_screenshot(monitor: int = -1, local_path: str = "") -> dict[str, Any
         img = ImageGrab.grab(bbox=monitors[monitor], all_screens=True)
     if local_path:
         target = fs_path(local_path, write=True)
+        if target.exists():
+            raise FileExistsError("DESTINATION_EXISTS")
     else:
         target = ensure_dir(fs_path(DEFAULT_DIR, write=True)) / f"desktop_{datetime.now():%Y%m%d-%H%M%S}.png"
     img.save(target, "PNG")
@@ -139,7 +161,7 @@ def desktop_window_activate(hwnd: int) -> dict[str, Any]:
     import win32gui
 
     info = _describe(int(hwnd))
-    reason = _protected(info)
+    reason = _input_refused(info)
     if reason:
         raise PermissionError(f"ACTIVATE_REFUSED:{reason}")
     if win32gui.IsIconic(hwnd):
@@ -223,6 +245,8 @@ def desktop_keyboard(text: str = "", keys: str = "") -> dict[str, Any]:
                 codes.append(ord(k.upper()))
             else:
                 raise ValueError(f"UNKNOWN_KEY:{k}")
+        if "win" in parts and "r" in parts:
+            raise PermissionError("INPUT_REFUSED:WIN_R_RUN_DIALOG")
         _guard_foreground()
         for c in codes:
             win32api.keybd_event(c, 0, 0, 0)

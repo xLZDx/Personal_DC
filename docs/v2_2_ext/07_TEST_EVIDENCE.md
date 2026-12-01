@@ -1,0 +1,94 @@
+# Personal DC v2.2 extension — test evidence (sprint S1)
+
+Every line below names how it was run and where the output is. Kinds: **unit/integration** (pytest on named
+files, temp state dirs, no devices), **live** (real backend on 127.0.0.1:18790 with the test state
+`D:\tmp\pdc_ext_live`, real phones and desktop), **NOT_RUN** (with the reason). Production
+(`personal_dc.server` on 18765, tunnel client on 18080) was never restarted or changed.
+
+## 1. Backup and restore (EXT-01) — live
+
+| Check | Result | Evidence |
+|---|---|---|
+| B1 manifest with SHA-256 of every file | PASS, 289 files | `python scripts_v2/backup_and_verify.py backup` → `%LOCALAPPDATA%\Personal_DC\backups\20261201-155214_0b3a3ec0f0\manifest.json` |
+| B2 isolated restore reproduces HEAD and content | PASS (0 content differences, 69 EOL-only by `core.autocrlf`) | `backup_and_verify.py verify` |
+| B3 tampered copy fails | PASS (FAIL reported on the tampered copy) | `D:\tmp\pdc_tamper_check` |
+| B4 secrets recorded as hashes only | PASS | `protected_secrets.json` holds hashes, no values |
+
+## 2. Unit / integration tests (functional-test-reviewer)
+
+| File | Tests | Result |
+|---|---|---|
+| `tests_ext/test_ext02_control_state.py`, `test_ext03_gate.py`, `test_ext04_terminal.py`, `test_ext06_filesystem.py` | 103 | PASS before the review fixes (commit `dd7b7c7`) |
+| Regression files after review round 2 | see §6 | see §6 |
+
+## 3. Live MCP acceptance
+
+| Area | Result | Evidence |
+|---|---|---|
+| M1/M2 loopback only, 401 without/with wrong token, `/healthz` 200 | PASS | `ext_mcp_client.py raw-noauth` (401, 401, 200) |
+| M3 discovery | 97 tools with schemas | `06_MCP_INVENTORY.md` (generated from the registry) |
+| Smoke: terminal, files, desktop, system, network, git, docker, WSL, Flutter, control status | 30/30 PASS after the review fixes | `evidence/smoke-20261201-172959.json` (earlier runs: 24/30 → fixed → 30/30, `smoke-20261201-164459.json`) |
+| M5 production untouched | PASS: 75 production files SHA-256 equal to backup, PIDs 34940 (18765) and 53740 (18080) unchanged before/after | `Get-NetTCPConnection` + hash check |
+
+## 4. Android / ADB — live on both phones
+
+Phones: `RFCRB17WMVE` (SM-G996B, Android 15) and `ce02171299f0711005` (SM-G950F, Android 8.0.0). No serial is
+hard-coded; with two phones every call needs `serial`.
+
+| Criterion | RFCRB17WMVE | ce02171299f0711005 | Evidence |
+|---|---|---|---|
+| A1/A2 discovery, explicit serial | PASS | PASS | `adb_devices`, `SERIAL_REQUIRED` without serial |
+| A3 device info and metrics (CPU, RAM, battery, temperature) | PASS | PASS (only battery temperature: thermal zones denied by SELinux, reported as such) | `evidence/adb_device_info_*.json`, `adb_metrics_*.json` |
+| A4 screenshot, A10 bounded screen recording | PASS | PASS | captures under `D:\Temp\pdc_ext\captures` |
+| A5 scoped logcat | PASS (164 lines for the fixture) | PASS (201 lines) | `evidence/adb_fixture_flow.json` |
+| A6 install/start/stop of the test package `dev.personaldc.fixture` without approval | PASS (install Success, pid 25084) | PASS (pid 5633) | `adb_fixture_flow.json` |
+| A6 non-test package start (`com.android.settings`) needs approval | PASS (`APPROVAL_REQUIRED`) | PASS | `adb_fixture_flow.json` |
+| A7 push/pull round trip identical, out-of-scope paths refused | PASS | PASS | live session log |
+| A8 shell allowlist free, other commands need approval | PASS | PASS | live session log, §5 |
+| A9 performance sample (CPU %, PSS, frames) | PASS (CPU 0.2 %, PSS 246.0 MB) | PASS (CPU 0.0 %, PSS 211.9 MB) | `adb_fixture_flow.json` (frames 0: app idle) |
+| V4 Flutter integration test on a chosen phone via MCP | PASS (`All tests passed!`) | PASS (`All tests passed!`) | `evidence/flutter_integration_test_*.json` |
+| G4 android OFF during a running screen recording | PASS: cancelled 114 ms after the switch, recording stopped on the device | — | live session log |
+
+SPTR was not installed, launched or built (operator 2026-12-01); the fixture app replaces it.
+
+## 5. Control Center and bypass attempts — live
+
+| Check | Result |
+|---|---|
+| P1 tray icon and panel render | PASS (`evidence/control_center_panel.png`) |
+| P2/P3 docker OFF → docker tools refused; ON without passphrase → cancelled; ON with passphrase → works | PASS (PanelController against the live backend) |
+| G5 Emergency Stop → `adb_devices` gives `EMERGENCY_STOP`, epoch 1→2, grants false, `control_status` still answers | PASS |
+| D3 desktop activate/click on the Control Center window | refused `CONTROL_CENTER_WINDOW` |
+| Review round 2 bypasses (after the fixes), each called through MCP | renamed `git.bat` with `status` → `APPROVAL_REQUIRED`; `python version` → `APPROVAL_REQUIRED`; `git diff --no-index` → `APPROVAL_REQUIRED`; `git remote set-url` → `APPROVAL_REQUIRED`; `write_text_file` to `<repo>\win32clipboard.py` and `<repo>\pdc_ext\evil.py` → `REFUSED PATH_IN_PROTECTED_CODE`; `adb_shell cmd package uninstall` → `APPROVAL_REQUIRED`; `dumpsys battery set level 5` → `APPROVAL_REQUIRED`; `cat /sys/class/thermal/../../../sdcard/x` → `APPROVAL_REQUIRED`; `dumpsys battery` (read) → runs; `adb_push` to `.../a;id;b/f` → `DEVICE_PATH_OUTSIDE_SCOPE`; `adb_screenshot` over an existing file → refused; `desktop_keyboard win+r` → `INPUT_REFUSED:WIN_R_RUN_DIALOG` |
+
+## 6. Regression tests after review round 2
+
+Run by functional-test-reviewer on the review-fix code, named files only:
+`python -m pytest tests_ext/test_ext02_control_state.py tests_ext/test_ext03_gate.py tests_ext/test_ext04_terminal.py tests_ext/test_ext06_filesystem.py tests_ext/test_ext13_review_regressions.py -q -p no:cacheprovider -W ignore -o addopts=""`
+→ `171 passed in 95.68s` (31 + 25 + 33 + 14 old, 68 new in `test_ext13_review_regressions.py`).
+
+One old test changed on purpose: `test_c8_every_change_is_audited_with_seq_and_no_secret` now counts only the
+`OK` records of `control.update` (a permitting change writes `PENDING` first, then `OK`) and also checks the
+single `PENDING` record. The new file covers: audit failure never blocks a restriction and refuses a
+permitting change; torn audit line and 2-thread / 2-process appends; no classifier call while OFF/Emergency
+Stop; `CLASSIFY_FAILED`; FAILED/TIMEOUT result status; done_check failure; cancel callbacks outside the lock;
+approval not spent when the admit audit fails; renamed/copied executables and dangerous git forms are
+unmediated; protected code paths; ADB shell allowlist and device paths; overwrite needs File Deletion and an
+approval; `DESTINATION_EXISTS`; content-bound approvals; idle session limit; `approve grant` passphrase;
+rate-limited denial audit.
+
+Not covered by unit tests (need a device or too slow), covered live in §4/§5 or open: APK hash binding in
+`adb_install`, `command_execute` timeout stop, `fs_delete` Recycle Bin checks, `ensure_adb_server`.
+
+## 7. NOT_RUN (with reason)
+
+| Item | Reason |
+|---|---|
+| SSH command on a remote host | Would act on the owner's real servers; only `ssh_hosts` (local config read) was run |
+| `docker compose up/down` | Would start/stop real containers of other services (ERP etc. run in Docker); only read tools were run |
+| Approval-granted unmediated execution (PowerShell text, interpreters) | Granting needs the owner at the console with the passphrase; the agent must not self-approve |
+| Service start/stop, software deployment | Change the real system; approval-only by design, approval not granted |
+| Desktop live input on a normal window | Would type into the owner's live session; refusals were tested instead |
+| `adb_install` of a non-test package | Not allowed on the owner's phones during testing; approval path shown with `adb_app_start com.android.settings` |
+| Full test suites, lint, typecheck, CI | Prohibited by the operator |
+| GPT-PM review | External AI reviewer not authorized for this project brief |

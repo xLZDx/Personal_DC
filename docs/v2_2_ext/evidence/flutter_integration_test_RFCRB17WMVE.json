@@ -1,0 +1,13 @@
+{
+ "isError": false,
+ "result": {
+  "serial": "RFCRB17WMVE",
+  "project": "D:\\Repo\\Personal_DC\\tests_ext\\fixtures\\pdc_fixture_app",
+  "package": "dev.personaldc.fixture",
+  "exit_code": 0,
+  "all_passed": true,
+  "stdout": "00:00 +0: loading D:/Repo/Personal_DC/tests_ext/fixtures/pdc_fixture_app/integration_test/app_test.dart\nRunning Gradle task 'assembleDebug'...                             93.4s\n√ Built build\\app\\outputs\\flutter-apk\\app-debug.apk\nInstalling build\\app\\outputs\\flutter-apk\\app-debug.apk...           4.8s\n00:00 +0: increment button raises the counter from 0 to 2\n00:01 +1: (tearDownAll)\n00:02 +1: All tests passed!\n",
+  "stderr": "",
+  "timed_out": false
+ }
+}

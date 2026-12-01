@@ -1,12 +1,15 @@
 """Hash-chained, redacted audit log of the extension (``<ext>/audit/ext-audit.jsonl``)."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import os
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from . import state_root
 
@@ -52,22 +55,56 @@ def _last_hash(path: Path) -> str:
     return "0" * 64
 
 
+LOCK_TIMEOUT_S = 5.0
+
+
+@contextlib.contextmanager
+def _process_lock(path: Path) -> Iterator[None]:
+    """Cross-process byte lock on ``<audit>.lock`` so two servers/panels never fork the chain."""
+    import msvcrt
+
+    lock_path = path.with_suffix(path.suffix + ".lock")
+    fh = open(lock_path, "a+b")
+    try:
+        deadline = time.monotonic() + LOCK_TIMEOUT_S
+        while True:
+            try:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise AuditError("AUDIT_LOCK_TIMEOUT") from None
+                time.sleep(0.02)
+        try:
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+    finally:
+        fh.close()
+
+
 def record(event: str, status: str, actor: str = "mcp", **details: Any) -> None:
     """Append one event. Raises AuditError if it cannot be written (callers fail closed)."""
     try:
         with _LOCK:
             path = audit_file()
-            entry = {
-                "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
-                "event": event,
-                "status": status,
-                "actor": actor,
-                "details": _clip(redact(details)),
-                "prev": _last_hash(path),
-            }
-            line = json.dumps(entry, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-            with path.open("a", encoding="utf-8", newline="\n") as fh:
-                fh.write(line + "\n")
+            with _process_lock(path):
+                entry = {
+                    "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                    "event": event,
+                    "status": status,
+                    "actor": actor,
+                    "details": _clip(redact(details)),
+                    "prev": _last_hash(path),
+                }
+                line = json.dumps(entry, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                with path.open("ab") as fh:
+                    fh.write((line + "\n").encode("utf-8"))
+                    fh.flush()
+                    os.fsync(fh.fileno())
     except OSError as exc:
         raise AuditError(f"AUDIT_WRITE_FAILED:{type(exc).__name__}") from exc
 
@@ -98,7 +135,12 @@ def verify_chain() -> dict[str, Any]:
         for raw in path.read_bytes().splitlines():
             if not raw.strip():
                 continue
-            entry = json.loads(raw)
+            try:
+                entry = json.loads(raw)
+            except ValueError:
+                return {"ok": False, "reason": "unparsable_line", "broken_at": count}
+            if not isinstance(entry, dict):
+                return {"ok": False, "reason": "unparsable_line", "broken_at": count}
             if entry.get("prev") != prev:
                 return {"ok": False, "broken_at": count}
             prev = hashlib.sha256(raw.strip()).hexdigest()

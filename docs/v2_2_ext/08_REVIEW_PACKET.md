@@ -1,0 +1,54 @@
+# Personal DC v2.2 extension — independent review packet (sprint S1)
+
+Status: **review-ready, not promoted.** Branch `sprint/v22-ext-s1` (local only, not pushed). Promotion needs
+an independent review of this packet and the owner's explicit approval (`05_MIGRATION_AND_ROLLBACK.md`).
+
+## 1. What to review
+
+| Item | Where |
+|---|---|
+| Design and binding decisions | `02_DESIGN.md` (§7 = review round 1 resolutions) |
+| Stories and acceptance criteria | `03_SPRINT_PLAN.md` |
+| Code | `pdc_ext/` (new package; production packages `personal_dc/`, `dc_v2/` are not changed by this sprint) |
+| Tests | `tests_ext/` (functional tests), `scripts_v2/ext_smoke.py` (live smoke), fixture app `tests_ext/fixtures/pdc_fixture_app` |
+| Evidence | `07_TEST_EVIDENCE.md`, `evidence/` |
+| Tool surface | `06_MCP_INVENTORY.md` (97 tools) |
+| Backup and rollback | `00_BACKUP_AND_RESTORE.md`, `05_MIGRATION_AND_ROLLBACK.md` |
+
+## 2. Internal reviews done
+
+| Round | Reviewers (Sonnet agents) | Result |
+|---|---|---|
+| Design round 1 | architect | 1 BLOCKER + 7 MAJOR accepted and applied (`02_DESIGN.md` §7); the "second worktree" part of one finding rejected (operator forbade a second tree) and replaced by a production hash check |
+| Code round 2 | security-reviewer, code-reviewer, reliability-reviewer, silent-failure-hunter (chosen by `route.py`, capped at 4) | security 3 BLOCKER / 5 MAJOR / 2 MINOR; code 1 BLOCKER / 4 MAJOR / 5 MINOR; reliability 4 MAJOR / 6 MINOR; silent-failure 4 MAJOR / 8 MINOR. After merging duplicates: 32 fixes, all applied (31 complete, 1 partial, see §4) |
+
+Main round-2 defects fixed: a renamed script ran as a catalog command; file tools could write the extension's
+own code (code execution inside the backend that holds the keys); desktop input could open a console and
+self-approve; `cmd package uninstall` / `dumpsys ... set` / `..` paths passed the read-only ADB shell;
+unquoted device path in `adb push`; approvals bound a path, not the file content (APK swap); overwrites without
+the deletion approval; Emergency Stop could fail when the audit log failed; audit chain not safe across
+processes; classifiers ran before the state check; non-zero exit codes reported as OK.
+
+## 3. Trust boundary (what the reviewer should challenge)
+
+- The backend runs as the owner's Windows user. The control state is sealed (HMAC, DPAPI key) and fails
+  closed, but this is **tamper-evident, not an OS boundary**: code the owner approves on the unmediated path
+  runs with the owner's rights. No claim of shell isolation is made.
+- Unmediated paths (free-form PowerShell/CMD, interpreters, executables outside the catalog, interactive
+  sessions, `wsl_exec`, untrusted Flutter projects) need a per-call owner approval and all modules ON.
+- Approvals are granted only at the local console with the owner passphrase plus the digest suffix.
+- Not haltable by Emergency Stop: remote work already started (ssh, containers after `compose up -d`,
+  processes inside WSL); listed by `control_status`.
+
+## 4. Open items, assumptions, decisions
+
+| # | Kind | Item |
+|---|---|---|
+| 1 | Open (hardening before promotion) | Run the backend under a dedicated low-privilege account and ACL the state to the owner |
+| 2 | Open | Server `sys.path` still includes the repository root; the risk is covered by write protection of the repository code (fix 16 partial). Promotion should start the backend from an installed copy or with an isolated path |
+| 3 | Open | Recycle Bin capacity check reads only the per-volume registry key; when absent, only the NukeOnDelete and fixed-drive checks apply |
+| 4 | Open | Starting the ADB server with job breakaway is unverified live (the server was already running during all tests) |
+| 5 | Owner decision | Two local (unpushed) commits contain smoke evidence with the owner's SSH host addresses; the files are redacted now, the history is not rewritten (rule: history stays). Before any push the owner decides whether to rewrite those two commits |
+| 6 | Assumption | `fs_roots` default (user profile and `D:\`) is a starting point; the owner narrows it |
+| 7 | Decision | SPTR is out of scope; the fixture app `dev.personaldc.fixture` is the ADB acceptance target |
+| 8 | Decision | No GPT-PM and no push/PR: external AI reviewers are not authorized by the project brief |

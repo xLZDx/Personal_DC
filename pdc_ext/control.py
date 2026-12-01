@@ -91,16 +91,16 @@ class ControlStore:
         self.key_path = self.root / "secrets" / "control-key.dpapi"
         self.owner_path = self.root / "secrets" / "owner.json"
         self._tlock = threading.RLock()
-        self._key_cache: tuple[tuple[int, int], bytes] | None = None
-        self._state_cache: tuple[tuple[int, int], dict[str, Any]] | None = None
+        self._key_cache: tuple[tuple[int, int, int], bytes] | None = None
+        self._state_cache: tuple[tuple[int, int, int], dict[str, Any]] | None = None
 
     # ------------------------------------------------------------ key and sealing
     def _key(self) -> bytes:
         try:
             st = self.key_path.stat()
-        except FileNotFoundError:
+        except OSError:
             raise ControlError("CONTROL_STATE_INVALID") from None
-        stamp = (st.st_mtime_ns, st.st_size)
+        stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
         if self._key_cache and self._key_cache[0] == stamp:
             return self._key_cache[1]
         try:
@@ -153,10 +153,16 @@ class ControlStore:
         try:
             st = self.state_path.stat()
         except FileNotFoundError:
-            if self.owner_path.exists() or self.key_path.exists():
+            try:
+                other = self.owner_path.exists() or self.key_path.exists()
+            except OSError:
+                other = True
+            if other:
                 raise ControlError("CONTROL_STATE_INVALID") from None
             raise ControlError("CONTROL_NOT_INITIALIZED") from None
-        stamp = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            raise ControlError("CONTROL_STATE_INVALID") from None
+        stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
         with self._tlock:
             if self._state_cache and self._state_cache[0] == stamp:
                 self._key()  # a removed or replaced key still fails closed
@@ -241,20 +247,42 @@ class ControlStore:
             finally:
                 fh.close()
 
-    def _write_state(self, body: dict[str, Any]) -> None:
-        sealed = self._seal(body)
-        data = json.dumps(sealed, indent=1, sort_keys=True).encode("utf-8")
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.state_path.with_suffix(".tmp")
-        with open(tmp, "wb") as fh:
+    @staticmethod
+    def _replace_retry(src: Path, dst: Path) -> None:
+        """os.replace with a short retry: a Windows reader without FILE_SHARE_DELETE blocks it briefly."""
+        deadline = time.monotonic() + 2.0
+        while True:
+            try:
+                os.replace(src, dst)
+                return
+            except PermissionError:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.05)
+
+    @staticmethod
+    def _write_synced(path: Path, data: bytes) -> None:
+        with open(path, "wb") as fh:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, self.state_path)
-        tmp2 = self.last_good.with_suffix(".tmp")
-        tmp2.write_bytes(data)
-        os.replace(tmp2, self.last_good)
+
+    def _write_state(self, body: dict[str, Any]) -> None:
+        sealed = self._seal(body)
+        data = json.dumps(sealed, indent=1, sort_keys=True).encode("utf-8")
         self._state_cache = None
+        try:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.state_path.with_suffix(".tmp")
+            self._write_synced(tmp, data)
+            self._replace_retry(tmp, self.state_path)
+            tmp2 = self.last_good.with_suffix(".tmp")
+            self._write_synced(tmp2, data)
+            self._replace_retry(tmp2, self.last_good)
+        except OSError:
+            raise ControlError("CONTROL_WRITE_FAILED") from None
+        finally:
+            self._state_cache = None
 
     # ------------------------------------------------------------ initialization
     def initialize(self, passphrase: str, actor: str = "owner-console") -> dict[str, Any]:
@@ -341,13 +369,25 @@ class ControlStore:
             # Re-read under the lock: a writer that bypassed the lock must not be overwritten silently.
             if self.read()["seq"] != old["seq"]:
                 raise ControlError("CONTROL_CONCURRENT_UPDATE")
-            audit.record("control.update", "OK", actor=actor, seq=new["seq"], epoch=new["epoch"],
-                         restricting=restricting, permitting=permitting)
-            self._write_state(new)
+            fields = dict(actor=actor, seq=new["seq"], epoch=new["epoch"],
+                          restricting=restricting, permitting=permitting)
+            audit_error = None
+            if permitting:
+                # A permitting change must be on record before it takes effect.
+                try:
+                    audit.record("control.update", "PENDING", **fields)
+                except Exception:
+                    raise ControlError("AUDIT_UNAVAILABLE_PERMITTING_CHANGE_REFUSED") from None
+            self._write_state(new)  # state first: a restriction never waits for the audit
+            try:
+                audit.record("control.update", "OK", **fields)
+            except Exception as exc:
+                audit_error = f"{type(exc).__name__}:{exc}"
             result = self.status()  # read under the lock: callers see their own write, not a later one
+        if audit_error:
+            result["audit_error"] = audit_error
         if newly_stopped:
-            denied = deny_pending_approvals()
-            audit.record("control.emergency_stop", "OK", actor=actor, approvals_denied=denied)
+            result.update(_emergency_post_step(actor))
         return result
 
     # ------------------------------------------------------------ convenience
@@ -414,8 +454,8 @@ class ControlStore:
             body["updated_by"] = actor
             self._write_state(body)
         audit.record("control.recover", "OK", actor=actor, restored=restored)
-        deny_pending_approvals()
-        return {**self.status(), "restored": restored}
+        post = _emergency_post_step(actor)
+        return {**self.status(), "restored": restored, **post}
 
     def reset_owner(self, new_passphrase: str, actor: str = "owner-console") -> dict[str, Any]:
         """Forgotten passphrase: new owner credential, all OFF + Emergency Stop, grants and trust wiped."""
@@ -436,26 +476,49 @@ class ControlStore:
                     "emergency_stop": True, "grants": {g: False for g in GRANT_KEYS}, "scopes": scopes}
             self._write_state(body)
         audit.record("control.owner_reset", "OK", actor=actor)
-        deny_pending_approvals()
-        return self.status()
+        post = _emergency_post_step(actor)
+        return {**self.status(), **post}
 
 
-def deny_pending_approvals() -> int:
-    """Deny every pending or granted-but-unused approval of the extension (Emergency Stop)."""
+def deny_pending_approvals() -> tuple[int, list[str]]:
+    """Deny every pending or granted-but-unused approval of the extension (Emergency Stop).
+
+    Returns (denied_count, failed_ids); a failure is reported, never swallowed."""
     from dc_v2.winops.common import approvals_dir, deny_approval
 
     base = approvals_dir()
     count = 0
+    failed: list[str] = []
     for req in base.glob("req-*.json"):
         if req.name.endswith(".grant.json"):
             continue
         rid = req.name[:-5]
-        if (base / (rid + ".used")).exists() or (base / (rid + ".denied")).exists():
-            continue
-        with contextlib.suppress(Exception):
+        try:
+            if (base / (rid + ".used")).exists() or (base / (rid + ".denied")).exists():
+                continue
             deny_approval(rid)
             count += 1
-    return count
+        except Exception:
+            failed.append(rid)
+    return count, failed
+
+
+def _emergency_post_step(actor: str) -> dict[str, Any]:
+    """Deny approvals and audit after a newly set Emergency Stop or a reset. Never raises."""
+    out: dict[str, Any] = {}
+    try:
+        denied, failed = deny_pending_approvals()
+    except Exception as exc:
+        denied, failed = 0, [f"<enumeration failed: {type(exc).__name__}>"]
+    out["approvals_denied"] = denied
+    if failed:
+        out["approvals_deny_failed"] = failed
+    try:
+        audit.record("control.emergency_stop", "OK" if not failed else "PARTIAL", actor=actor,
+                     approvals_denied=denied, approvals_deny_failed=failed)
+    except Exception as exc:
+        out["audit_error"] = f"{type(exc).__name__}:{exc}"
+    return out
 
 
 _STORE: ControlStore | None = None

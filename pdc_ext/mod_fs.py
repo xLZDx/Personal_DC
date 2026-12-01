@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .gate import checkpoint, gated
-from .scope import fs_path
+from .scope import existing_dest_classify, fs_path
 
 import personal_dc.server as v1
 from dc_v2 import binary_transfer as bt
@@ -41,16 +41,20 @@ def read_text_file(path: str, max_chars: int = 30000) -> dict[str, Any]:
     return v1.read_text_file(path, max_chars)
 
 
-@gated({"filesystem"})
-def write_text_file(path: str, content: str, overwrite: bool = False) -> dict[str, Any]:
-    """Create a text file, or replace one only when overwrite=true."""
+@gated({"filesystem"}, classify=existing_dest_classify("path"))
+def write_text_file(path: str, content: str, overwrite: bool = False,
+                    approval_id: str | None = None) -> dict[str, Any]:
+    """Create a text file, or replace one only when overwrite=true (replacing needs an operator approval and
+    the File Deletion switch)."""
     fs_path(path, write=True)
     return v1.write_text_file(path, content, overwrite)
 
 
-@gated({"filesystem"})
-def replace_text(path: str, old: str, new: str, expected_replacements: int = 1) -> dict[str, Any]:
-    """Replace exact text in a UTF-8 file only when the match count equals expected_replacements."""
+@gated({"filesystem"}, classify=existing_dest_classify("path", flag=None))
+def replace_text(path: str, old: str, new: str, expected_replacements: int = 1,
+                 approval_id: str | None = None) -> dict[str, Any]:
+    """Replace exact text in a UTF-8 file only when the match count equals expected_replacements. Changes an
+    existing file, so it needs an operator approval and the File Deletion switch."""
     fs_path(path, write=True)
     return v1.replace_text(path, old, new, expected_replacements)
 
@@ -122,13 +126,7 @@ def fs_search(root: str, name_pattern: str = "*", contains: str = "", max_result
     return {"root": str(base), "results": found, "truncated": False, "scanned": scanned}
 
 
-def _overwrite_classify(params: dict[str, Any]) -> tuple[set[str], str]:
-    dst = fs_path(params.get("destination") or "", write=True)
-    if dst.exists():
-        if not params.get("overwrite"):
-            raise ValueError("DESTINATION_EXISTS")
-        return {"file_deletion"}, "destructive"  # replacing a file loses its old content
-    return set(), "routine"
+_overwrite_classify = existing_dest_classify("destination")
 
 
 @gated({"filesystem"}, classify=_overwrite_classify, cancellable=True)
@@ -159,9 +157,10 @@ def fs_move(source: str, destination: str, overwrite: bool = False, approval_id:
     return {"source": str(src), "destination": str(dst)}
 
 
-@gated({"filesystem"}, cancellable=True)
-def fs_archive_create(paths: list[str], zip_path: str, overwrite: bool = False) -> dict[str, Any]:
-    """Create a ZIP from files/folders inside the scope (deflate)."""
+@gated({"filesystem"}, classify=existing_dest_classify("zip_path"), cancellable=True)
+def fs_archive_create(paths: list[str], zip_path: str, overwrite: bool = False,
+                      approval_id: str | None = None) -> dict[str, Any]:
+    """Create a ZIP from files/folders inside the scope (deflate). Replacing an existing ZIP needs an approval."""
     target = fs_path(zip_path, write=True)
     if target.exists() and not overwrite:
         raise ValueError("DESTINATION_EXISTS")
@@ -207,6 +206,64 @@ def fs_archive_extract(zip_path: str, destination: str) -> dict[str, Any]:
     return {"destination": str(dest), "entries": len(infos)}
 
 
+def _tree_size(path: Path, cap: int) -> int:
+    if path.is_file():
+        return path.stat().st_size
+    total = 0
+    for dirpath, _, filenames in os.walk(path):
+        for name in filenames:
+            try:
+                total += (Path(dirpath) / name).stat().st_size
+            except OSError:
+                continue
+            if total > cap:
+                return total
+    return total
+
+
+def _recycle_available(path: Path) -> str | None:
+    """Return a refusal code when the Recycle Bin would not keep ``path`` (SHFileOperation then deletes
+    permanently even with FOF_ALLOWUNDO), else None."""
+    import ctypes
+    import winreg
+    from ctypes import wintypes
+
+    drive = os.path.splitdrive(str(path))[0]
+    if not drive or drive.startswith(("\\\\", "//")) or not drive.endswith(":"):
+        return "RECYCLE_BIN_UNAVAILABLE:NOT_A_LOCAL_DRIVE"
+    root = drive + "\\"
+    if ctypes.windll.kernel32.GetDriveTypeW(root) != 3:  # DRIVE_FIXED
+        return "RECYCLE_BIN_UNAVAILABLE:DRIVE_TYPE"
+
+    class SHQUERYRBINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("i64Size", ctypes.c_longlong), ("i64NumItems", ctypes.c_longlong)]
+
+    info = SHQUERYRBINFO(cbSize=ctypes.sizeof(SHQUERYRBINFO))
+    if ctypes.windll.shell32.SHQueryRecycleBinW(root, ctypes.byref(info)) != 0:
+        return "RECYCLE_BIN_UNAVAILABLE:NO_BIN"
+    buf = ctypes.create_unicode_buffer(64)
+    if not ctypes.windll.kernel32.GetVolumeNameForVolumeMountPointW(root, buf, 64):
+        return "RECYCLE_BIN_UNAVAILABLE:VOLUME"
+    guid = buf.value.rstrip("\\").rsplit("\\", 1)[-1].replace("Volume", "", 1)
+    key = r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume" + "\\" + guid
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+            try:
+                if int(winreg.QueryValueEx(k, "NukeOnDelete")[0]) == 1:
+                    return "RECYCLE_BIN_UNAVAILABLE:NUKE_ON_DELETE"
+            except OSError:
+                pass
+            try:
+                cap = int(winreg.QueryValueEx(k, "MaxCapacity")[0]) * 1024 * 1024
+            except OSError:
+                cap = 0
+    except OSError:
+        cap = 0  # no per-volume settings: Windows defaults (recycle on, capacity unknown)
+    if cap and _tree_size(path, cap) > cap:
+        return "RECYCLE_BIN_UNAVAILABLE:LARGER_THAN_BIN"
+    return None
+
+
 def _recycle(path: Path) -> None:
     from win32com.shell import shell, shellcon  # pywin32
 
@@ -225,9 +282,14 @@ def fs_delete(path: str, approval_id: str | None = None) -> dict[str, Any]:
         raise ValueError("REFUSED_SHALLOW_PATH")
     if not p.exists():
         raise ValueError("NOT_FOUND")
+    refusal = _recycle_available(p)
+    if refusal:  # never a permanent delete
+        raise ValueError(refusal)
     checkpoint()
     _recycle(p)
-    return {"path": str(p), "deleted_to": "recycle_bin", "exists_after": p.exists()}
+    if p.exists():
+        return {"status": "FAILED", "path": str(p), "code": "RECYCLE_DID_NOT_REMOVE_PATH", "exists_after": True}
+    return {"path": str(p), "deleted_to": "recycle_bin", "exists_after": False}
 
 
 # ---------------------------------------------------------------- binary transfer (reused)

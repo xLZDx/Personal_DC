@@ -15,6 +15,7 @@ import queue
 import socket
 import sys
 import threading
+import time
 import urllib.request
 from typing import Any, Callable
 
@@ -35,21 +36,38 @@ class PanelController:
         self.s = s
         self.ask_pass = ask_pass
 
+    @staticmethod
+    def _error(exc: BaseException) -> str:
+        if isinstance(exc, ControlError):
+            return exc.code
+        return f"{type(exc).__name__}: {exc}"[:200]
+
+    @staticmethod
+    def _applied(out: Any, text: str = "applied") -> tuple[bool, str]:
+        """Success, plus the warnings a restricting change can carry (audit or approval-deny failures)."""
+        notes = []
+        if isinstance(out, dict):
+            if out.get("audit_error"):
+                notes.append(f"audit not written: {out['audit_error']}")
+            if out.get("approvals_deny_failed"):
+                notes.append(f"approvals not denied: {', '.join(map(str, out['approvals_deny_failed']))}")
+        return True, text + (" (WARNING: " + "; ".join(notes) + ")" if notes else "")
+
     def _with_pass(self, fn: Callable[[str | None], dict[str, Any]]) -> tuple[bool, str]:
         try:
-            fn(None)
-            return True, "applied"
+            return self._applied(fn(None))
         except ControlError as exc:
             if exc.code != "OWNER_PASSPHRASE_REQUIRED":
                 return False, exc.code
+        except Exception as exc:  # AuditError, OSError...: show it, never crash the panel
+            return False, self._error(exc)
         pw = self.ask_pass("Owner passphrase required for this change:")
         if not pw:
             return False, "cancelled"
         try:
-            fn(pw)
-            return True, "applied"
-        except ControlError as exc:
-            return False, exc.code
+            return self._applied(fn(pw))
+        except Exception as exc:
+            return False, self._error(exc)
 
     def set_module(self, key: str, on: bool) -> tuple[bool, str]:
         return self._with_pass(lambda p: self.s.set_module(key, on, ACTOR, p))
@@ -59,10 +77,9 @@ class PanelController:
 
     def emergency_stop(self) -> tuple[bool, str]:
         try:
-            self.s.emergency_stop(ACTOR)
-            return True, "emergency stop set"
-        except ControlError as exc:
-            return False, exc.code
+            return self._applied(self.s.emergency_stop(ACTOR), "emergency stop set")
+        except Exception as exc:
+            return False, self._error(exc)
 
     def clear_emergency(self) -> tuple[bool, str]:
         return self._with_pass(lambda p: self.s.clear_emergency(ACTOR, p))
@@ -77,8 +94,8 @@ class PanelController:
         try:
             self.s.initialize(passphrase, ACTOR)
             return True, "initialized: all modules ON"
-        except ControlError as exc:
-            return False, exc.code
+        except Exception as exc:
+            return False, self._error(exc)
 
     def recover(self) -> tuple[bool, str]:
         pw = self.ask_pass("Owner passphrase to recover the control state:")
@@ -86,9 +103,9 @@ class PanelController:
             return False, "cancelled"
         try:
             out = self.s.recover(pw, ACTOR)
-            return True, f"recovered from {out.get('restored')}"
-        except ControlError as exc:
-            return False, exc.code
+            return self._applied(out, f"recovered from {out.get('restored')}")
+        except Exception as exc:
+            return False, self._error(exc)
 
 
 def probe_http(port: int) -> str:
@@ -107,11 +124,22 @@ def probe_tcp(port: int) -> str:
         return "not listening"
 
 
+STATUS_STALE_S = 5.0
+
+
 def read_status() -> dict[str, Any]:
+    """Backend status file; ``stale`` is True when the backend has not refreshed it for ~5 s."""
+    path = state_root() / "run" / "status.json"
     try:
-        return json.loads((state_root() / "run" / "status.json").read_text(encoding="utf-8"))
+        age = time.time() - path.stat().st_mtime
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {}
+        return {"stale": True}
+    if not isinstance(data, dict):
+        return {"stale": True}
+    data["stale"] = age > STATUS_STALE_S
+    data["age_s"] = round(age, 1)
+    return data
 
 
 # ------------------------------------------------------------------ tray icon
@@ -306,6 +334,12 @@ class Panel:
             v.set(bool(st["grants"][g]))
         status = read_status()
         self.running.delete(0, "end")
+        if status.get("stale"):
+            self.running.insert("end", f"STALE: backend status not updated for {status.get('age_s', '?')} s "
+                                       "(backend stopped or hung); the list below may be out of date")
+        if status.get("watcher_errors"):
+            self.running.insert("end", f"watcher errors: {status['watcher_errors']} "
+                                       f"(last: {status.get('watcher_last_error')})")
         for op in status.get("running", []):
             self.running.insert("end", f"{op['id']}  {op['tool']}  {op['state']}  {op['running_s']} s  "
                                        f"[{', '.join(op['modules'])}]")
@@ -332,7 +366,7 @@ class Panel:
         try:
             self._refresh()
         except Exception as exc:  # the panel must stay usable for recovery
-            self._show(False, f"refresh error: {type(exc).__name__}")
+            self._show(False, f"refresh error: {type(exc).__name__}: {exc}"[:200])
         self.root.after(1000, self._poll)
 
 

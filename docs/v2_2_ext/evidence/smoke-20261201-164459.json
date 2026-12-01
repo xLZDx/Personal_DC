@@ -237,7 +237,7 @@
    "windows": [
     {
      "hwnd": 132128,
-     "title": "New chat - Google Chrome",
+     "title": "<redacted>",
      "pid": 28224,
      "process": "chrome.exe",
      "rect": [
@@ -251,7 +251,7 @@
     },
     {
      "hwnd": 1508862,
-     "title": "ChatGPT",
+     "title": "<redacted>",
      "pid": 15536,
      "process": "chatgpt.exe",
      "rect": [
@@ -265,7 +265,7 @@
     },
     {
      "hwnd": 36508130,
-     "title": "Claude",
+     "title": "<redacted>",
      "pid": 46364,
      "process": "claude.exe",
      "rect": [
@@ -279,7 +279,7 @@
     },
     {
      "hwnd": 3146932,
-     "title": "CPCRJA-iko2N9NU - Desktop Viewer",
+     "title": "<redacted>",
      "pid": 37184,
      "process": "citrix.desktopviewer.app.exe",
      "rect": [
@@ -293,7 +293,7 @@
     },
     {
      "hwnd": 1049760,
-     "title": "reports and 1 more tab - File Explorer",
+     "title": "<redacted>",
      "pid": 12240,
      "process": "explorer.exe",
      "rect": [
@@ -724,19 +724,19 @@
    "hosts": [
     {
      "alias": "vmi3310527",
-     "host": "5.104.81.27",
+     "host": "<redacted>",
      "user": "root",
      "port": 22
     },
     {
      "alias": "vmi3515346",
-     "host": "169.58.193.106",
+     "host": "<redacted>",
      "user": "root",
      "port": 22
     },
     {
      "alias": "vmi3591507",
-     "host": "167.86.75.163",
+     "host": "<redacted>",
      "user": "root",
      "port": 22
     }

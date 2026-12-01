@@ -15,6 +15,17 @@ def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if args and args[0] in ("grant", "deny", "init", "set-odata-credential"):
         require_local_owner_console()
+    if args and args[0] in ("grant", "deny"):
+        # The digest suffix proves the operator read the request; the passphrase proves it is the owner.
+        import getpass
+
+        from .control import ControlError, store
+
+        try:
+            store().verify_passphrase(getpass.getpass("Owner passphrase: "))
+        except ControlError as exc:
+            print(f"REFUSED: {exc.code}", file=sys.stderr)
+            return 2
     from dc_v2.winops.approve import main as dc_main
 
     return dc_main(args)

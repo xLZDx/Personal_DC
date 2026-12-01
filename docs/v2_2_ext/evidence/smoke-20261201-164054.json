@@ -617,19 +617,19 @@
    "hosts": [
     {
      "alias": "vmi3310527",
-     "host": "5.104.81.27",
+     "host": "<redacted>",
      "user": "root",
      "port": 22
     },
     {
      "alias": "vmi3515346",
-     "host": "169.58.193.106",
+     "host": "<redacted>",
      "user": "root",
      "port": 22
     },
     {
      "alias": "vmi3591507",
-     "host": "167.86.75.163",
+     "host": "<redacted>",
      "user": "root",
      "port": 22
     }

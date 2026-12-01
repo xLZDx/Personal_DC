@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .classify import classify_argv, classify_shell
-from .gate import GATE, Cancelled, current_op, gated
+from .gate import GATE, Cancelled, current_op, file_sha256, gated
 from .scope import fs_path, mentions_protected_state
 from .proc import child_env
 
@@ -27,15 +27,44 @@ _SESSIONS: dict[str, "Session"] = {}
 _SLOCK = threading.Lock()
 
 
+MAX_BOUND_FILES = 16
+SEND_TIMEOUT_S = 10.0
+
+
+def _bound_files(argv: list[str], exe: str, cwd: str) -> dict[str, str]:
+    """SHA-256 of the executable and of every argument that names an existing file (scripts, inputs)."""
+    out = {exe: file_sha256(exe)}
+    for a in argv[1:]:
+        if len(out) >= MAX_BOUND_FILES or not a or a.startswith("-") or len(a) > 1000:
+            continue
+        try:
+            p = Path(a) if Path(a).is_absolute() else Path(cwd) / a
+            if p.is_file():
+                out[str(p.resolve())] = file_sha256(p)
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def _verify_bound(argv: list[str], exe: str, cwd: str) -> None:
+    """Right before the process starts: the approved executable/script content is unchanged."""
+    op = current_op()
+    expected = op.params.get("bound_files_sha256") if op is not None else None
+    if expected is not None and expected != _bound_files(argv, exe, cwd):
+        raise PermissionError("CONTENT_CHANGED_SINCE_APPROVAL:bound_files_sha256")
+
+
 def _classify(params: dict[str, Any]) -> tuple[set[str], str]:
     shell = params.get("shell") or "exec"
     if shell == "exec":
         argv = params.get("argv") or []
-        mods, risk, _ = classify_argv(argv)
+        mods, risk, exe = classify_argv(argv)
         if "git" in mods and risk == "routine":
             cwd = Path(_cwd(params.get("cwd", "")))
             if git_read_risk(cwd):
                 risk = "unmediated"  # repository config can launch programs from a read command
+        if risk != "routine":  # the approval digest covers the exact executable and script content
+            params["bound_files_sha256"] = _bound_files(argv, exe, _cwd(params.get("cwd", "")))
         return mods, risk
     text = params.get("command") or ""
     if mentions_protected_state(text):
@@ -71,8 +100,9 @@ def _cwd(raw: str) -> str:
 def _start(shell: str, command: str, argv: list[str] | None, cwd: str, timeout_s: int) -> Any:
     if shell == "exec":
         _, _, exe = classify_argv(argv or [])
-        argv = [exe] + list((argv or [])[1:])
         workdir = _cwd(cwd)
+        _verify_bound(list(argv or []), exe, workdir)
+        argv = [exe] + list((argv or [])[1:])
         managed = command_tools._start("exec", "", argv, workdir, timeout_s, WORKSPACE_WRITE, None, None, "exec")
     else:
         workdir = _cwd(cwd)
@@ -101,13 +131,21 @@ def command_execute(shell: str = "exec", argv: list[str] | None = None, command:
     if op is not None:
         op.on_cancel(lambda: stop_managed(managed, "cancelled_by_control_center"))
     deadline = time.monotonic() + max(1, min(int(timeout_s), limit("max_timeout_s"))) + 15
+    timed_out = False
     while not wait_done(managed, 0.25):
         if op is not None and op.cancelled:
             stop_managed(managed, "cancelled_by_control_center")
             raise Cancelled(f"OPERATION_CANCELLED:{op.reason}")
         if time.monotonic() > deadline:
+            # never leave a process running after the call returned
+            stop_managed(managed, "timed_out")
+            wait_done(managed, 5)
+            timed_out = True
             break
-    return command_tools._result(managed, max_chars)
+    result = command_tools._result(managed, max_chars)
+    if timed_out and isinstance(result, dict):
+        result = {**result, "timed_out": True}
+    return result
 
 
 @gated({"terminal"}, classify=_classify, grant="terminal_catalog", cancellable=True)
@@ -157,6 +195,8 @@ class Session:
         self.buf = bytearray()
         self.base = 0  # byte offset of buf[0] (older output is dropped)
         self.lock = threading.Lock()
+        self.closed = False
+        self._writer: threading.Thread | None = None
         self.job = procs.Job(kill_on_close=True)
         flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP | procs.CREATE_SUSPENDED
         self.proc = subprocess.Popen(argv, cwd=cwd, env=child_env(), stdin=subprocess.PIPE,
@@ -183,19 +223,62 @@ class Session:
             if time.monotonic() - self.started > SESSION_MAX_S:
                 self.close()
 
+    def expired(self) -> bool:
+        return time.monotonic() - self.started > SESSION_MAX_S
+
     def done(self) -> bool:
+        """Watcher done_check: also enforces the session lifetime when the program is idle (no output)."""
+        if self.proc.poll() is None and self.expired() and not self.closed:
+            # closing may wait; the watcher calls this under the gate lock, so close in the background
+            threading.Thread(target=self.close, name=f"close-{self.id}", daemon=True).start()
         return self.proc.poll() is not None
 
     def close(self) -> None:
-        self.job.terminate()
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
         try:
-            self.proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass
+            self.job.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        finally:
+            self.job.close()
+            with _SLOCK:
+                if _SESSIONS.get(self.id) is self:
+                    _SESSIONS.pop(self.id, None)
+
+    def send(self, data: bytes, timeout: float = SEND_TIMEOUT_S) -> bool:
+        """Write with a deadline: a child that stops reading stdin cannot block the caller forever.
+        Returns False on timeout (the stuck writer thread ends when the session is closed)."""
+        if self._writer is not None and self._writer.is_alive():
+            raise RuntimeError("SESSION_SEND_BUSY")
+        errors: list[BaseException] = []
+
+        def write() -> None:
+            try:
+                assert self.proc.stdin is not None
+                self.proc.stdin.write(data)
+                self.proc.stdin.flush()
+            except BaseException as exc:  # broken pipe after close
+                errors.append(exc)
+
+        self._writer = threading.Thread(target=write, daemon=True)
+        self._writer.start()
+        self._writer.join(timeout)
+        if self._writer.is_alive():
+            return False
+        if errors:
+            raise errors[0]
+        return True
 
 
 def _session_classify(params: dict[str, Any]) -> tuple[set[str], str]:
-    mods, _risk, _ = classify_argv(params.get("argv") or [])
+    argv = params.get("argv") or []
+    mods, _risk, exe = classify_argv(argv)
+    params["bound_files_sha256"] = _bound_files(argv, exe, _cwd(params.get("cwd", "")))
     return mods, "unmediated"  # interactive input to any program cannot be mediated
 
 
@@ -207,8 +290,10 @@ def terminal_session_start(argv: list[str], cwd: str = "", approval_id: str | No
     lifetime (max 30 min). Output is buffered (last 1 MB); read it with terminal_session_read.
     """
     _, _, exe = classify_argv(argv)
+    workdir = _cwd(cwd)
+    _verify_bound(list(argv), exe, workdir)
     sid = "ses-" + uuid.uuid4().hex[:12]
-    session = Session(sid, [exe] + list(argv[1:]), _cwd(cwd))
+    session = Session(sid, [exe] + list(argv[1:]), workdir)
     with _SLOCK:
         _SESSIONS[sid] = session
     op = current_op()
@@ -233,9 +318,8 @@ def terminal_session_send(session_id: str, text: str, newline: bool = True) -> d
         return {"status": "ENDED", "exit_code": s.proc.returncode}
     if len(text) > 20000:
         raise ValueError("INPUT_TOO_LARGE")
-    assert s.proc.stdin is not None
-    s.proc.stdin.write((text + ("\r\n" if newline else "")).encode("utf-8"))
-    s.proc.stdin.flush()
+    if not s.send((text + ("\r\n" if newline else "")).encode("utf-8")):
+        return {"status": "TIMEOUT", "code": "SESSION_STDIN_BLOCKED", "timed_out": True}
     return {"status": "SENT", "bytes": len(text)}
 
 

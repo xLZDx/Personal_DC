@@ -11,11 +11,13 @@ Every extension MCP tool is wrapped by :func:`gated`. Per call (design sections 
 """
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import functools
 import inspect
 import json
 import os
+import shutil
 import threading
 import time
 import uuid
@@ -50,6 +52,8 @@ class Op:
     reason: str = ""
     background: bool = False
     done_check: Callable[[], bool] | None = None
+    cancel_errors: list[str] = field(default_factory=list)
+    params: dict[str, Any] = field(default_factory=dict)  # admitted (approval-bound) params incl. classifier hashes
     _callbacks: list[Callable[[], None]] = field(default_factory=list)
     _event: threading.Event = field(default_factory=threading.Event)
 
@@ -84,6 +88,20 @@ def _safe(cb: Callable[[], None]) -> None:
         pass
 
 
+def _result_status(result: Any) -> str:
+    """Final status of a finished call: a raw process result with a timeout or non-zero exit is not OK."""
+    if isinstance(result, dict):
+        if result.get("timed_out") is True:
+            return "TIMEOUT"
+        code = result.get("exit_code")
+        if isinstance(code, int) and not isinstance(code, bool) and code != 0:
+            return "FAILED"
+        st = result.get("status")
+        if isinstance(st, str) and st.upper() in ("FAILED", "TIMEOUT", "REFUSED", "ERROR"):
+            return st.upper()
+    return "OK"
+
+
 def current_op() -> Op | None:
     return _CURRENT.get()
 
@@ -92,6 +110,26 @@ def checkpoint() -> None:
     op = current_op()
     if op is not None:
         op.checkpoint()
+
+
+def file_sha256(path: Any) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_bound_hash(key: str, path: Any) -> str:
+    """Right before execution: the file still has the content the admission (and approval) was bound to."""
+    op = current_op()
+    expected = op.params.get(key) if op is not None else None
+    actual = file_sha256(path)
+    if expected is not None and expected != actual:
+        raise PermissionError(f"CONTENT_CHANGED_SINCE_APPROVAL:{key}")
+    return actual
 
 
 class Gate:
@@ -103,6 +141,8 @@ class Gate:
         self._stop = threading.Event()
         self.started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
         self.port: int | None = None
+        self.watcher_errors = 0
+        self.watcher_last_error: str | None = None
 
     # --------------------------------------------------------------- checks
     @staticmethod
@@ -114,6 +154,8 @@ class Gate:
             s = store().read()
         except ControlError as exc:
             return self._refusal(exc.code)
+        except Exception:  # anything unexpected fails closed
+            return self._refusal("CONTROL_STATE_INVALID")
         if s["emergency_stop"]:
             return self._refusal("EMERGENCY_STOP")
         off = sorted(k for k in modules if not s["modules"][k])
@@ -143,10 +185,15 @@ class Gate:
             self._audit_safe("refuse", refusal["code"], tool=tool, modules=sorted(mods))
             return refusal
         needs_approval = risk in APPROVAL_RISKS or (grant is not None and not grants.get(grant, False))
-        if needs_approval:
-            clean = {k: v for k, v in params.items() if k != "approval_id"}
-            resp = approval_or_response(f"ext.{tool}", {"params": clean, "epoch": epoch, "risk": risk},
-                                        approval_id, mode="elevated")
+        clean = {k: v for k, v in params.items() if k != "approval_id"}
+        op.params = dict(clean)
+
+        def approval_check() -> dict[str, Any] | None:
+            try:
+                resp = approval_or_response(f"ext.{tool}", {"params": clean, "epoch": epoch, "risk": risk},
+                                            approval_id, mode="elevated")
+            except Exception as exc:  # PolicyError: denied, digest mismatch, replay, expired...
+                resp = self._refusal(str(exc) or type(exc).__name__)
             if resp is not None:
                 self._drop(op)
                 if resp.get("status") == "APPROVAL_REQUIRED":
@@ -155,14 +202,23 @@ class Gate:
                                    f"{resp['approval_id']} ; then repeat this call with approval_id set.")
                     resp["reason"] = (f"risk={risk}" if risk in APPROVAL_RISKS
                                       else f"standing grant '{grant}' is off")
-                self._audit_safe("approval_required", resp.get("status", "?"), tool=tool, risk=risk)
-                return resp
+                self._audit_safe("approval_required", resp.get("status", "?"), tool=tool, risk=risk,
+                                 op=op.id, code=resp.get("code"))
+            return resp
+
+        if needs_approval and not approval_id:
+            return approval_check()  # only registers a request: nothing is consumed
+        # Audit the admission BEFORE an approval is consumed: an approval is never spent on an unaudited call.
         try:
             audit.record("admit", "OK", tool=tool, op=op.id, modules=sorted(mods), risk=risk,
-                         params={k: v for k, v in params.items() if k != "approval_id"})
+                         params=clean, approval_id=approval_id if needs_approval else None)
         except audit.AuditError as exc:
             self._drop(op)
             return self._refusal(str(exc))
+        if needs_approval:
+            resp = approval_check()
+            if resp is not None:
+                return resp
         return op
 
     def _audit_safe(self, event: str, status: str, **details: Any) -> None:
@@ -175,25 +231,34 @@ class Gate:
         with self.lock:
             self.ops.pop(op.id, None)
 
-    def finish(self, op: Op, status: str, **details: Any) -> None:
+    def finish(self, op: Op, status: str, *, keep_status: bool = False, **details: Any) -> None:
+        final = status if (keep_status or not op.cancelled) else "CANCELLED"
         with self.lock:
             self.ops.pop(op.id, None)
-            self.recent.insert(0, {**op.public(), "result": status if not op.cancelled else "CANCELLED",
+            self.recent.insert(0, {**op.public(), "result": final,
                                    "ended": datetime.now(timezone.utc).isoformat(timespec="seconds")})
             del self.recent[50:]
-        self._audit_safe("done", status if not op.cancelled else "CANCELLED", tool=op.tool, op=op.id,
-                         reason=op.reason, **details)
+        if op.cancel_errors:
+            details.setdefault("cancel_errors", list(op.cancel_errors))
+        self._audit_safe("done", final, tool=op.tool, op=op.id, reason=op.reason, **details)
 
     def cancel(self, op: Op, reason: str) -> None:
-        if op.cancelled:
-            return
-        op.reason = reason
-        op._event.set()
-        if not op.cancellable:
-            op.state = "completing"
-        for cb in list(op._callbacks):
-            _safe(cb)
-        self._audit_safe("cancel", reason, tool=op.tool, op=op.id)
+        """Mark cancelled and run the callbacks. Callers must not hold ``self.lock`` (callbacks may block)."""
+        with self.lock:
+            if op.cancelled:
+                return
+            op.reason = reason
+            op._event.set()
+            if not op.cancellable:
+                op.state = "completing"
+            callbacks = list(op._callbacks)
+        for cb in callbacks:
+            try:
+                cb()
+            except Exception as exc:
+                op.cancel_errors.append(f"{type(exc).__name__}: {exc}"[:300])
+        self._audit_safe("cancel", reason, tool=op.tool, op=op.id,
+                         callback_errors=list(op.cancel_errors) or None)
 
     def adopt_background(self, parent: Op, label: str, cancel_cb: Callable[[], None],
                          done_check: Callable[[], bool]) -> Op:
@@ -211,30 +276,43 @@ class Gate:
 
     # --------------------------------------------------------------- watcher
     def sweep(self) -> int:
-        """Cancel operations the current state no longer allows. Returns how many were cancelled."""
-        n = 0
+        """Cancel operations the current state no longer allows. Returns how many were cancelled.
+
+        Decisions are taken under the lock; cancel callbacks (which may block) run outside it."""
+        to_cancel: list[tuple[Op, str]] = []
+        to_finish: list[Op] = []
+        to_fail: list[tuple[Op, str]] = []
         with self.lock:
             for op in list(self.ops.values()):
                 if op.background and op.done_check is not None:
                     try:
                         done = op.done_check()
-                    except Exception:
-                        done = True
+                    except Exception as exc:
+                        to_fail.append((op, f"{type(exc).__name__}: {exc}"[:300]))
+                        continue
                     if done:
-                        self.finish(op, "CANCELLED" if op.cancelled else "OK")
+                        to_finish.append(op)
                         continue
                 if op.cancelled:
                     continue
                 refusal = self.check_state(op.modules, op.risk)
                 if refusal:
-                    self.cancel(op, refusal["code"])
-                    n += 1
-        return n
+                    to_cancel.append((op, refusal["code"]))
+        for op in to_finish:
+            self.finish(op, "CANCELLED" if op.cancelled else "OK")
+        for op, err in to_fail:
+            # A broken done_check must not leave a job running unobserved: stop it, then record FAILED.
+            self.cancel(op, "DONE_CHECK_FAILED")
+            self.finish(op, "FAILED", keep_status=True, error=err)
+        for op, code in to_cancel:
+            self.cancel(op, code)
+        return len(to_cancel)
 
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
             return {"pid": os.getpid(), "port": self.port, "started_at": self.started_at,
                     "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "watcher_errors": self.watcher_errors, "watcher_last_error": self.watcher_last_error,
                     "control": store().status(),
                     "running": [o.public() for o in self.ops.values()], "recent": self.recent[:20]}
 
@@ -245,18 +323,38 @@ class Gate:
         tmp.write_text(json.dumps(self.snapshot(), indent=1), encoding="utf-8")
         os.replace(tmp, path)
 
+    @staticmethod
+    def _purge_run_tmp() -> None:
+        tmp = state_root() / "run" / "tmp"
+        if tmp.is_dir():
+            for child in tmp.iterdir():
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child, ignore_errors=True)
+                else:
+                    with contextlib.suppress(OSError):
+                        child.unlink()
+
     def start_watcher(self, interval: float = 0.5, write_status: bool = True) -> None:
         if self._watcher and self._watcher.is_alive():
             return
 
+        def guarded(fn: Callable[[], Any], what: str) -> None:
+            try:
+                fn()
+            except Exception as exc:
+                self.watcher_errors += 1
+                self.watcher_last_error = f"{what}: {type(exc).__name__}: {exc}"[:300]
+
         def loop() -> None:
             last_status = 0.0
             while not self._stop.wait(interval):
-                _safe(self.sweep)
+                guarded(self.sweep, "sweep")
                 if write_status and time.monotonic() - last_status >= 1.0:
                     last_status = time.monotonic()
-                    _safe(self._write_status)
+                    guarded(self._write_status, "status")
 
+        if write_status:  # the server owns run/tmp: leftovers of a crashed run are purged at start
+            guarded(self._purge_run_tmp, "purge")
         self._stop.clear()
         self._watcher = threading.Thread(target=loop, name="pdc-ext-watcher", daemon=True)
         self._watcher.start()
@@ -286,11 +384,20 @@ def gated(modules: set[str] | frozenset[str], risk: str = "routine", *, grant: s
             bound.apply_defaults()
             params = dict(bound.arguments)
             extra, eff_risk = (set(), risk)
+            # State, static modules and Emergency Stop first: a classifier never runs (touches files,
+            # resolves executables) while the module is off or the state is invalid.
+            pre = GATE.check_state(with_parents(set(modules)), risk if classify is None else "routine")
+            if pre is not None:
+                GATE._audit_safe("refuse", pre["code"], tool=tool, modules=sorted(modules), stage="pre_classify")
+                return pre
             if classify is not None:
                 try:
                     extra, eff_risk = classify(params)
-                except ValueError as exc:
-                    return {"status": "REFUSED", "code": str(exc)}
+                except Exception as exc:
+                    code = str(exc) if isinstance(exc, ValueError) and str(exc) else \
+                        f"CLASSIFY_FAILED:{type(exc).__name__}"
+                    GATE._audit_safe("refuse", code, tool=tool, modules=sorted(modules), stage="classify")
+                    return {"status": "REFUSED", "code": code}
             admitted = GATE.admit(tool, set(modules) | set(extra), eff_risk, params,
                                   params.get("approval_id"), grant, cancellable)
             if isinstance(admitted, dict):
@@ -310,7 +417,7 @@ def gated(modules: set[str] | frozenset[str], risk: str = "routine", *, grant: s
                 raise
             finally:
                 _CURRENT.reset(token)
-            GATE.finish(op, "OK")
+            GATE.finish(op, _result_status(result))
             if op.cancelled and isinstance(result, dict):
                 result = {**result, "cancelled": True, "cancel_reason": op.reason}
             return result if isinstance(result, dict) else {"result": result}

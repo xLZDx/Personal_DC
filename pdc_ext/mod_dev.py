@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,7 @@ from typing import Any
 from . import proc
 from .classify import resolve
 from .control import store, _under
-from .gate import GATE, current_op, gated
+from .gate import GATE, current_op, file_sha256, gated
 from .scope import fs_path, trusted_project
 
 import personal_dc.server as v1
@@ -155,21 +156,38 @@ def _compose_mounts(d: Path) -> list[str]:
     return mounts
 
 
+COMPOSE_FILES = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml",
+                 "compose.override.yaml", "compose.override.yml", "docker-compose.override.yaml",
+                 "docker-compose.override.yml", ".env")
+
+
+def _compose_hashes(d: Path) -> dict[str, str]:
+    """SHA-256 of every file ``docker compose`` reads by default in ``d``."""
+    return {n: file_sha256(d / n) for n in COMPOSE_FILES if (d / n).is_file()}
+
+
 def _compose_classify(params: dict[str, Any]) -> tuple[set[str], str]:
     d = fs_path(params.get("project_dir") or "")
+    hashes = _compose_hashes(d)
+    if not hashes:
+        raise ValueError("COMPOSE_FILE_NOT_FOUND")
     roots = store().read()["scopes"]["fs_roots"]
     bad = [m for m in _compose_mounts(d) if not _under(m, roots)]
     if bad:
         raise ValueError("COMPOSE_BIND_MOUNT_OUTSIDE_SCOPE:" + ",".join(bad)[:300])
     params["resolved_bind_mounts"] = _compose_mounts(d)  # part of the approval digest
+    params["compose_files_sha256"] = hashes  # the approval covers the exact compose content
     return {"filesystem"}, "elevated"
 
 
 @gated({"devtools", "docker"}, classify=_compose_classify)
 def docker_compose_up(project_dir: str, approval_id: str | None = None) -> dict[str, Any]:
-    """docker compose up -d (needs an approval; bind mounts must be inside scope). Containers keep running
-    after an Emergency Stop until docker_compose_down."""
+    """docker compose up -d (needs an approval bound to the compose files' SHA-256; bind mounts must be inside
+    scope). Containers keep running after an Emergency Stop until docker_compose_down."""
     d = fs_path(project_dir)
+    op = current_op()
+    if op is not None and op.params.get("compose_files_sha256") != _compose_hashes(d):
+        raise PermissionError("CONTENT_CHANGED_SINCE_APPROVAL:compose_files_sha256")
     return _docker(["compose", "up", "-d"], timeout=900, cwd=str(d))
 
 
@@ -276,8 +294,12 @@ def flutter_build_apk(project: str, mode: str = "debug", timeout_s: int = 1800,
     if mode not in ("debug", "release", "profile"):
         raise ValueError("INVALID_MODE")
     p = fs_path(project)
+    started = time.time() - 2  # small allowance for file-system timestamp granularity
     res = _flutter(["build", "apk", f"--{mode}"], cwd=str(p), timeout=max(60, min(int(timeout_s), 7200)))
-    apks = [str(x) for x in (p / "build" / "app" / "outputs" / "flutter-apk").glob("*.apk")]
+    apks: list[str] = []
+    if res["exit_code"] == 0 and not res["timed_out"]:  # never report a stale APK from an earlier build
+        apks = [str(x) for x in (p / "build" / "app" / "outputs" / "flutter-apk").glob("*.apk")
+                if x.stat().st_mtime >= started]
     return {"exit_code": res["exit_code"], "apks": apks, "stdout_tail": res["stdout"][-4000:],
             "stderr_tail": res["stderr"][-4000:], "timed_out": res["timed_out"]}
 

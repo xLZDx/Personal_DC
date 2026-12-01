@@ -25,6 +25,42 @@ DOCKER_READ = {"ps", "images", "version", "info", "logs", "inspect", "stats"}
 COMPOSE_READ = {"ps", "ls", "images", "logs", "top", "version"}
 VERSION_ONLY = {"python": "devtools", "py": "devtools", "node": "devtools", "npm": "devtools",
                 "java": "devtools", "dart": "flutter"}
+VERSION_ARGS = (["--version"], ["-V"], ["-version"])
+VERSION_SUBCOMMAND = {"npm", "flutter", "docker"}  # bare ``version`` is a real read-only subcommand only here
+# Known script launchers that are not .exe but sit in a fixed tool directory under a fixed name.
+TRUSTED_SCRIPTS = {"flutter.bat"}
+
+GIT_REFUSED_FLAGS = ("--no-index", "--contents", "--file", "-f", "--output", "-c", "--config-env",
+                     "--exec-path", "--upload-pack", "--receive-pack", "--ext-diff", "--textconv")
+GIT_BRANCH_LIST = {"-a", "-r", "-v", "-vv", "--list", "--show-current", "--all", "--remotes"}
+GIT_CONFIG_READ = {"--get", "--get-all", "--get-regexp"}
+
+
+def _git_flag_refused(arg: str) -> bool:
+    for flag in GIT_REFUSED_FLAGS:
+        if arg == flag or arg.startswith(flag + "="):
+            return True
+        if flag in ("-c", "-f") and arg.startswith(flag) and not arg.startswith("--"):
+            return True  # attached value: -cuser.x=y, -ffile
+    return False
+
+
+def _norm_dir(p: Path | str) -> str:
+    try:
+        return os.path.normcase(str(Path(p).resolve()))
+    except OSError:
+        return os.path.normcase(os.path.abspath(str(p)))
+
+
+def trusted_executable(path: str) -> bool:
+    """A catalog match counts only for a real .exe in System32 or a known tool directory (never a user path)."""
+    p = Path(path)
+    name = p.name.casefold()
+    parent = _norm_dir(p.parent)
+    trusted = {_norm_dir(_sys32())} | {_norm_dir(d) for d in TOOL_DIRS}
+    if parent not in trusted:
+        return False
+    return name.endswith(".exe") or name in TRUSTED_SCRIPTS
 
 
 def _base(exe: str) -> str:
@@ -61,7 +97,10 @@ def classify_argv(argv: list[str]) -> tuple[set[str], str, str]:
     base = _base(path)
     args = argv[1:]
     sub = args[0].casefold() if args else ""
-    in_sys32 = Path(path).parent.resolve() == _sys32().resolve()
+    in_sys32 = _norm_dir(Path(path).parent) == _norm_dir(_sys32())
+    if not trusted_executable(path):
+        # renamed or user-supplied file (e.g. <dir>\git.bat): never a catalog match
+        return {"terminal"}, "unmediated", path
 
     if in_sys32 and base in SYS32_NET:
         if base == "route" and sub not in ("print", ""):
@@ -78,20 +117,22 @@ def classify_argv(argv: list[str]) -> tuple[set[str], str, str]:
             return {"terminal", "android"}, "routine", path
         return {"terminal", "android"}, "unmediated", path
     if base == "git":
-        risky_flag = any(a.startswith(("-c", "--exec-path", "--upload-pack", "--receive-pack", "--output",
-                                       "--ext-diff", "--textconv")) for a in args)
-        if sub in GIT_READ and not risky_flag:
-            if sub == "config" and not (len(args) >= 2 and args[1] in ("--list", "-l", "--get")):
-                return {"terminal", "devtools", "git"}, "unmediated", path
-            if sub == "branch" and any(not a.startswith("-") or a in ("-d", "-D", "-m", "-M", "-c", "-C")
-                                       for a in args[1:]):
-                return {"terminal", "devtools", "git"}, "unmediated", path
-            if sub == "tag" and any(not a.startswith("-l") and a not in ("--list",) for a in args[1:]):
-                return {"terminal", "devtools", "git"}, "unmediated", path
-            if sub == "remote" and any(a not in ("-v", "--verbose", "show") for a in args[1:2]):
-                return {"terminal", "devtools", "git"}, "unmediated", path
-            return {"terminal", "devtools", "git"}, "routine", path
-        return {"terminal", "devtools", "git"}, "unmediated", path
+        gmods = {"terminal", "devtools", "git"}
+        rest = args[1:]
+        if sub not in GIT_READ or any(_git_flag_refused(a) for a in args):
+            return gmods, "unmediated", path
+        if sub == "config":
+            ok = rest in (["--list"], ["-l"]) or (
+                len(rest) == 2 and rest[0] in GIT_CONFIG_READ and not rest[1].startswith("-"))
+            return gmods, "routine" if ok else "unmediated", path
+        if sub == "branch":
+            return gmods, "routine" if all(a in GIT_BRANCH_LIST for a in rest) else "unmediated", path
+        if sub == "remote":
+            ok = rest in ([], ["-v"]) or (len(rest) == 2 and rest[0] == "show" and not rest[1].startswith("-"))
+            return gmods, "routine" if ok else "unmediated", path
+        if sub == "tag" and any(not a.startswith("-l") and a not in ("--list",) for a in rest):
+            return gmods, "unmediated", path
+        return gmods, "routine", path
     if base in ("docker", "docker-compose"):
         if base == "docker" and sub == "compose":
             csub = args[1].casefold() if len(args) > 1 else ""
@@ -102,7 +143,8 @@ def classify_argv(argv: list[str]) -> tuple[set[str], str, str]:
             risk = "routine" if sub in DOCKER_READ else "unmediated"
         return {"terminal", "devtools", "docker"}, risk, path
     if base == "flutter":
-        ok = args in (["--version"], ["doctor"], ["doctor", "-v"], ["devices"], ["devices", "--machine"])
+        ok = args in (["--version"], ["version"], ["doctor"], ["doctor", "-v"], ["devices"],
+                      ["devices", "--machine"])
         return {"terminal", "devtools", "flutter"}, "routine" if ok else "unmediated", path
     if base in ("wsl",):
         ok = args in (["-l"], ["-l", "-v"], ["--list"], ["--list", "--verbose"], ["--status"], ["--version"])
@@ -114,7 +156,7 @@ def classify_argv(argv: list[str]) -> tuple[set[str], str, str]:
     if base in VERSION_ONLY:
         mod = VERSION_ONLY[base]
         mods = {"terminal", "devtools", mod}
-        ok = args in (["--version"], ["-V"], ["-version"], ["version"])
+        ok = args in VERSION_ARGS or (base in VERSION_SUBCOMMAND and args == ["version"])
         return mods, "routine" if ok else "unmediated", path
     # interpreters, shells, script hosts, anything unknown or renamed
     return {"terminal"}, "unmediated", path

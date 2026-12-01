@@ -277,7 +277,11 @@ def test_c8_every_change_is_audited_with_seq_and_no_secret(owner_store):
     owner_store.emergency_stop(actor="tray")
     final_seq = owner_store.read()["seq"]
     new = [json.loads(line) for line in audit_lines()[start:]]
-    updates = [e for e in new if e["event"] == "control.update"]
+    # Review fix: a permitting change is first recorded as PENDING (on record before it takes effect),
+    # then OK after the write; restrictions write only the OK record.
+    pending = [e for e in new if e["event"] == "control.update" and e["status"] == "PENDING"]
+    assert len(pending) == 1 and "module:flutter:on" in pending[0]["details"]["permitting"]
+    updates = [e for e in new if e["event"] == "control.update" and e["status"] == "OK"]
     assert len(updates) == 3
     assert [e["details"]["seq"] for e in updates] == [final_seq - 2, final_seq - 1, final_seq]
     assert any("module:flutter:off" in e["details"]["restricting"] for e in updates)

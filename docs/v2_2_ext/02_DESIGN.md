@@ -58,8 +58,12 @@ File `<ext>\control\state.json`:
 - **Owner initialization** (tray "Initialize" or `python -m pdc_ext.owner init` in an interactive console):
   sets the passphrase and writes a state with **all 14 modules ON**, `emergency_stop=false`, default grants
   and scopes. Re-init over an existing valid state is refused (no silent reset of disabled modules).
-- **Writes** go through `pdc_ext.control.ControlStore.update(mutator, actor, owner_proof)`: lock file
-  (`O_EXCL`, stale after 10 s), re-read and verify, mutate, `seq += 1`, seal, write temp + `os.replace`.
+- **Writes** go through `pdc_ext.control.ControlStore.update(mutator, actor, owner_proof)`: cross-process
+  byte lock on `control/state.lock` (`msvcrt.locking`, released by Windows if the holder dies), re-read and
+  verify, mutate, `seq += 1`, seal, write temp + fsync + `os.replace` (retried on a sharing violation) for
+  the state and the last-good copy. Permitting changes write an audit `PENDING` record first and are refused
+  when the audit log is unavailable; restricting changes (OFF, Emergency Stop) are written first and audited
+  best-effort, so a broken audit log can never block a stop (review round 2).
 - **Direction rule:** restricting changes (module OFF, Disable All, Emergency Stop, revoke a grant) need
   local presence only (tray click or console); permitting changes (module ON, Enable All, clear Emergency
   Stop, add grant, widen scope) need the owner passphrase. Recovery controls therefore always work.

@@ -10,6 +10,10 @@ from __future__ import annotations
 
 import re
 import shlex
+import shutil
+import socket
+import subprocess
+import threading
 import time
 import uuid
 from datetime import datetime
@@ -18,8 +22,8 @@ from typing import Any
 
 from . import proc
 from .classify import ANDROID_SDK, resolve
-from .gate import current_op, gated
-from .scope import apk_path_ok, device_path_ok, ensure_dir, fs_path, test_package_ok
+from .gate import current_op, file_sha256, gated, verify_bound_hash
+from .scope import apk_path_ok, device_path_ok, ensure_dir, existing_dest_classify, fs_path, test_package_ok
 
 from dc_v2.winops.common import safe_path
 
@@ -30,9 +34,11 @@ SAFE_ARG = re.compile(r"^[A-Za-z0-9_./:=,@%+\-]*$")
 READONLY_SHELL = {
     "getprop": None, "dumpsys": None, "pidof": None, "ps": None, "df": None, "uptime": None, "id": None,
     "whoami": None, "uname": None, "ls": None, "date": None, "service": {"list"}, "wm": {"size", "density"},
-    "pm": {"list", "path", "dump"}, "cmd": {"package"}, "settings": {"get", "list"}, "top": None,
+    "pm": {"list", "path", "dump"}, "cmd": {"package"}, "settings": {"get", "list"}, "top": None,  # cmd: see below
     "cat": None, "getenforce": None, "nproc": None, "free": None, "logcat": None,
 }
+START_FAILURE_MARKERS = ("Error:", "aborted", "No activities found")
+DUMPSYS_REFUSED = {"set", "reset", "unplug", "--reset", "enable", "disable", "put", "clear", "--clear"}
 CAT_OK = ("/proc/meminfo", "/proc/cpuinfo", "/proc/stat", "/proc/loadavg", "/proc/version", "/proc/uptime",
           "/sys/class/thermal/", "/sys/class/power_supply/", "/sys/devices/system/cpu/")
 
@@ -44,9 +50,53 @@ def adb_exe() -> str:
     return path
 
 
+ADB_SERVER = ("127.0.0.1", 5037)
+_ADB_SERVER_LOCK = threading.Lock()
+
+
+def _adb_server_listening() -> bool:
+    try:
+        with socket.create_connection(ADB_SERVER, timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def ensure_adb_server() -> None:
+    """Start the shared ADB server with a plain process OUTSIDE the kill-on-close Job of ``proc.run``:
+    otherwise the daemon forked by an adb client would die with that client's job. Never kills it."""
+    if _adb_server_listening():
+        return
+    with _ADB_SERVER_LOCK:
+        if _adb_server_listening():
+            return
+        base = subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS
+        for flags in (base | 0x01000000, base):  # CREATE_BREAKAWAY_FROM_JOB if our own job allows it
+            try:
+                subprocess.run([adb_exe(), "start-server"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=30, creationflags=flags, env=proc.child_env())
+                return
+            except OSError:
+                continue
+            except subprocess.TimeoutExpired:
+                return
+
+
 def _adb(args: list[str], serial: str | None = None, timeout: float = 30, **kw: Any) -> dict[str, Any]:
+    ensure_adb_server()
     argv = [adb_exe()] + (["-s", serial] if serial else []) + args
     return proc.run(argv, timeout=timeout, **kw)
+
+
+def _adb_plain(serial: str, shell_cmd: str, timeout: float = 15) -> None:
+    """Best-effort device command outside the gate (cancel callbacks, cleanup after a cancel): no checkpoint,
+    never raises."""
+    try:
+        subprocess.run([adb_exe(), "-s", serial, "shell", shell_cmd], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout,
+                       creationflags=subprocess.CREATE_NO_WINDOW, env=proc.child_env())
+    except Exception:
+        pass
 
 
 def _ok(res: dict[str, Any], what: str) -> str:
@@ -93,7 +143,10 @@ def _sh(serial: str, cmd: str, timeout: float = 30) -> str:
 
 def _capture_path(local_path: str, suffix: str, serial: str) -> Path:
     if local_path:
-        return fs_path(local_path, write=True)
+        target = fs_path(local_path, write=True)
+        if target.exists():
+            raise FileExistsError("DESTINATION_EXISTS")  # a capture never overwrites
+        return target
     d = ensure_dir(fs_path(DEFAULT_CAPTURE_DIR, write=True))
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     return d / f"{re.sub(r'[^A-Za-z0-9]', '_', serial)}_{stamp}{suffix}"
@@ -240,15 +293,24 @@ def adb_screenrecord(serial: str = "", seconds: int = 10, local_path: str = "") 
     s = _serial(serial or None)
     secs = max(1, min(int(seconds), 60))
     target = _capture_path(local_path, ".mp4", s)
-    remote = f"/data/local/tmp/pdc/rec_{uuid.uuid4().hex[:8]}.mp4"
+    tag = uuid.uuid4().hex[:12]
+    remote = f"/data/local/tmp/pdc/rec_{tag}.mp4"
+    qremote = shlex.quote(remote)
     _sh(s, "mkdir -p /data/local/tmp/pdc")
     op = current_op()
     if op is not None:
-        op.on_cancel(lambda: proc.run([adb_exe(), "-s", s, "shell", "pkill", "-f", "screenrecord"], timeout=10))
-    _ok(_adb(["shell", "screenrecord", "--time-limit", str(secs), remote], s, timeout=secs + 20), "screenrecord")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    _ok(_adb(["pull", remote, str(target)], s, timeout=120), "pull")
-    _adb(["shell", "rm", "-f", remote], s, timeout=15)
+        # Stop only THIS recording: the process whose command line holds the unique file name (other
+        # screenrecord sessions on the device are left alone).
+        # The "[x]" bracket keeps the pattern from matching the killing shell's own command line.
+        pattern = shlex.quote(f"screenrecord.*rec_[{tag[0]}]{tag[1:]}")
+        op.on_cancel(lambda: _adb_plain(
+            s, f"for p in $(pgrep -f {pattern}); do kill -INT $p; done; true", timeout=10))
+    try:
+        _ok(_adb(["shell", f"screenrecord --time-limit {secs} {qremote}"], s, timeout=secs + 20), "screenrecord")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _ok(_adb(["pull", remote, str(target)], s, timeout=120), "pull")
+    finally:
+        _adb_plain(s, f"rm -f {qremote}")
     return {"serial": s, "path": str(target), "seconds": secs, "bytes": target.stat().st_size}
 
 
@@ -290,6 +352,7 @@ def _install_classify(params: dict[str, Any]) -> tuple[set[str], str]:
     apk = safe_path(params.get("apk_path") or "")
     if not apk.is_file() or apk.suffix.casefold() != ".apk":
         raise ValueError("APK_NOT_FOUND")
+    params["apk_sha256"] = file_sha256(apk)  # the approval digest covers the exact APK content
     pkg = _apk_package(apk)
     routine = test_package_ok(pkg) and apk_path_ok(apk)
     return {"filesystem"}, "routine" if routine else "security"
@@ -298,13 +361,23 @@ def _install_classify(params: dict[str, Any]) -> tuple[set[str], str]:
 @gated({"android"}, classify=_install_classify, grant="adb_routine")
 def adb_install(apk_path: str, serial: str = "", approval_id: str | None = None) -> dict[str, Any]:
     """Install (or replace, keeping data) an APK. Test packages from the owner's APK folders install under the
-    standing grant; any other package needs an operator approval."""
+    standing grant; any other package needs an operator approval (bound to the APK's SHA-256)."""
     s = _serial(serial or None)
     apk = safe_path(apk_path)
-    pkg = _apk_package(apk)
-    res = _adb(["install", "-r", "-t", str(apk)], s, timeout=300)
-    out = _ok(res, "install")
-    return {"serial": s, "package": pkg, "result": out.strip()[-500:]}
+    work = proc.tempdir()  # private copy under the extension state: the source can no longer be swapped
+    try:
+        copy = work / "install.apk"
+        shutil.copyfile(apk, copy)
+        sha = verify_bound_hash("apk_sha256", copy)
+        pkg = _apk_package(copy)
+        op = current_op()
+        if op is not None and op.risk == "routine" and not (test_package_ok(pkg) and apk_path_ok(apk)):
+            raise PermissionError("APK_NO_LONGER_ROUTINE")
+        res = _adb(["install", "-r", "-t", str(copy)], s, timeout=300)
+        out = _ok(res, "install")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return {"serial": s, "package": pkg, "sha256": sha, "result": out.strip()[-500:]}
 
 
 def _pkg_classify(params: dict[str, Any], destructive: bool = False) -> tuple[set[str], str]:
@@ -334,8 +407,13 @@ def adb_app_start(package: str, serial: str = "", activity: str = "", approval_i
     else:
         res = _adb(["shell", "monkey", "-p", package, "-c", "android.intent.category.LAUNCHER", "1"], s, timeout=60)
     out = _ok(res, "start")
+    combined = out + "\n" + (res.get("stderr") or "")
+    failed = any(m in combined for m in START_FAILURE_MARKERS)
     pid = _sh(s, f"pidof {package} || true").strip()
-    return {"serial": s, "package": package, "running": bool(pid), "pid": pid, "output": out.strip()[-800:]}
+    result = {"serial": s, "package": package, "running": bool(pid), "pid": pid, "output": out.strip()[-800:]}
+    if failed:  # am/monkey exit 0 even when nothing was started
+        result.update(status="FAILED", code="APP_START_FAILED", stderr=(res.get("stderr") or "").strip()[-400:])
+    return result
 
 
 @gated({"android"}, classify=_pkg_classify, grant="adb_routine")
@@ -356,14 +434,16 @@ def adb_push(local_path: str, remote_path: str, serial: str = "") -> dict[str, A
     if not device_path_ok(remote_path):
         raise ValueError("DEVICE_PATH_OUTSIDE_SCOPE")
     parent = remote_path.rsplit("/", 1)[0]
-    _adb(["shell", "mkdir", "-p", parent], s, timeout=15)
+    _adb(["shell", "mkdir -p " + shlex.quote(parent)], s, timeout=15)
     return {"serial": s, "remote_path": remote_path,
             "result": _ok(_adb(["push", str(local), remote_path], s, timeout=600), "push").strip()[-300:]}
 
 
-@gated({"android", "filesystem"}, grant="adb_routine")
-def adb_pull(remote_path: str, local_path: str, serial: str = "", overwrite: bool = False) -> dict[str, Any]:
-    """Copy a device file from scopes.android_device_dirs to a local path in the owner's scope."""
+@gated({"android", "filesystem"}, grant="adb_routine", classify=existing_dest_classify("local_path"))
+def adb_pull(remote_path: str, local_path: str, serial: str = "", overwrite: bool = False,
+             approval_id: str | None = None) -> dict[str, Any]:
+    """Copy a device file from scopes.android_device_dirs to a local path in the owner's scope. Replacing an
+    existing local file needs an operator approval and the File Deletion switch."""
     s = _serial(serial or None)
     if not device_path_ok(remote_path):
         raise ValueError("DEVICE_PATH_OUTSIDE_SCOPE")
@@ -378,12 +458,25 @@ def adb_pull(remote_path: str, local_path: str, serial: str = "", overwrite: boo
 def readonly_shell(argv: list[str]) -> bool:
     if not argv or not all(isinstance(a, str) and SAFE_ARG.match(a) for a in argv):
         return False
+    if any(".." in a.split("/") for a in argv):
+        return False
     head = argv[0]
     if head not in READONLY_SHELL:
         return False
     subs = READONLY_SHELL[head]
     if subs is not None and (len(argv) < 2 or argv[1] not in subs):
         return False
+    if head == "cmd":  # only "cmd package list ..."; every other cmd package verb mutates
+        return len(argv) >= 3 and argv[2] == "list"
+    if head == "wm":
+        return len(argv) == 2
+    if head == "dumpsys":
+        if len(argv) > 3:
+            return False
+        rest = [a.casefold() for a in argv[1:]]
+        if any(a in DUMPSYS_REFUSED or a.lstrip("-").startswith("force") for a in rest):
+            return False
+        return len(argv) < 3 or argv[2].startswith("-")
     if head == "cat":
         return len(argv) >= 2 and all(any(a == p or a.startswith(p) for p in CAT_OK) for a in argv[1:])
     if head == "top":

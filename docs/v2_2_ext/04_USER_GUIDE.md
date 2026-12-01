@@ -45,11 +45,15 @@ the module is ON. On the workstation:
 python -m pdc_ext.approve show <approval_id>
 python -m pdc_ext.approve grant <approval_id>
 ```
-`grant` shows the exact parameters and asks you to type the last 8 characters of the digest. The client then
-repeats the call with `approval_id`. An approval is single-use, expires after 15 minutes and is void after an
-Emergency Stop.
+`grant` shows the exact parameters, asks for the owner passphrase and then for the last 8 characters of the
+digest (a wrong passphrase exits with `REFUSED`). The client then repeats the call with `approval_id`. An
+approval is single-use, expires after 15 minutes and is void after an Emergency Stop. When the approval covers
+a file (APK, compose file, script or executable), its SHA-256 is part of the approval: if the file changes
+before the call runs, the call is refused with `CONTENT_CHANGED_SINCE_APPROVAL`.
 
-Always needs an approval: file deletion (to the Recycle Bin), replacing an existing file by copy/move,
+Always needs an approval: file deletion (to the Recycle Bin only; refused with `RECYCLE_BIN_UNAVAILABLE` where
+Windows would delete permanently), replacing an existing file by copy/move, `write_text_file(overwrite=true)`,
+`replace_text`, archive or `adb_pull` over an existing file (these also need the File Deletion switch),
 process kill, service start/stop/restart, software deployment, `git push`, `docker compose up/down`, ADB
 install/start/stop/uninstall of a non-test package, `adb_shell` outside the read-only list, any free-form
 PowerShell/CMD text, interpreters (python, node, pwsh...), executables outside the terminal catalog,
@@ -76,6 +80,13 @@ Unmediated actions (scripts, interpreters, sessions) are refused outright while 
 - Remote work already started (ssh commands, containers from `compose up -d`, processes inside WSL) is not
   stopped by Emergency Stop; `control_status` lists these as *not haltable*.
 - Text checks on scripts (deletion words, control-state paths) are best effort.
+- File tools never write into the extension's own code (the repository's Python packages and root files),
+  the Python installation or the control state (`PATH_IN_PROTECTED_CODE`, `PATH_IN_PROTECTED_CONTROL_STATE`).
+- Desktop input is refused on the Control Center, UAC/credential windows, console and terminal windows and
+  the Run dialog, and `win+r` is refused. Desktop input is still not mediated in general: it acts with your
+  rights on whatever window is in front.
+- Catalog commands (routine, no prompt) count only when the program is a real `.exe` in System32 or a known
+  tool folder; a renamed script or a copy elsewhere needs an approval.
 
 ## 6. Troubleshooting
 

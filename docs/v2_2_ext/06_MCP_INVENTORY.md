@@ -15,7 +15,7 @@ Total: 97 tools.
 | `adb_logcat` | android | routine | yes | serial, lines, package, filterspec, max_chars | Dump recent logcat lines (max 5000), optionally only one package's process (``package``) and/or a |
 | `adb_metrics` | android | routine | yes | serial, sample_ms | Live metrics: CPU utilisation over a short sample, RAM, load average, battery and temperatures. |
 | `adb_perf_sample` | android | routine | yes | package, serial, reset_frames, seconds | Performance sample of a running app: CPU% of its process over ``seconds``, PSS memory and frame stats |
-| `adb_pull` | android, filesystem | routine | no | remote_path, local_path, serial, overwrite | Copy a device file from scopes.android_device_dirs to a local path in the owner's scope. |
+| `adb_pull` | android, filesystem | routine | no | remote_path, local_path, serial, overwrite, approval_id | Copy a device file from scopes.android_device_dirs to a local path in the owner's scope. |
 | `adb_push` | android, filesystem | routine | no | local_path, remote_path, serial | Copy a local file (owner scope) to the device, only inside scopes.android_device_dirs. |
 | `adb_screenrecord` | android, filesystem | routine | no | serial, seconds, local_path | Record the screen for 1-60 s to an MP4 in the owner's scope; the device temp file is removed. |
 | `adb_screenshot` | android, filesystem | routine | no | serial, local_path | Capture the device screen as PNG into a local file inside the owner's scope (default D:\Temp\pdc_ext\captures). |
@@ -59,7 +59,7 @@ Total: 97 tools.
 | `binary_upload_finish` | filesystem | routine | no | upload_id | Verify the SHA-256 and publish the uploaded file. |
 | `binary_upload_status` | filesystem | routine | yes | upload_id | Bytes received so far (resume support). |
 | `create_directory` | filesystem | routine | no | path | Create a directory (and parents) inside the owner's scope. |
-| `fs_archive_create` | filesystem | routine | no | paths, zip_path, overwrite | Create a ZIP from files/folders inside the scope (deflate). |
+| `fs_archive_create` | filesystem | routine | no | paths, zip_path, overwrite, approval_id | Create a ZIP from files/folders inside the scope (deflate). |
 | `fs_archive_extract` | filesystem | routine | no | zip_path, destination | Extract a ZIP into a new or empty folder inside the scope. Entries escaping the folder (zip-slip), |
 | `fs_checksum` | filesystem | routine | yes | path, algorithm | Hash a file (sha256, sha1, md5, sha512); works for large files in 1 MiB chunks. |
 | `fs_copy` | filesystem | routine | no | source, destination, overwrite, approval_id | Copy a file or directory tree inside the scope. Replacing an existing destination needs an approval. |
@@ -68,10 +68,10 @@ Total: 97 tools.
 | `fs_stat` | filesystem | routine | yes | path | Metadata: type, size, timestamps (UTC), attributes, read-only flag. |
 | `list_directory` | filesystem | routine | yes | path, limit | List a directory inside the owner's file-system scope. |
 | `read_text_file` | filesystem | routine | yes | path, max_chars | Read a UTF-8 text file (max 10 MiB) with a bounded response. |
-| `replace_text` | filesystem | routine | no | path, old, new, expected_replacements | Replace exact text in a UTF-8 file only when the match count equals expected_replacements. |
+| `replace_text` | filesystem | routine | no | path, old, new, expected_replacements, approval_id | Replace exact text in a UTF-8 file only when the match count equals expected_replacements. |
 | `ssh_download` | filesystem, network, ssh | routine | no | host, remote_path, local_path, overwrite, timeout | Copy one file from an allowlisted SSH host into the owner's scope. |
 | `ssh_upload` | filesystem, network, ssh | routine | no | host, local_path, remote_path, overwrite, timeout | Copy one local file (owner scope) to an allowlisted SSH host. |
-| `write_text_file` | filesystem | routine | no | path, content, overwrite | Create a text file, or replace one only when overwrite=true. |
+| `write_text_file` | filesystem | routine | no | path, content, overwrite, approval_id | Create a text file, or replace one only when overwrite=true. |
 | `net_diagnostics` | network | routine | yes | kind, target, port, timeout_s | Network diagnostics. kind: ipconfig / routes / listening_ports / dns (target host) / tcp (target, port: |
 | `ssh_hosts_list` | network, ssh | routine | yes |  | SSH host aliases this gateway may reach (alias, host, user, port). Keys are never returned. |
 | `ssh_run` | network, ssh | routine | no | host, command, timeout | Run one command on an allowlisted SSH host (key auth, no forwarding, strict host keys, destructive |

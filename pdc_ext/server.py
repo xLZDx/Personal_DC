@@ -91,6 +91,10 @@ def control_status() -> dict[str, Any]:
                       "(python, node, pwsh, cmd, wscript...) or of any executable outside the catalog",
                       "terminal_session_*", "wsl_exec", "desktop_app_launch of an arbitrary path"],
             "rule": "each call needs an operator approval and is refused while any module is OFF",
+            "notes": ["desktop input (desktop_mouse, desktop_keyboard, desktop_window_activate) acts on "
+                      "whatever window has focus; it is refused for shell/terminal windows, the Run dialog, "
+                      "the tray panel and Win+R, but what a GUI application does with the input is not "
+                      "mediated by the Module Control Center"],
         },
         "not_haltable": ["remote ssh commands already sent", "containers left running by docker_compose_up",
                          "work inside WSL after the wsl.exe client is killed"],
@@ -151,6 +155,10 @@ class BearerGuard:
         self._lock = threading.Lock()
         self._history: collections.deque[float] = collections.deque()
         self._active = 0
+        self._denials: collections.deque[float] = collections.deque()
+        self._suppressed = 0
+
+    DENIAL_AUDITS_PER_MIN = 20
 
     @staticmethod
     async def _send(send: Any, status: int, body: dict[str, Any]) -> None:
@@ -178,14 +186,7 @@ class BearerGuard:
             await self._send(send, 404, {"error": "NOT_FOUND"})
             return
         headers = {k.lower(): v for k, v in scope.get("headers", [])}
-        auth = headers.get(b"authorization", b"")
-        if not auth.startswith(b"Bearer ") or not hmac.compare_digest(auth[7:].strip(), self._token):
-            try:
-                audit.record("auth", "DENIED", actor="http", reason="bad_or_missing_token")
-            except audit.AuditError:
-                pass
-            await self._send(send, 401, {"error": "UNAUTHORIZED"})
-            return
+        # Rate limit first: a flood of bad tokens must not turn into a flood of audit writes.
         now = time.monotonic()
         with self._lock:
             while self._history and self._history[0] <= now - 60:
@@ -196,6 +197,26 @@ class BearerGuard:
                 self._active += 1
         if not allowed:
             await self._send(send, 429, {"error": "RATE_LIMITED"})
+            return
+        auth = headers.get(b"authorization", b"")
+        if not auth.startswith(b"Bearer ") or not hmac.compare_digest(auth[7:].strip(), self._token):
+            with self._lock:
+                self._active -= 1
+                while self._denials and self._denials[0] <= now - 60:
+                    self._denials.popleft()
+                write_audit = len(self._denials) < self.DENIAL_AUDITS_PER_MIN
+                if write_audit:
+                    self._denials.append(now)
+                    suppressed, self._suppressed = self._suppressed, 0
+                else:
+                    self._suppressed += 1
+            if write_audit:
+                try:
+                    audit.record("auth", "DENIED", actor="http", reason="bad_or_missing_token",
+                                 suppressed_since_last=suppressed)
+                except audit.AuditError:
+                    pass
+            await self._send(send, 401, {"error": "UNAUTHORIZED"})
             return
         try:
             keep = (b"accept", b"content-type", b"content-length", b"mcp-protocol-version", b"mcp-session-id",
@@ -246,6 +267,11 @@ def main() -> None:
     init_approval_key()
     GATE.port = PORT
     GATE.start_watcher()
+    # Child processes started by bare name must not find look-alikes in the repo root (Windows searches
+    # the cwd): run from the extension's own run directory once every module is imported.
+    run_dir = state_root() / "run"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    os.chdir(run_dir)
     audit.record("server.start", "OK", actor="system", port=PORT, tools=len(REGISTERED),
                  control=store().status().get("state"))
     print(json.dumps({"listening": f"http://127.0.0.1:{PORT}/mcp", "tools": len(REGISTERED),
