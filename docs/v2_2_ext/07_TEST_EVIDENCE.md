@@ -61,6 +61,16 @@ SPTR was not installed, launched or built (operator 2026-12-01); the fixture app
 | D3 desktop activate/click on the Control Center window | refused `CONTROL_CENTER_WINDOW` |
 | Review round 2 bypasses (after the fixes), each called through MCP | renamed `git.bat` with `status` → `APPROVAL_REQUIRED`; `python version` → `APPROVAL_REQUIRED`; `git diff --no-index` → `APPROVAL_REQUIRED`; `git remote set-url` → `APPROVAL_REQUIRED`; `write_text_file` to `<repo>\win32clipboard.py` and `<repo>\pdc_ext\evil.py` → `REFUSED PATH_IN_PROTECTED_CODE`; `adb_shell cmd package uninstall` → `APPROVAL_REQUIRED`; `dumpsys battery set level 5` → `APPROVAL_REQUIRED`; `cat /sys/class/thermal/../../../sdcard/x` → `APPROVAL_REQUIRED`; `dumpsys battery` (read) → runs; `adb_push` to `.../a;id;b/f` → `DEVICE_PATH_OUTSIDE_SCOPE`; `adb_screenshot` over an existing file → refused; `desktop_keyboard win+r` → `INPUT_REFUSED:WIN_R_RUN_DIALOG` |
 
+### Review round 3 (fix check of round 2) — live after the fixes
+
+`ext_smoke.py` 30/30 (`evidence/smoke-20261201-180609.json`). Bypass attempts through MCP:
+`write_text_file` to `D:\flutter\bin\git.exe` and into `platform-tools` → `REFUSED PATH_IN_PROTECTED_CODE`;
+`git log --outp=<file>` (abbreviated `--output`) → `APPROVAL_REQUIRED`; `desktop_keyboard ctrl+shift+esc` →
+`INPUT_REFUSED:SYSTEM_CHORD`; `desktop_keyboard win` → `INPUT_REFUSED:WIN_KEY`; typing text into a window
+whose program is not in `desktop_input_apps` → `APPROVAL_REQUIRED`; `adb_shell logcat -d -c` →
+`APPROVAL_REQUIRED`, `logcat -d -t 5` runs; `ssh_download(overwrite=true)` onto an existing file →
+`APPROVAL_REQUIRED`; `adb_devices` → 2 devices.
+
 ## 6. Regression tests after review round 2
 
 Run by functional-test-reviewer on the review-fix code, named files only:
@@ -76,6 +86,12 @@ approval not spent when the admit audit fails; renamed/copied executables and da
 unmediated; protected code paths; ADB shell allowlist and device paths; overwrite needs File Deletion and an
 approval; `DESTINATION_EXISTS`; content-bound approvals; idle session limit; `approve grant` passphrase;
 rate-limited denial audit.
+
+Round 3 regression (functional-test-reviewer, new file `tests_ext/test_ext14_round3_regressions.py`, 68 tests):
+`python -m pytest tests_ext/test_ext02_control_state.py tests_ext/test_ext03_gate.py tests_ext/test_ext04_terminal.py tests_ext/test_ext06_filesystem.py tests_ext/test_ext13_review_regressions.py tests_ext/test_ext14_round3_regressions.py -q -p no:cacheprovider -W ignore -o addopts="" -rf`
+-> first run `1 failed, 238 passed` (product gap: `terminal_session_send` answered `ENDED` instead of
+`SESSION_CLOSED` for a closed session; fixed), re-run `239 passed in 84.47s`. One round-2 test adapted on
+purpose: a closed session stays readable for 10 minutes instead of `SESSION_NOT_FOUND`.
 
 Not covered by unit tests (need a device or too slow), covered live in §4/§5 or open: APK hash binding in
 `adb_install`, `command_execute` timeout stop, `fs_delete` Recycle Bin checks, `ensure_adb_server`.

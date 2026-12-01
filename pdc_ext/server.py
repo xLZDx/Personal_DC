@@ -89,12 +89,19 @@ def control_status() -> dict[str, Any]:
         "not_mediated": {
             "paths": ["command_execute/command_start with shell=powershell|cmd", "exec of interpreters "
                       "(python, node, pwsh, cmd, wscript...) or of any executable outside the catalog",
-                      "terminal_session_*", "wsl_exec", "desktop_app_launch of an arbitrary path"],
+                      "terminal_session_*", "wsl_exec", "desktop_app_launch of an arbitrary path",
+                      "desktop_mouse/desktop_keyboard into an app outside scopes.desktop_input_apps"],
             "rule": "each call needs an operator approval and is refused while any module is OFF",
-            "notes": ["desktop input (desktop_mouse, desktop_keyboard, desktop_window_activate) acts on "
-                      "whatever window has focus; it is refused for shell/terminal windows, the Run dialog, "
-                      "the tray panel and Win+R, but what a GUI application does with the input is not "
-                      "mediated by the Module Control Center"],
+            "notes": ["desktop input (desktop_mouse, desktop_keyboard) is routine only into apps whose process "
+                      "the owner listed in scopes.desktop_input_apps (default empty); input into any other "
+                      "window is unmediated: one operator approval per call, bound to the foreground window "
+                      "and process (re-checked before every event, FOREGROUND_CHANGED otherwise), refused "
+                      "while any module is OFF",
+                      "always refused, even with an approval: Windows-key chords, ctrl+shift+esc, ctrl+alt+del, "
+                      "shell/terminal windows, the Run dialog, Explorer/desktop/taskbar, Start, Search, Task "
+                      "Manager, the tray panel and UAC/credential windows",
+                      "what a listed GUI application does with routine input is not mediated by the Module "
+                      "Control Center"],
         },
         "not_haltable": ["remote ssh commands already sent", "containers left running by docker_compose_up",
                          "work inside WSL after the wsl.exe client is killed"],
@@ -157,8 +164,10 @@ class BearerGuard:
         self._active = 0
         self._denials: collections.deque[float] = collections.deque()
         self._suppressed = 0
+        self._unauth_history: collections.deque[float] = collections.deque()
 
     DENIAL_AUDITS_PER_MIN = 20
+    UNAUTH_PER_MIN = 600
 
     @staticmethod
     async def _send(send: Any, status: int, body: dict[str, Any]) -> None:
@@ -186,8 +195,39 @@ class BearerGuard:
             await self._send(send, 404, {"error": "NOT_FOUND"})
             return
         headers = {k.lower(): v for k, v in scope.get("headers", [])}
-        # Rate limit first: a flood of bad tokens must not turn into a flood of audit writes.
         now = time.monotonic()
+        auth = headers.get(b"authorization", b"")
+        if not auth.startswith(b"Bearer ") or not hmac.compare_digest(auth[7:].strip(), self._token):
+            # Own counter for unauthenticated requests: a flood of bad tokens can neither exhaust the
+            # authenticated window nor turn into a flood of audit writes.
+            with self._lock:
+                while self._unauth_history and self._unauth_history[0] <= now - 60:
+                    self._unauth_history.popleft()
+                limited = len(self._unauth_history) >= self.UNAUTH_PER_MIN
+                if not limited:
+                    self._unauth_history.append(now)
+                    while self._denials and self._denials[0] <= now - 60:
+                        self._denials.popleft()
+                    write_audit = len(self._denials) < self.DENIAL_AUDITS_PER_MIN
+                    if write_audit:
+                        self._denials.append(now)
+                        suppressed, self._suppressed = self._suppressed, 0
+                    else:
+                        self._suppressed += 1
+                else:
+                    self._suppressed += 1
+            if limited:
+                await self._send(send, 429, {"error": "RATE_LIMITED"})
+                return
+            if write_audit:
+                try:
+                    audit.record("auth", "DENIED", actor="http", reason="bad_or_missing_token",
+                                 suppressed_since_last=suppressed)
+                except audit.AuditError:
+                    pass
+            await self._send(send, 401, {"error": "UNAUTHORIZED"})
+            return
+        # The authenticated window counts only requests that passed the token check.
         with self._lock:
             while self._history and self._history[0] <= now - 60:
                 self._history.popleft()
@@ -197,26 +237,6 @@ class BearerGuard:
                 self._active += 1
         if not allowed:
             await self._send(send, 429, {"error": "RATE_LIMITED"})
-            return
-        auth = headers.get(b"authorization", b"")
-        if not auth.startswith(b"Bearer ") or not hmac.compare_digest(auth[7:].strip(), self._token):
-            with self._lock:
-                self._active -= 1
-                while self._denials and self._denials[0] <= now - 60:
-                    self._denials.popleft()
-                write_audit = len(self._denials) < self.DENIAL_AUDITS_PER_MIN
-                if write_audit:
-                    self._denials.append(now)
-                    suppressed, self._suppressed = self._suppressed, 0
-                else:
-                    self._suppressed += 1
-            if write_audit:
-                try:
-                    audit.record("auth", "DENIED", actor="http", reason="bad_or_missing_token",
-                                 suppressed_since_last=suppressed)
-                except audit.AuditError:
-                    pass
-            await self._send(send, 401, {"error": "UNAUTHORIZED"})
             return
         try:
             keep = (b"accept", b"content-type", b"content-length", b"mcp-protocol-version", b"mcp-session-id",

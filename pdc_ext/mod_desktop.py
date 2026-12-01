@@ -2,7 +2,10 @@
 
 Input safety: before every single mouse or keyboard event the foreground window (and, for clicks, the window
 under the cursor) is checked; input is refused for the Personal DC Control Center, UAC/credential/logon
-windows and windows whose title looks like a password prompt. The clipboard is not read when the owner's
+windows and windows whose title looks like a password prompt, shells/terminals, the Run dialog, Explorer,
+taskbar, Start, Search and Task Manager; Windows-key chords, ctrl+shift+esc and ctrl+alt+del are refused.
+Input is routine only into apps the owner listed in ``scopes.desktop_input_apps``; any other window needs a
+per-call operator approval bound to that window (unmediated risk). The clipboard is not read when the owner's
 password manager marked it private, and secret-looking text is redacted.
 """
 from __future__ import annotations
@@ -18,7 +21,8 @@ from typing import Any
 
 from . import state_root
 from .classify import _sys32, classify_argv
-from .gate import checkpoint, gated
+from .control import store
+from .gate import checkpoint, current_op, gated
 from .scope import ensure_dir, fs_path
 
 from dc_v2.winops.common import redact_text
@@ -38,6 +42,16 @@ SAFE_APPS = {k: str(_sys32() / v) for k, v in {
 SHELL_PROCESSES = {"cmd.exe", "powershell.exe", "pwsh.exe", "conhost.exe", "windowsterminal.exe",
                    "openconsole.exe", "wsl.exe", "bash.exe", "mintty.exe", "powershell_ise.exe", "wslhost.exe"}
 RUN_DIALOG_TITLES = {"run", "выполнить"}
+# Windows shell surfaces (desktop, taskbar, Explorer, Start, Search) and Task Manager: input there can start
+# programs or end processes. Refused always, with or without an approval.
+SHELL_UI_PROCESSES = {"taskmgr.exe", "explorer.exe", "searchhost.exe", "startmenuexperiencehost.exe",
+                      "shellexperiencehost.exe"}
+WIN_KEYS = {"win", "lwin", "rwin"}
+REFUSED_CHORDS = ({"ctrl", "shift", "esc"}, {"ctrl", "alt", "delete"}, {"ctrl", "alt", "del"})
+
+
+class _ForegroundChanged(PermissionError):
+    pass
 
 
 def _tray_pid() -> int | None:
@@ -85,6 +99,8 @@ def _input_refused(info: dict[str, Any]) -> str | None:
         return reason
     if info["process"] in SHELL_PROCESSES:
         return "SHELL_WINDOW"
+    if info["process"] in SHELL_UI_PROCESSES:
+        return "SHELL_UI_WINDOW"
     if info.get("class") == "#32770" and (info["title"] or "").strip().casefold() in RUN_DIALOG_TITLES:
         return "RUN_DIALOG"
     if info.get("class") in ("ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS"):
@@ -92,22 +108,91 @@ def _input_refused(info: dict[str, Any]) -> str | None:
     return None
 
 
+def _target_window(point: tuple[int, int]) -> int:
+    import win32gui
+
+    hwnd = win32gui.WindowFromPoint(point)
+    if not hwnd:
+        return 0
+    return win32gui.GetAncestor(hwnd, 2) or hwnd  # GA_ROOT
+
+
 def _guard_foreground(point: tuple[int, int] | None = None) -> None:
+    """Right before each input event: refusals, then the window the admission (and approval) was bound to."""
     import win32gui
 
     checkpoint()
+    op = current_op()
+    bound = op.params if op is not None else {}
     fg = win32gui.GetForegroundWindow()
-    if fg:
-        reason = _input_refused(_describe(fg))
+    fg_info = _describe(fg) if fg else None
+    if fg_info:
+        reason = _input_refused(fg_info)
         if reason:
             raise PermissionError(f"INPUT_REFUSED:{reason}")
+    if "foreground_hwnd" in bound:
+        # a click legitimately brings the bound target window to the front
+        ok = {(bound["foreground_hwnd"], bound.get("foreground_process"))}
+        if bound.get("target_hwnd"):
+            ok.add((bound["target_hwnd"], bound.get("target_process")))
+        if not fg_info or (fg_info["hwnd"], fg_info["process"]) not in ok:
+            raise _ForegroundChanged("FOREGROUND_CHANGED")
     if point is not None:
-        hwnd = win32gui.WindowFromPoint(point)
-        if hwnd:
-            root = win32gui.GetAncestor(hwnd, 2)  # GA_ROOT
-            reason = _input_refused(_describe(root or hwnd))
+        target = _target_window(point)
+        if target:
+            t_info = _describe(target)
+            reason = _input_refused(t_info)
             if reason:
                 raise PermissionError(f"INPUT_REFUSED:{reason}")
+            if "target_hwnd" in bound and (t_info["hwnd"] != bound["target_hwnd"]
+                                           or t_info["process"] != bound.get("target_process")):
+                raise _ForegroundChanged("FOREGROUND_CHANGED")
+        elif "target_hwnd" in bound and bound["target_hwnd"]:
+            raise _ForegroundChanged("FOREGROUND_CHANGED")
+
+
+def _chord_refusal(keys: str) -> str | None:
+    parts = {k.strip().casefold() for k in (keys or "").split("+") if k.strip()}
+    if parts & WIN_KEYS:
+        return "INPUT_REFUSED:WIN_KEY"
+    if any(chord <= parts for chord in REFUSED_CHORDS):
+        return "INPUT_REFUSED:SYSTEM_CHORD"
+    return None
+
+
+def _input_classify(params: dict[str, Any]) -> tuple[set[str], str]:
+    """Desktop input is routine only into a window whose process the owner listed in
+    ``scopes.desktop_input_apps``; anything else is unmediated (per-call approval, all modules ON). The
+    approval is bound to the foreground (and, for the mouse, the target) window and process."""
+    import win32gui
+
+    refusal = _chord_refusal(params.get("keys") or "")
+    if refusal:
+        raise ValueError(refusal)
+    fg = win32gui.GetForegroundWindow()
+    if not fg:
+        raise ValueError("INPUT_REFUSED:NO_FOREGROUND_WINDOW")
+    fg_info = _describe(fg)
+    reason = _input_refused(fg_info)
+    if reason:
+        raise ValueError(f"INPUT_REFUSED:{reason}")
+    params["foreground_hwnd"] = fg_info["hwnd"]
+    params["foreground_process"] = fg_info["process"]
+    procs_in = [fg_info["process"]]
+    if "x" in params and "y" in params:  # mouse
+        target = _target_window((int(params["x"]), int(params["y"])))
+        t_info = _describe(target) if target else None
+        if t_info:
+            reason = _input_refused(t_info)
+            if reason:
+                raise ValueError(f"INPUT_REFUSED:{reason}")
+        params["target_hwnd"] = t_info["hwnd"] if t_info else 0
+        params["target_process"] = t_info["process"] if t_info else ""
+        procs_in.append(params["target_process"])
+    allowed = {a.strip().casefold() for a in store().read()["scopes"].get("desktop_input_apps", [])}
+    if all(p and p in allowed for p in procs_in):
+        return set(), "routine"
+    return set(), "unmediated"
 
 
 @gated({"desktop", "filesystem"})
@@ -174,15 +259,25 @@ def desktop_window_activate(hwnd: int) -> dict[str, Any]:
     return {"hwnd": hwnd, "foreground_now": win32gui.GetForegroundWindow() == hwnd, "title": info["title"]}
 
 
-@gated({"desktop"})
-def desktop_mouse(action: str, x: int = 0, y: int = 0, amount: int = 0) -> dict[str, Any]:
+@gated({"desktop"}, classify=_input_classify)
+def desktop_mouse(action: str, x: int = 0, y: int = 0, amount: int = 0,
+                  approval_id: str | None = None) -> dict[str, Any]:
     """Mouse: action move|click|double_click|right_click|scroll at screen coordinates (x, y).
-    ``amount`` is wheel notches for scroll (positive = up)."""
+    ``amount`` is wheel notches for scroll (positive = up). Routine only when the foreground window and the
+    window under the point belong to an app in the owner's ``desktop_input_apps`` scope; otherwise one
+    operator approval per call, bound to those windows (a different window in front -> FOREGROUND_CHANGED)."""
+    if action not in ("move", "click", "double_click", "right_click", "scroll"):
+        raise ValueError("UNKNOWN_ACTION")
+    try:
+        return _mouse(action, int(x), int(y), int(amount))
+    except _ForegroundChanged:
+        return {"status": "REFUSED", "code": "FOREGROUND_CHANGED", "action": action}
+
+
+def _mouse(action: str, x: int, y: int, amount: int) -> dict[str, Any]:
     import win32api
     import win32con
 
-    if action not in ("move", "click", "double_click", "right_click", "scroll"):
-        raise ValueError("UNKNOWN_ACTION")
     _guard_foreground((int(x), int(y)))
     win32api.SetCursorPos((int(x), int(y)))
     events = {"click": [(win32con.MOUSEEVENTF_LEFTDOWN, win32con.MOUSEEVENTF_LEFTUP)],
@@ -219,19 +314,32 @@ def _send_unicode(ch: str) -> None:
 
 VK = {"enter": 0x0D, "tab": 0x09, "esc": 0x1B, "backspace": 0x08, "delete": 0x2E, "up": 0x26, "down": 0x28,
       "left": 0x25, "right": 0x27, "home": 0x24, "end": 0x23, "pageup": 0x21, "pagedown": 0x22,
-      "ctrl": 0x11, "shift": 0x10, "alt": 0x12, "win": 0x5B, "space": 0x20,
-      **{f"f{i}": 0x6F + i for i in range(1, 13)}}
+      "ctrl": 0x11, "shift": 0x10, "alt": 0x12, "space": 0x20,
+      **{f"f{i}": 0x6F + i for i in range(1, 13)}}  # no Windows key: chords with win/lwin/rwin are refused
 
 
-@gated({"desktop"})
-def desktop_keyboard(text: str = "", keys: str = "") -> dict[str, Any]:
+@gated({"desktop"}, classify=_input_classify)
+def desktop_keyboard(text: str = "", keys: str = "", approval_id: str | None = None) -> dict[str, Any]:
     """Type ``text`` (Unicode) and/or press a key chord like ``ctrl+s`` or ``alt+tab`` into the foreground
-    window. Max 2000 characters. Refused while a protected window is in front (checked before each event)."""
+    window. Max 2000 characters. Routine only when the foreground app is in the owner's
+    ``desktop_input_apps`` scope; otherwise one operator approval per call bound to that window (another
+    window in front -> FOREGROUND_CHANGED). Always refused: Windows-key chords, ctrl+shift+esc,
+    ctrl+alt+del, shells, Explorer/taskbar/Start/Search, Task Manager and protected windows."""
+    if len(text) > 2000:
+        raise ValueError("TEXT_TOO_LONG")
+    try:
+        return _keyboard(text, keys)
+    except _ForegroundChanged:
+        return {"status": "REFUSED", "code": "FOREGROUND_CHANGED"}
+
+
+def _keyboard(text: str, keys: str) -> dict[str, Any]:
     import win32api
     import win32con
 
-    if len(text) > 2000:
-        raise ValueError("TEXT_TOO_LONG")
+    refusal = _chord_refusal(keys)
+    if refusal:
+        raise PermissionError(refusal)
     for ch in text:
         _guard_foreground()
         _send_unicode(ch)
@@ -245,8 +353,6 @@ def desktop_keyboard(text: str = "", keys: str = "") -> dict[str, Any]:
                 codes.append(ord(k.upper()))
             else:
                 raise ValueError(f"UNKNOWN_KEY:{k}")
-        if "win" in parts and "r" in parts:
-            raise PermissionError("INPUT_REFUSED:WIN_R_RUN_DIALOG")
         _guard_foreground()
         for c in codes:
             win32api.keybd_event(c, 0, 0, 0)

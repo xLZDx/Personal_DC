@@ -39,7 +39,17 @@ def write_protected(path: Path) -> bool:
         return True
     if _under(repo, [p]):  # moving/deleting an ancestor of the code
         return True
+    # Trusted tool folders: an executable planted there would be a catalog command (classify.py).
+    tools = _tool_roots()
+    if _under(p, tools) or any(_under(t, [p]) for t in tools):
+        return True
     return _under(p, _interpreter_roots())
+
+
+def _tool_roots() -> list[str]:
+    from .classify import ANDROID_SDK, FLUTTER_ROOT, TOOL_DIRS
+
+    return [*TOOL_DIRS, FLUTTER_ROOT, ANDROID_SDK]
 
 
 def fs_path(raw: str, *, write: bool = False) -> Path:

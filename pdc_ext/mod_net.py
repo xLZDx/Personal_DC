@@ -11,6 +11,7 @@ from typing import Any
 
 from . import proc
 from .gate import gated
+from .scope import existing_dest_classify
 
 import personal_dc.server as v1
 
@@ -84,9 +85,11 @@ def ssh_upload(host: str, local_path: str, remote_path: str, overwrite: bool = F
     return v1.ssh_upload(host, local_path, remote_path, overwrite, timeout)
 
 
-@gated({"network", "ssh", "filesystem"})
-def ssh_download(host: str, remote_path: str, local_path: str, overwrite: bool = False, timeout: int = 600) -> dict[str, Any]:
-    """Copy one file from an allowlisted SSH host into the owner's scope."""
+@gated({"network", "ssh", "filesystem"}, classify=existing_dest_classify("local_path"))
+def ssh_download(host: str, remote_path: str, local_path: str, overwrite: bool = False, timeout: int = 600,
+                 approval_id: str | None = None) -> dict[str, Any]:
+    """Copy one file from an allowlisted SSH host into the owner's scope. Replacing an existing local file
+    (overwrite=true) needs an operator approval and the File Deletion switch."""
     from .scope import fs_path
     fs_path(local_path, write=True)
     return v1.ssh_download(host, remote_path, local_path, overwrite, timeout)

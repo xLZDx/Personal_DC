@@ -29,7 +29,7 @@ not changed.
 | EMERGENCY STOP | Refuses every operation, cancels running ones, turns every standing grant OFF, invalidates pending approvals. `control_status` and the panel keep working |
 | Clear Emergency Stop | Asks the passphrase. Grants stay OFF until you turn them on again (Permissions tab) |
 | Modules tab | One switch per module with its description. Child switches (SSH, Git, Docker, WSL, Flutter, Software Installation, File Deletion) also need their parent |
-| Permissions tab | Standing grants (routine work without prompts) and scopes (file roots, device folders, test package prefixes, APK folders, trusted projects) |
+| Permissions tab | Standing grants (routine work without prompts) and scopes (file roots, device folders, test package prefixes, APK folders, trusted projects, desktop input apps) |
 | Activity tab | Running operations (with their modules) and the redacted recent audit |
 
 Rule of thumb: anything that **restricts** applies at once; anything that **permits more** asks for the
@@ -52,12 +52,15 @@ a file (APK, compose file, script or executable), its SHA-256 is part of the app
 before the call runs, the call is refused with `CONTENT_CHANGED_SINCE_APPROVAL`.
 
 Always needs an approval: file deletion (to the Recycle Bin only; refused with `RECYCLE_BIN_UNAVAILABLE` where
-Windows would delete permanently), replacing an existing file by copy/move, `write_text_file(overwrite=true)`,
-`replace_text`, archive or `adb_pull` over an existing file (these also need the File Deletion switch),
+Windows would delete permanently, where the `NoRecycleFiles` policy is set, or for a folder tree over 1 GiB
+when the bin size is unknown), replacing an existing file by copy/move, `write_text_file(overwrite=true)`,
+`replace_text`, archive, `adb_pull` or `ssh_download(overwrite=true)` over an existing file (these also need
+the File Deletion switch),
 process kill, service start/stop/restart, software deployment, `git push`, `docker compose up/down`, ADB
 install/start/stop/uninstall of a non-test package, `adb_shell` outside the read-only list, any free-form
 PowerShell/CMD text, interpreters (python, node, pwsh...), executables outside the terminal catalog,
-interactive terminal sessions, `wsl_exec`, Flutter tests/builds of a project you did not mark as trusted.
+interactive terminal sessions, `wsl_exec`, Flutter tests/builds of a project you did not mark as trusted,
+desktop mouse/keyboard input into an app that is not in `desktop_input_apps`.
 Unmediated actions (scripts, interpreters, sessions) are refused outright while any module is OFF.
 
 ## 4. Android / ADB
@@ -65,12 +68,14 @@ Unmediated actions (scripts, interpreters, sessions) are refused outright while 
 - `adb_devices` lists USB and wireless devices. With more than one device every call needs `serial`.
 - Routine (no prompt, `adb_routine` grant): device info, live metrics (CPU %, RAM, battery, temperatures),
   screenshots and screen recordings (saved under `D:\Temp\pdc_ext\captures` unless you give a path in scope),
-  logcat (bounded, per package or filter spec), read-only shell, push/pull inside `/sdcard/Download/pdc_test`
+  logcat (bounded, per package or filter spec), read-only shell (`logcat` only as a `-d` dump with -v/-t/-T/-b/-s/-e/--pid
+  and tag filters), push/pull inside `/sdcard/Download/pdc_test`
   and `/data/local/tmp/pdc`, install/start/stop/uninstall of `dev.personaldc.*` test packages from the APK
   folders, `adb_perf_sample` (CPU %, PSS, frame statistics of a running app).
 - Flutter integration tests on a chosen phone: `flutter_integration_test(project, serial)`; needs Development
   Tools + Flutter + Android.
-- The ADB server is shared with other tools and is never killed. Older Android versions (8.x) may not expose
+- The ADB server is shared with other tools and is never killed. If it cannot be started the call fails with
+  `ADB_SERVER_START_FAILED`. Older Android versions (8.x) may not expose
   temperatures except the battery's; the result says so.
 
 ## 5. Limits you should know
@@ -81,12 +86,20 @@ Unmediated actions (scripts, interpreters, sessions) are refused outright while 
   stopped by Emergency Stop; `control_status` lists these as *not haltable*.
 - Text checks on scripts (deletion words, control-state paths) are best effort.
 - File tools never write into the extension's own code (the repository's Python packages and root files),
-  the Python installation or the control state (`PATH_IN_PROTECTED_CODE`, `PATH_IN_PROTECTED_CONTROL_STATE`).
-- Desktop input is refused on the Control Center, UAC/credential windows, console and terminal windows and
-  the Run dialog, and `win+r` is refused. Desktop input is still not mediated in general: it acts with your
-  rights on whatever window is in front.
-- Catalog commands (routine, no prompt) count only when the program is a real `.exe` in System32 or a known
-  tool folder; a renamed script or a copy elsewhere needs an approval.
+  the Python installation, the trusted tool folders (Android SDK, Flutter SDK, Git `cmd`, Docker `resources\bin`,
+  `C:\OpenSSH`) or the control state (`PATH_IN_PROTECTED_CODE`, `PATH_IN_PROTECTED_CONTROL_STATE`).
+- Desktop mouse/keyboard input runs without a prompt only into apps you list in the `desktop_input_apps`
+  scope by process name (empty by default), e.g. `python -m pdc_ext.owner scope desktop_input_apps notepad.exe`.
+  Input into any other window needs an approval bound to the window in front; if another window comes to the
+  front before an event, the call stops with `FOREGROUND_CHANGED`. Always refused, even with an approval:
+  Windows-key chords, `ctrl+shift+esc`, `ctrl+alt+del`, the Control Center, UAC/credential windows, console
+  and terminal windows, the Run dialog, Explorer/desktop/taskbar, Start, Search and Task Manager.
+- Catalog commands (routine, no prompt) count only when the program is a real `.exe` in its own folder
+  (System32, Git `cmd`, Android SDK `platform-tools`, Docker `resources\bin`, Flutter `bin`, OpenSSH); a renamed
+  script, a copy elsewhere or a program in another tool's folder needs an approval.
+- A closed terminal session stays readable (final output, `closed: true`) for 10 minutes.
+- The owner console exits with code 3 when a change took effect but its audit record or the approval
+  denial failed (`audit_error`, `approvals_deny_failed` in the output).
 
 ## 6. Troubleshooting
 

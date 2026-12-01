@@ -58,6 +58,23 @@ def _last_hash(path: Path) -> str:
 LOCK_TIMEOUT_S = 5.0
 
 
+def _terminate_torn_tail(path: Path) -> None:
+    """A crash mid-write can leave a last line without its newline: end it so the next record stays whole."""
+    if not path.is_file():
+        return
+    size = path.stat().st_size
+    if size == 0:
+        return
+    with path.open("rb") as fh:
+        fh.seek(size - 1)
+        last = fh.read(1)
+    if last != b"\n":
+        with path.open("ab") as fh:
+            fh.write(b"\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+
+
 @contextlib.contextmanager
 def _process_lock(path: Path) -> Iterator[None]:
     """Cross-process byte lock on ``<audit>.lock`` so two servers/panels never fork the chain."""
@@ -92,6 +109,7 @@ def record(event: str, status: str, actor: str = "mcp", **details: Any) -> None:
         with _LOCK:
             path = audit_file()
             with _process_lock(path):
+                _terminate_torn_tail(path)
                 entry = {
                     "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
                     "event": event,

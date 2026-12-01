@@ -51,7 +51,7 @@ class Op:
     state: str = "running"
     reason: str = ""
     background: bool = False
-    done_check: Callable[[], bool] | None = None
+    done_check: Callable[[], Any] | None = None  # bool, or a status / (done, result) - see _done_status
     cancel_errors: list[str] = field(default_factory=list)
     params: dict[str, Any] = field(default_factory=dict)  # admitted (approval-bound) params incl. classifier hashes
     _callbacks: list[Callable[[], None]] = field(default_factory=list)
@@ -86,6 +86,43 @@ def _safe(cb: Callable[[], None]) -> None:
         cb()
     except Exception:
         pass
+
+
+CANCEL_CALLBACK_JOIN_S = 2.0
+
+
+def _run_cancel_callback(op: "Op", cb: Callable[[], None]) -> None:
+    """Run one cancel callback in its own daemon thread: a callback that hangs cannot stall the watcher or
+    the other callbacks. Errors (and a callback still running after the join timeout) are recorded."""
+    def target() -> None:
+        try:
+            cb()
+        except Exception as exc:
+            op.cancel_errors.append(f"{type(exc).__name__}: {exc}"[:300])
+
+    t = threading.Thread(target=target, name=f"pdc-ext-cancel-{op.id}", daemon=True)
+    t.start()
+    t.join(CANCEL_CALLBACK_JOIN_S)
+    if t.is_alive():
+        op.cancel_errors.append(f"CANCEL_CALLBACK_TIMEOUT: still running after {CANCEL_CALLBACK_JOIN_S}s")
+
+
+def _done_status(value: Any) -> str | None:
+    """Interpret a ``done_check`` result: falsy -> still running; True -> OK; a dict (process result) or a
+    ``(done, result)`` tuple -> the final status by :func:`_result_status`; a string -> that status."""
+    if isinstance(value, tuple):
+        if not value or not value[0]:
+            return None
+        value = value[1] if len(value) > 1 else True
+    if value is None or value is False:
+        return None
+    if value is True:
+        return "OK"
+    if isinstance(value, dict):
+        return _result_status(value)
+    if isinstance(value, str):
+        return value.upper() or "OK"
+    return "OK" if value else None
 
 
 def _result_status(result: Any) -> str:
@@ -253,15 +290,12 @@ class Gate:
                 op.state = "completing"
             callbacks = list(op._callbacks)
         for cb in callbacks:
-            try:
-                cb()
-            except Exception as exc:
-                op.cancel_errors.append(f"{type(exc).__name__}: {exc}"[:300])
+            _run_cancel_callback(op, cb)
         self._audit_safe("cancel", reason, tool=op.tool, op=op.id,
                          callback_errors=list(op.cancel_errors) or None)
 
     def adopt_background(self, parent: Op, label: str, cancel_cb: Callable[[], None],
-                         done_check: Callable[[], bool]) -> Op:
+                         done_check: Callable[[], Any]) -> Op:
         """Keep a job that outlives its tool call (async command, session, recording) under the watcher."""
         op = Op(id="job-" + uuid.uuid4().hex[:12], tool=f"{parent.tool}:{label}", modules=parent.modules,
                 risk=parent.risk, started=time.time(), cancellable=True, background=True,
@@ -280,26 +314,26 @@ class Gate:
 
         Decisions are taken under the lock; cancel callbacks (which may block) run outside it."""
         to_cancel: list[tuple[Op, str]] = []
-        to_finish: list[Op] = []
+        to_finish: list[tuple[Op, str]] = []
         to_fail: list[tuple[Op, str]] = []
         with self.lock:
             for op in list(self.ops.values()):
                 if op.background and op.done_check is not None:
                     try:
-                        done = op.done_check()
+                        done = _done_status(op.done_check())
                     except Exception as exc:
                         to_fail.append((op, f"{type(exc).__name__}: {exc}"[:300]))
                         continue
-                    if done:
-                        to_finish.append(op)
+                    if done is not None:
+                        to_finish.append((op, done))
                         continue
                 if op.cancelled:
                     continue
                 refusal = self.check_state(op.modules, op.risk)
                 if refusal:
                     to_cancel.append((op, refusal["code"]))
-        for op in to_finish:
-            self.finish(op, "CANCELLED" if op.cancelled else "OK")
+        for op, status in to_finish:
+            self.finish(op, "CANCELLED" if op.cancelled else status)
         for op, err in to_fail:
             # A broken done_check must not leave a job running unobserved: stop it, then record FAILED.
             self.cancel(op, "DONE_CHECK_FAILED")

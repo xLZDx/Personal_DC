@@ -86,7 +86,12 @@ def main(argv: list[str] | None = None) -> int:
     except ControlError as exc:
         print(f"REFUSED: {exc.code}")
         return 1
+    except Exception as exc:  # never a traceback: the owner gets one clean line
+        print(f"REFUSED: {type(exc).__name__}: {exc}"[:300])
+        return 1
     print(json.dumps(out, indent=1))
+    if isinstance(out, dict) and (out.get("audit_error") or out.get("approvals_deny_failed")):
+        return 3  # the change is in effect but its record or the approval denial is incomplete
     return 0
 
 

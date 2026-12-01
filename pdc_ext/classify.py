@@ -13,8 +13,13 @@ from pathlib import Path
 from .proc import which
 
 ANDROID_SDK = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or r"D:\android-sdk"
-TOOL_DIRS = [str(Path(ANDROID_SDK) / "platform-tools"), r"D:\flutter\bin",
-             r"C:\Program Files\Docker\Docker\resources\bin", r"C:\Program Files\Git\cmd", r"C:\OpenSSH"]
+ADB_DIR = str(Path(ANDROID_SDK) / "platform-tools")
+FLUTTER_BIN = r"D:\flutter\bin"
+FLUTTER_ROOT = str(Path(FLUTTER_BIN).parent)
+DOCKER_BIN = r"C:\Program Files\Docker\Docker\resources\bin"
+GIT_CMD = r"C:\Program Files\Git\cmd"
+OPENSSH_DIR = r"C:\OpenSSH"
+TOOL_DIRS = [ADB_DIR, FLUTTER_BIN, DOCKER_BIN, GIT_CMD, OPENSSH_DIR]
 
 SYS32_NET = {"ipconfig", "ping", "nslookup", "tracert", "pathping", "getmac", "arp", "netstat", "route"}
 SYS32_SYS = {"whoami", "hostname", "systeminfo", "tasklist", "where", "driverquery", "qwinsta", "query"}
@@ -37,6 +42,12 @@ GIT_CONFIG_READ = {"--get", "--get-all", "--get-regexp"}
 
 
 def _git_flag_refused(arg: str) -> bool:
+    if arg.startswith("--") and len(arg) > 2:
+        # git accepts any unique prefix of a long option (--conte=, --outp=, --no-ind): refuse every
+        # option text that is a prefix of a refused long flag.
+        opt = arg.split("=", 1)[0]
+        if any(flag.startswith("--") and flag.startswith(opt) for flag in GIT_REFUSED_FLAGS):
+            return True
     for flag in GIT_REFUSED_FLAGS:
         if arg == flag or arg.startswith(flag + "="):
             return True
@@ -75,6 +86,18 @@ def _sys32() -> Path:
     return Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
 
 
+def _catalog_dirs() -> dict[str, list[str]]:
+    """Each catalog executable counts only from its own folder: a file planted in another trusted tool
+    folder (e.g. git.exe next to adb.exe) is unmediated."""
+    sys32 = str(_sys32())
+    dirs: dict[str, list[str]] = {b: [sys32] for b in SYS32_NET | SYS32_SYS | {"wsl", "bash", "sh"}}
+    dirs.update({"adb": [ADB_DIR], "git": [GIT_CMD], "docker": [DOCKER_BIN], "docker-compose": [DOCKER_BIN],
+                 "flutter": [FLUTTER_BIN], "dart": [FLUTTER_BIN]})
+    for b in ("ssh", "scp", "sftp"):
+        dirs[b] = [OPENSSH_DIR, str(Path(sys32) / "OpenSSH")]
+    return {b: [_norm_dir(d) for d in ds] for b, ds in dirs.items()}
+
+
 def resolve(exe: str) -> str | None:
     if os.path.isabs(exe):
         return exe if Path(exe).is_file() else None
@@ -100,6 +123,10 @@ def classify_argv(argv: list[str]) -> tuple[set[str], str, str]:
     in_sys32 = _norm_dir(Path(path).parent) == _norm_dir(_sys32())
     if not trusted_executable(path):
         # renamed or user-supplied file (e.g. <dir>\git.bat): never a catalog match
+        return {"terminal"}, "unmediated", path
+    expected = _catalog_dirs().get(base)
+    if expected is None or _norm_dir(Path(path).parent) not in expected:
+        # a catalog name outside its own folder (or a name without one, e.g. python.exe): never a catalog match
         return {"terminal"}, "unmediated", path
 
     if in_sys32 and base in SYS32_NET:

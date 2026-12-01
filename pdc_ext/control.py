@@ -36,7 +36,10 @@ from dc_v2.winops.common import dpapi_protect, dpapi_unprotect
 SCHEMA = "pdc-ext-control/1"
 OWNER_SCHEMA = "pdc-ext-owner/1"
 GRANT_KEYS = ("terminal_catalog", "adb_routine", "dev_build_test", "network_diag")
-SCOPE_KEYS = ("fs_roots", "android_device_dirs", "android_test_packages", "apk_dirs", "trusted_projects")
+SCOPE_KEYS = ("fs_roots", "android_device_dirs", "android_test_packages", "apk_dirs", "trusted_projects",
+              "desktop_input_apps")
+# Scope keys added after the first release: a sealed state written before them reads as the empty list.
+LATER_SCOPE_KEYS = ("desktop_input_apps",)
 PATH_SCOPES = ("fs_roots", "apk_dirs", "trusted_projects")
 SCRYPT = {"n": 2 ** 15, "r": 8, "p": 1}
 MIN_PASSPHRASE = 8
@@ -62,6 +65,7 @@ def default_scopes() -> dict[str, list[str]]:
         "android_test_packages": ["dev.personaldc."],
         "apk_dirs": [str(root / "apk"), str(repo / "tests_ext" / "fixtures")],
         "trusted_projects": [],
+        "desktop_input_apps": [],  # process image names (e.g. notepad.exe) that take routine desktop input
     }
 
 
@@ -128,6 +132,9 @@ class ControlStore:
 
     @staticmethod
     def _validate(body: dict[str, Any]) -> dict[str, Any]:
+        if isinstance(body.get("scopes"), dict):
+            for key in LATER_SCOPE_KEYS:
+                body["scopes"].setdefault(key, [])
         ok = (
             body.get("schema") == SCHEMA
             and isinstance(body.get("seq"), int) and isinstance(body.get("epoch"), int)
@@ -267,20 +274,27 @@ class ControlStore:
             fh.flush()
             os.fsync(fh.fileno())
 
-    def _write_state(self, body: dict[str, Any]) -> None:
+    def _write_state(self, body: dict[str, Any]) -> str | None:
+        """Write the sealed state (raises CONTROL_WRITE_FAILED) and then the last-good copy. Once the primary
+        state is in place the change is in effect: a failed last-good copy is returned as a warning string."""
         sealed = self._seal(body)
         data = json.dumps(sealed, indent=1, sort_keys=True).encode("utf-8")
         self._state_cache = None
         try:
-            self.state_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.state_path.with_suffix(".tmp")
-            self._write_synced(tmp, data)
-            self._replace_retry(tmp, self.state_path)
-            tmp2 = self.last_good.with_suffix(".tmp")
-            self._write_synced(tmp2, data)
-            self._replace_retry(tmp2, self.last_good)
-        except OSError:
-            raise ControlError("CONTROL_WRITE_FAILED") from None
+            try:
+                self.state_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.state_path.with_suffix(".tmp")
+                self._write_synced(tmp, data)
+                self._replace_retry(tmp, self.state_path)
+            except OSError:
+                raise ControlError("CONTROL_WRITE_FAILED") from None
+            try:
+                tmp2 = self.last_good.with_suffix(".tmp")
+                self._write_synced(tmp2, data)
+                self._replace_retry(tmp2, self.last_good)
+            except OSError as exc:
+                return f"LAST_GOOD_WRITE_FAILED:{type(exc).__name__}"
+            return None
         finally:
             self._state_cache = None
 
@@ -378,14 +392,24 @@ class ControlStore:
                     audit.record("control.update", "PENDING", **fields)
                 except Exception:
                     raise ControlError("AUDIT_UNAVAILABLE_PERMITTING_CHANGE_REFUSED") from None
-            self._write_state(new)  # state first: a restriction never waits for the audit
             try:
-                audit.record("control.update", "OK", **fields)
+                last_good_error = self._write_state(new)  # state first: a restriction never waits for the audit
             except Exception as exc:
-                audit_error = f"{type(exc).__name__}:{exc}"
+                if permitting:  # close the PENDING record; the original error is what the caller sees
+                    with contextlib.suppress(Exception):
+                        audit.record("control.update", "FAILED", error=getattr(exc, "code", type(exc).__name__),
+                                     **fields)
+                raise
             result = self.status()  # read under the lock: callers see their own write, not a later one
+        # The OK record is written after the in-process lock is released (a slow audit never blocks a stop).
+        try:
+            audit.record("control.update", "OK", **fields)
+        except Exception as exc:
+            audit_error = f"{type(exc).__name__}:{exc}"
         if audit_error:
             result["audit_error"] = audit_error
+        if last_good_error:
+            result["last_good_error"] = last_good_error
         if newly_stopped:
             result.update(_emergency_post_step(actor))
         return result
@@ -452,10 +476,9 @@ class ControlStore:
             body["epoch"] += 1
             body["updated_at"] = _now()
             body["updated_by"] = actor
-            self._write_state(body)
-        audit.record("control.recover", "OK", actor=actor, restored=restored)
-        post = _emergency_post_step(actor)
-        return {**self.status(), "restored": restored, **post}
+            last_good_error = self._write_state(body)
+        return {**self.status(), "restored": restored,
+                **_after_safe_write("control.recover", actor, last_good_error, restored=restored)}
 
     def reset_owner(self, new_passphrase: str, actor: str = "owner-console") -> dict[str, Any]:
         """Forgotten passphrase: new owner credential, all OFF + Emergency Stop, grants and trust wiped."""
@@ -474,10 +497,8 @@ class ControlStore:
             body = {"schema": SCHEMA, "seq": 1, "epoch": int(time.time()), "initialized_at": now,
                     "updated_at": now, "updated_by": actor, "modules": {k: False for k in KEYS},
                     "emergency_stop": True, "grants": {g: False for g in GRANT_KEYS}, "scopes": scopes}
-            self._write_state(body)
-        audit.record("control.owner_reset", "OK", actor=actor)
-        post = _emergency_post_step(actor)
-        return {**self.status(), **post}
+            last_good_error = self._write_state(body)
+        return {**self.status(), **_after_safe_write("control.owner_reset", actor, last_good_error)}
 
 
 def deny_pending_approvals() -> tuple[int, list[str]]:
@@ -518,6 +539,26 @@ def _emergency_post_step(actor: str) -> dict[str, Any]:
                      approvals_denied=denied, approvals_deny_failed=failed)
     except Exception as exc:
         out["audit_error"] = f"{type(exc).__name__}:{exc}"
+    return out
+
+
+def _after_safe_write(event: str, actor: str, last_good_error: str | None, **fields: Any) -> dict[str, Any]:
+    """Recover/reset epilogue: the stopped state is already written. Audit it (a failure is reported, not
+    raised) and always deny pending approvals. Never raises."""
+    out: dict[str, Any] = {}
+    errors: list[str] = []
+    try:
+        audit.record(event, "OK", actor=actor, **fields)
+    except Exception as exc:
+        errors.append(f"{type(exc).__name__}:{exc}")
+    post = _emergency_post_step(actor)
+    if post.get("audit_error"):
+        errors.append(post.pop("audit_error"))
+    out.update(post)
+    if errors:
+        out["audit_error"] = "; ".join(errors)
+    if last_good_error:
+        out["last_good_error"] = last_good_error
     return out
 
 

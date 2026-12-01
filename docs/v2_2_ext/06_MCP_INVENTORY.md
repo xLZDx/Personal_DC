@@ -25,8 +25,8 @@ Total: 97 tools.
 | `clipboard_read` | desktop | routine | yes | max_chars | Read clipboard text. Content a password manager marked private is not returned; secret-looking text |
 | `clipboard_write` | desktop | routine | no | text | Put text on the clipboard (max 100 000 characters). |
 | `desktop_app_launch` | desktop | routine | no | app, args, approval_id | Start a desktop application. notepad, calc, mspaint, charmap, snippingtool start directly; any other |
-| `desktop_keyboard` | desktop | routine | no | text, keys | Type ``text`` (Unicode) and/or press a key chord like ``ctrl+s`` or ``alt+tab`` into the foreground |
-| `desktop_mouse` | desktop | routine | no | action, x, y, amount | Mouse: action move/click/double_click/right_click/scroll at screen coordinates (x, y). |
+| `desktop_keyboard` | desktop | routine | no | text, keys, approval_id | Type ``text`` (Unicode) and/or press a key chord like ``ctrl+s`` or ``alt+tab`` into the foreground |
+| `desktop_mouse` | desktop | routine | no | action, x, y, amount, approval_id | Mouse: action move/click/double_click/right_click/scroll at screen coordinates (x, y). |
 | `desktop_screenshot` | desktop, filesystem | routine | no | monitor, local_path | PNG screenshot of all monitors (monitor=-1) or one monitor (0-based, see desktop_windows['monitors']). |
 | `desktop_ui_tree` | desktop | routine | yes | hwnd, depth, max_nodes | UI Automation tree of a window (control type, name, automation id, rectangle); password fields are |
 | `desktop_window_activate` | desktop | routine | no | hwnd | Bring a window to the foreground (refused for protected windows). |
@@ -69,7 +69,7 @@ Total: 97 tools.
 | `list_directory` | filesystem | routine | yes | path, limit | List a directory inside the owner's file-system scope. |
 | `read_text_file` | filesystem | routine | yes | path, max_chars | Read a UTF-8 text file (max 10 MiB) with a bounded response. |
 | `replace_text` | filesystem | routine | no | path, old, new, expected_replacements, approval_id | Replace exact text in a UTF-8 file only when the match count equals expected_replacements. |
-| `ssh_download` | filesystem, network, ssh | routine | no | host, remote_path, local_path, overwrite, timeout | Copy one file from an allowlisted SSH host into the owner's scope. |
+| `ssh_download` | filesystem, network, ssh | routine | no | host, remote_path, local_path, overwrite, timeout, approval_id | Copy one file from an allowlisted SSH host into the owner's scope. |
 | `ssh_upload` | filesystem, network, ssh | routine | no | host, local_path, remote_path, overwrite, timeout | Copy one local file (owner scope) to an allowlisted SSH host. |
 | `write_text_file` | filesystem | routine | no | path, content, overwrite, approval_id | Create a text file, or replace one only when overwrite=true. |
 | `net_diagnostics` | network | routine | yes | kind, target, port, timeout_s | Network diagnostics. kind: ipconfig / routes / listening_ports / dns (target host) / tcp (target, port: |

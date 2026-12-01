@@ -23,6 +23,7 @@ from dc_v2.winops.process_tools import get_managed, read_output, stop_managed, w
 
 SESSION_MAX_S = 1800
 SESSION_BUFFER = 1_000_000
+SESSION_KEEP_CLOSED_S = 600  # a closed session stays readable (final output, exit status) this long
 _SESSIONS: dict[str, "Session"] = {}
 _SLOCK = threading.Lock()
 
@@ -159,8 +160,21 @@ def command_start(shell: str = "exec", argv: list[str] | None = None, command: s
     if op is not None:
         GATE.adopt_background(op, managed.meta["id"],
                               lambda: stop_managed(managed, "cancelled_by_control_center"),
-                              lambda: managed.meta["state"] in TERMINAL)
+                              lambda: _background_done(managed))
     return {"status": "STARTED", **command_tools.public_meta(managed.meta)}
+
+
+def _background_done(managed: Any) -> Any:
+    """Watcher done_check of command_start: (done, result) so a non-zero exit is finished FAILED."""
+    state = managed.meta["state"]
+    if state not in TERMINAL:
+        return False
+    if state == "stopped":  # command_cancel or a stop by the owner
+        return True, "STOPPED"
+    result: dict[str, Any] = {"exit_code": managed.meta.get("exit_code"), "timed_out": state == "timed_out"}
+    if state in ("failed_to_start", "output_limit"):
+        result["status"] = "FAILED"
+    return True, result
 
 
 @gated({"terminal"})
@@ -196,6 +210,7 @@ class Session:
         self.base = 0  # byte offset of buf[0] (older output is dropped)
         self.lock = threading.Lock()
         self.closed = False
+        self.closed_at: float | None = None
         self._writer: threading.Thread | None = None
         self.job = procs.Job(kill_on_close=True)
         flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP | procs.CREATE_SUSPENDED
@@ -246,15 +261,12 @@ class Session:
                 pass
         finally:
             self.job.close()
-            with _SLOCK:
-                if _SESSIONS.get(self.id) is self:
-                    _SESSIONS.pop(self.id, None)
+            # Kept in _SESSIONS (readable: final output and end status) until _purge_closed removes it.
+            self.closed_at = time.monotonic()
 
     def send(self, data: bytes, timeout: float = SEND_TIMEOUT_S) -> bool:
         """Write with a deadline: a child that stops reading stdin cannot block the caller forever.
         Returns False on timeout (the stuck writer thread ends when the session is closed)."""
-        if self._writer is not None and self._writer.is_alive():
-            raise RuntimeError("SESSION_SEND_BUSY")
         errors: list[BaseException] = []
 
         def write() -> None:
@@ -265,10 +277,16 @@ class Session:
             except BaseException as exc:  # broken pipe after close
                 errors.append(exc)
 
-        self._writer = threading.Thread(target=write, daemon=True)
-        self._writer.start()
-        self._writer.join(timeout)
-        if self._writer.is_alive():
+        with self.lock:  # busy check and writer start are one step: two concurrent sends never interleave
+            if self.closed:
+                raise RuntimeError("SESSION_CLOSED")
+            if self._writer is not None and self._writer.is_alive():
+                raise RuntimeError("SESSION_SEND_BUSY")
+            writer = threading.Thread(target=write, daemon=True)
+            self._writer = writer
+            writer.start()
+        writer.join(timeout)
+        if writer.is_alive():
             return False
         if errors:
             raise errors[0]
@@ -295,6 +313,7 @@ def terminal_session_start(argv: list[str], cwd: str = "", approval_id: str | No
     sid = "ses-" + uuid.uuid4().hex[:12]
     session = Session(sid, [exe] + list(argv[1:]), workdir)
     with _SLOCK:
+        _purge_closed()
         _SESSIONS[sid] = session
     op = current_op()
     if op is not None:
@@ -302,8 +321,17 @@ def terminal_session_start(argv: list[str], cwd: str = "", approval_id: str | No
     return {"status": "STARTED", "session_id": sid, "pid": session.proc.pid}
 
 
+def _purge_closed() -> None:
+    """Drop sessions closed more than SESSION_KEEP_CLOSED_S ago. Caller holds _SLOCK."""
+    now = time.monotonic()
+    for sid, s in list(_SESSIONS.items()):
+        if s.closed_at is not None and now - s.closed_at > SESSION_KEEP_CLOSED_S:
+            _SESSIONS.pop(sid, None)
+
+
 def _session(sid: str) -> Session:
     with _SLOCK:
+        _purge_closed()
         s = _SESSIONS.get(sid)
     if s is None:
         raise ValueError("SESSION_NOT_FOUND")
@@ -314,6 +342,8 @@ def _session(sid: str) -> Session:
 def terminal_session_send(session_id: str, text: str, newline: bool = True) -> dict[str, Any]:
     """Write text (UTF-8) to the session's stdin."""
     s = _session(session_id)
+    if getattr(s, "closed", False):
+        return {"status": "REFUSED", "code": "SESSION_CLOSED", "exit_code": s.proc.returncode}
     if s.done():
         return {"status": "ENDED", "exit_code": s.proc.returncode}
     if len(text) > 20000:
@@ -341,16 +371,14 @@ def terminal_session_read(session_id: str, offset: int = 0, max_bytes: int = 163
         total = s.base + len(s.buf)
     return {"text": data.decode("utf-8", errors="replace"), "offset": start, "next_offset": start + len(data),
             "available_until": total, "dropped_before": s.base, "ended": s.done(),
-            "exit_code": s.proc.returncode}
+            "exit_code": s.proc.returncode, "closed": s.closed}
 
 
 @gated({"terminal"})
 def terminal_session_close(session_id: str) -> dict[str, Any]:
-    """Terminate the session's process tree."""
+    """Terminate the session's process tree. Its final output stays readable for 10 minutes."""
     s = _session(session_id)
     s.close()
-    with _SLOCK:
-        _SESSIONS.pop(session_id, None)
     return {"status": "CLOSED", "exit_code": s.proc.returncode}
 
 

@@ -564,11 +564,11 @@ def test_r10_idle_session_closed_after_max_lifetime(owner_store, workdir, monkey
         assert done, "idle session outlived SESSION_MAX_S"
         assert s.proc.poll() is not None
         deadline = time.monotonic() + 5
-        while sid in mod_terminal._SESSIONS and time.monotonic() < deadline:
+        while not s.closed and time.monotonic() < deadline:
             time.sleep(0.05)
-        with pytest.raises(ValueError) as ei:
-            mod_terminal.terminal_session_read(sid, wait_ms=0)
-        assert str(ei.value) == "SESSION_NOT_FOUND"
+        # Round 3 (intended change): a closed session stays readable (SESSION_KEEP_CLOSED_S), not NOT_FOUND.
+        res = mod_terminal.terminal_session_read(sid, wait_ms=0)
+        assert res["closed"] is True and res["ended"] is True
     finally:
         s.close()
 

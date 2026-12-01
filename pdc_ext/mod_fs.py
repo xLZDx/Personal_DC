@@ -25,6 +25,7 @@ from dc_v2 import binary_transfer as bt
 MAX_SEARCH = 2000
 MAX_ARCHIVE_BYTES = 2 * 1024 ** 3
 MAX_ARCHIVE_ENTRIES = 20000
+UNKNOWN_BIN_TREE_CAP = 1024 ** 3  # 1 GiB: largest tree recycled when the bin capacity is not known
 
 
 @gated({"filesystem"})
@@ -238,6 +239,15 @@ def _recycle_available(path: Path) -> str | None:
     class SHQUERYRBINFO(ctypes.Structure):
         _fields_ = [("cbSize", wintypes.DWORD), ("i64Size", ctypes.c_longlong), ("i64NumItems", ctypes.c_longlong)]
 
+    policy = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer"
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(hive, policy) as k:
+                if int(winreg.QueryValueEx(k, "NoRecycleFiles")[0]) == 1:
+                    return "RECYCLE_BIN_UNAVAILABLE:POLICY_NO_RECYCLE_FILES"
+        except (OSError, ValueError, TypeError):
+            pass
+
     info = SHQUERYRBINFO(cbSize=ctypes.sizeof(SHQUERYRBINFO))
     if ctypes.windll.shell32.SHQueryRecycleBinW(root, ctypes.byref(info)) != 0:
         return "RECYCLE_BIN_UNAVAILABLE:NO_BIN"
@@ -261,6 +271,9 @@ def _recycle_available(path: Path) -> str | None:
         cap = 0  # no per-volume settings: Windows defaults (recycle on, capacity unknown)
     if cap and _tree_size(path, cap) > cap:
         return "RECYCLE_BIN_UNAVAILABLE:LARGER_THAN_BIN"
+    if not cap and path.is_dir() and _tree_size(path, UNKNOWN_BIN_TREE_CAP) > UNKNOWN_BIN_TREE_CAP:
+        # capacity unknown: a large tree might not fit and would then be deleted permanently
+        return "RECYCLE_BIN_UNAVAILABLE:TREE_TOO_LARGE_FOR_UNKNOWN_BIN"
     return None
 
 

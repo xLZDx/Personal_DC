@@ -75,11 +75,17 @@ def ensure_adb_server() -> None:
             try:
                 subprocess.run([adb_exe(), "start-server"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL, timeout=30, creationflags=flags, env=proc.child_env())
-                return
+                break
             except OSError:
                 continue
             except subprocess.TimeoutExpired:
-                return
+                break
+        # The start attempt is only evidence once the server really listens.
+        deadline = time.monotonic() + 3.0
+        while not _adb_server_listening():
+            if time.monotonic() > deadline:
+                raise RuntimeError("ADB_SERVER_START_FAILED")
+            time.sleep(0.2)
 
 
 def _adb(args: list[str], serial: str | None = None, timeout: float = 30, **kw: Any) -> dict[str, Any]:
@@ -482,9 +488,34 @@ def readonly_shell(argv: list[str]) -> bool:
     if head == "top":
         return "-b" in argv and "-n" in argv
     if head == "logcat":
-        return "-d" in argv
+        return _logcat_readonly(argv[1:])
     if head == "settings" and argv[1] == "list":
         return True
+    return True
+
+
+LOGCAT_VALUE_FLAGS = {"-v", "-t", "-T", "-b", "-e", "--pid"}
+LOGCAT_BARE_FLAGS = {"-d", "-s"}
+LOGCAT_FILTERSPEC = re.compile(r"^[A-Za-z0-9_.\-*]+:[VDIWEFS*]$")
+
+
+def _logcat_readonly(args: list[str]) -> bool:
+    """Only a one-shot dump (-d) with display/filter flags; -c (clear), -f (file), -G/-P (buffer size/prune),
+    -r/-n (rotation) and anything else are refused."""
+    if "-d" not in args:
+        return False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in LOGCAT_VALUE_FLAGS:
+            if i + 1 >= len(args) or args[i + 1].startswith("-"):
+                return False
+            i += 2
+            continue
+        if a in LOGCAT_BARE_FLAGS or LOGCAT_FILTERSPEC.match(a):
+            i += 1
+            continue
+        return False
     return True
 
 
