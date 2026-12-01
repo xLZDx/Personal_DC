@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import time
 from datetime import datetime
@@ -38,7 +39,8 @@ CASES = {
     "registry_sam_refused": ("registry_read", {"key": "HKLM\\SAM\\SAM"}, "error"),
     "scheduled_tasks": ("scheduled_tasks_list", {"name_contains": "Personal_DC"}, "ok"),
     "startup_items": ("startup_items", {}, "ok"),
-    "process_kill_needs_approval": ("process_kill", {"pid": 999999}, "approval"),
+    "process_kill_unknown_pid_refused": ("process_kill", {"pid": 999999}, "refused"),
+    "process_kill_needs_approval": ("process_kill", {"pid": os.getpid()}, "approval"),  # never granted
     "net_tcp": ("net_diagnostics", {"kind": "tcp", "target": "127.0.0.1", "port": 18790}, "ok"),
     "net_dns": ("net_diagnostics", {"kind": "dns", "target": "localhost"}, "ok"),
     "ssh_hosts": ("ssh_hosts_list", {}, "ok"),

@@ -10,21 +10,27 @@ password manager marked it private, and secret-looking text is redacted.
 """
 from __future__ import annotations
 
+import contextlib
 import ctypes
+import io
 import json
+import os
 import re
+import subprocess
+import threading
 import time
 from ctypes import wintypes
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from . import state_root
-from .classify import _sys32, classify_argv
+from .classify import _sys32
 from .control import store
-from .gate import checkpoint, current_op, gated
-from .scope import ensure_dir, fs_path
+from .gate import GATE, checkpoint, current_op, gated
+from .proc import child_env
+from .scope import ensure_dir, fs_path, unique_name, write_bytes_new
 
+from dc_v2.winops import procs
 from dc_v2.winops.common import redact_text
 from dc_v2.winops.sysrun import ps_json
 
@@ -48,6 +54,20 @@ SHELL_UI_PROCESSES = {"taskmgr.exe", "explorer.exe", "searchhost.exe", "startmen
                       "shellexperiencehost.exe"}
 WIN_KEYS = {"win", "lwin", "rwin"}
 REFUSED_CHORDS = ({"ctrl", "shift", "esc"}, {"ctrl", "alt", "delete"}, {"ctrl", "alt", "del"})
+# PM-S1-19: one process-wide lock serializes every keyboard and mouse injection (with its foreground
+# re-checks), so two concurrent calls never interleave cursor moves, clicks or held modifiers.
+_INPUT_LOCK = threading.Lock()
+INPUT_LOCK_WAIT_S = 30.0
+
+
+@contextlib.contextmanager
+def _input_lock():
+    if not _INPUT_LOCK.acquire(timeout=INPUT_LOCK_WAIT_S):
+        raise PermissionError("INPUT_BUSY")
+    try:
+        yield
+    finally:
+        _INPUT_LOCK.release()
 
 
 class _ForegroundChanged(PermissionError):
@@ -210,11 +230,14 @@ def desktop_screenshot(monitor: int = -1, local_path: str = "") -> dict[str, Any
         img = ImageGrab.grab(bbox=monitors[monitor], all_screens=True)
     if local_path:
         target = fs_path(local_path, write=True)
-        if target.exists():
+        if os.path.lexists(target):
             raise FileExistsError("DESTINATION_EXISTS")
     else:
-        target = ensure_dir(fs_path(DEFAULT_DIR, write=True)) / f"desktop_{datetime.now():%Y%m%d-%H%M%S}.png"
-    img.save(target, "PNG")
+        target = fs_path(str(ensure_dir(fs_path(DEFAULT_DIR, write=True)) / unique_name("desktop", ".png")),
+                         write=True)
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    write_bytes_new(target, buf.getvalue())  # exclusive publication: never overwrites (DESTINATION_EXISTS)
     return {"path": str(target), "size": list(img.size), "monitors": monitors}
 
 
@@ -249,13 +272,15 @@ def desktop_window_activate(hwnd: int) -> dict[str, Any]:
     reason = _input_refused(info)
     if reason:
         raise PermissionError(f"ACTIVATE_REFUSED:{reason}")
-    if win32gui.IsIconic(hwnd):
-        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-    user32.AllowSetForegroundWindow(-1)
-    try:
-        win32gui.SetForegroundWindow(hwnd)
-    except Exception:
-        pass
+    with _input_lock():  # never switches the foreground in the middle of another call's injection
+        checkpoint()
+        if win32gui.IsIconic(hwnd):
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+        user32.AllowSetForegroundWindow(-1)
+        try:
+            win32gui.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
     return {"hwnd": hwnd, "foreground_now": win32gui.GetForegroundWindow() == hwnd, "title": info["title"]}
 
 
@@ -269,12 +294,14 @@ def desktop_mouse(action: str, x: int = 0, y: int = 0, amount: int = 0,
     if action not in ("move", "click", "double_click", "right_click", "scroll"):
         raise ValueError("UNKNOWN_ACTION")
     try:
-        return _mouse(action, int(x), int(y), int(amount))
+        with _input_lock():
+            return _mouse(action, int(x), int(y), int(amount))
     except _ForegroundChanged:
         return {"status": "REFUSED", "code": "FOREGROUND_CHANGED", "action": action}
 
 
 def _mouse(action: str, x: int, y: int, amount: int) -> dict[str, Any]:
+    """Caller holds the input lock. The foreground is re-verified right before every single event."""
     import win32api
     import win32con
 
@@ -286,7 +313,7 @@ def _mouse(action: str, x: int, y: int, amount: int) -> dict[str, Any]:
     for down, up in events:
         _guard_foreground((int(x), int(y)))
         win32api.mouse_event(down, 0, 0, 0, 0)
-        win32api.mouse_event(up, 0, 0, 0, 0)
+        win32api.mouse_event(up, 0, 0, 0, 0)  # back to back: no check or exception between down and up
         time.sleep(0.03)
     if action == "scroll":
         _guard_foreground((int(x), int(y)))
@@ -328,35 +355,41 @@ def desktop_keyboard(text: str = "", keys: str = "", approval_id: str | None = N
     if len(text) > 2000:
         raise ValueError("TEXT_TOO_LONG")
     try:
-        return _keyboard(text, keys)
+        with _input_lock():
+            return _keyboard(text, keys)
     except _ForegroundChanged:
         return {"status": "REFUSED", "code": "FOREGROUND_CHANGED"}
 
 
 def _keyboard(text: str, keys: str) -> dict[str, Any]:
+    """Caller holds the input lock. The foreground is re-verified right before every key-down; every key
+    pressed is released in reverse order in ``finally`` (no stuck ctrl/alt/shift after a refusal)."""
     import win32api
     import win32con
 
     refusal = _chord_refusal(keys)
     if refusal:
         raise PermissionError(refusal)
-    for ch in text:
-        _guard_foreground()
-        _send_unicode(ch)
-    if keys:
-        parts = [k.strip().casefold() for k in keys.split("+")]
-        codes = []
-        for k in parts:
+    codes = []
+    if keys:  # parse before any event is sent
+        for k in (k.strip().casefold() for k in keys.split("+")):
             if k in VK:
                 codes.append(VK[k])
             elif len(k) == 1 and k.isalnum():
                 codes.append(ord(k.upper()))
             else:
                 raise ValueError(f"UNKNOWN_KEY:{k}")
+    for ch in text:
         _guard_foreground()
+        _send_unicode(ch)
+    pressed: list[int] = []
+    try:
         for c in codes:
+            _guard_foreground()
             win32api.keybd_event(c, 0, 0, 0)
-        for c in reversed(codes):
+            pressed.append(c)
+    finally:
+        for c in reversed(pressed):
             win32api.keybd_event(c, 0, win32con.KEYEVENTF_KEYUP, 0)
     return {"typed_chars": len(text), "keys": keys}
 
@@ -401,22 +434,67 @@ def desktop_ui_tree(hwnd: int, depth: int = 3, max_nodes: int = 200) -> dict[str
 
 
 def _app_classify(params: dict[str, Any]) -> tuple[set[str], str]:
+    """PM-S1-20: only the fixed SAFE_APPS without arguments; arbitrary executables are refused (use the
+    Terminal module's unmediated path for those)."""
     app = (params.get("app") or "").strip()
     if app.casefold() in SAFE_APPS and not params.get("args"):
         return set(), "routine"
-    classify_argv([app] + list(params.get("args") or []))  # validates the path; result is unmediated anyway
-    return {"terminal"}, "unmediated"
+    raise ValueError("APP_NOT_ALLOWED")
+
+
+_APP_JOBS: dict[str, Any] = {}
+_APP_JOBS_LOCK = threading.Lock()
 
 
 @gated({"desktop"}, classify=_app_classify)
 def desktop_app_launch(app: str, args: list[str] | None = None, approval_id: str | None = None) -> dict[str, Any]:
-    """Start a desktop application. notepad, calc, mspaint, charmap, snippingtool start directly; any other
-    executable is unmediated and needs an operator approval (refused while any module is OFF)."""
-    import subprocess
+    """Start one of the fixed desktop applications notepad, calc, mspaint, charmap, snippingtool (no
+    arguments). The app runs in a kill-on-close Job adopted by the Module Control Center watcher: Desktop
+    OFF or Emergency Stop closes it. Any other executable is refused (APP_NOT_ALLOWED)."""
+    exe = SAFE_APPS.get((app or "").strip().casefold())
+    if not exe or args:
+        raise PermissionError("APP_NOT_ALLOWED")
+    op = current_op()
+    if op is None:
+        raise PermissionError("NOT_ADMITTED")
+    checkpoint()
+    job = procs.Job(kill_on_close=True)
+    try:
+        child = subprocess.Popen([exe], close_fds=True, env=child_env(), cwd=str(_sys32()),
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 creationflags=procs.CREATE_SUSPENDED)
+    except BaseException:
+        job.close()
+        raise
+    if not job.assign(int(child._handle)):
+        child.kill()
+        job.close()
+        raise RuntimeError("JOB_ASSIGNMENT_FAILED")
+    label = f"{app.casefold()}-{child.pid}"
+    with _APP_JOBS_LOCK:
+        _APP_JOBS[label] = job
 
-    exe = SAFE_APPS.get(app.casefold()) or classify_argv([app])[2]
-    proc = subprocess.Popen([exe] + list(args or []), close_fds=True)
-    return {"app": app, "pid": proc.pid}
+    def cancel() -> None:
+        if job.handle and not job.terminate():
+            raise RuntimeError("JOB_TERMINATE_FAILED")
+
+    def done() -> bool:
+        if not job.handle:
+            return True
+        members = job.pids()
+        if members or not job.query_ok:
+            return False
+        with _APP_JOBS_LOCK:
+            _APP_JOBS.pop(label, None)
+        job.close()
+        return True
+
+    bg = GATE.adopt_background(op, label, cancel, done)  # Desktop OFF / Emergency Stop -> cancel() kills it
+    if bg.cancelled or op.cancelled:  # the state changed during adoption: the suspended child never runs
+        job.terminate()
+        return {"status": "CANCELLED", "code": f"OPERATION_CANCELLED:{bg.reason or op.reason}", "app": app}
+    procs.resume_process(int(child._handle))
+    return {"app": app, "pid": child.pid, "job": label, "status": "STARTED"}
 
 
 def _clipboard_private() -> bool:

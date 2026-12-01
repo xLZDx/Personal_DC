@@ -86,22 +86,54 @@ def _sys32() -> Path:
     return Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
 
 
-def _catalog_dirs() -> dict[str, list[str]]:
-    """Each catalog executable counts only from its own folder: a file planted in another trusted tool
-    folder (e.g. git.exe next to adb.exe) is unmediated."""
+def _pinned_dirs() -> dict[str, list[str]]:
+    """Owner-pinned folder(s) of every catalog executable (original spelling)."""
     sys32 = str(_sys32())
     dirs: dict[str, list[str]] = {b: [sys32] for b in SYS32_NET | SYS32_SYS | {"wsl", "bash", "sh"}}
     dirs.update({"adb": [ADB_DIR], "git": [GIT_CMD], "docker": [DOCKER_BIN], "docker-compose": [DOCKER_BIN],
                  "flutter": [FLUTTER_BIN], "dart": [FLUTTER_BIN]})
     for b in ("ssh", "scp", "sftp"):
         dirs[b] = [OPENSSH_DIR, str(Path(sys32) / "OpenSSH")]
-    return {b: [_norm_dir(d) for d in ds] for b, ds in dirs.items()}
+    return dirs
+
+
+def _catalog_dirs() -> dict[str, list[str]]:
+    """Each catalog executable counts only from its own folder: a file planted in another trusted tool
+    folder (e.g. git.exe next to adb.exe) is unmediated."""
+    return {b: [_norm_dir(d) for d in ds] for b, ds in _pinned_dirs().items()}
+
+
+def trusted_tool(name: str) -> str | None:
+    """PM-S1-05: the one resolver for dedicated tools. Returns the absolute executable of catalog tool
+    ``name`` (``git``, ``adb``, ``docker``, ``flutter``, ``wsl``, ``ssh``...) ONLY from its pinned folder (the
+    same table the terminal catalog uses): ``<name>.exe``, or ``flutter.bat`` for Flutter. No PATH search, no
+    other folder; ``None`` when the pinned file is missing (callers refuse with ``TOOL_NOT_PINNED:<name>``)."""
+    base = _base(name)
+    for d in _pinned_dirs().get(base, []):
+        for fname in (f"{base}.exe", f"{base}.bat"):
+            if not (fname.endswith(".exe") or fname in TRUSTED_SCRIPTS):
+                continue
+            p = Path(d) / fname
+            if p.is_file() and trusted_executable(str(p)):
+                return str(p)
+    return None
+
+
+def require_tool(name: str) -> str:
+    """``trusted_tool`` or ``RuntimeError("TOOL_NOT_PINNED:<name>")``."""
+    path = trusted_tool(name)
+    if not path:
+        raise RuntimeError(f"TOOL_NOT_PINNED:{name}")
+    return path
 
 
 def resolve(exe: str) -> str | None:
+    """Terminal classification only: a bare name is looked up in the tool folders, then on PATH. A file found on
+    PATH (or anywhere outside its pinned folder) is never a catalog match, so it is classified unmediated.
+    Dedicated tools must use :func:`trusted_tool` instead."""
     if os.path.isabs(exe):
         return exe if Path(exe).is_file() else None
-    return which(exe, TOOL_DIRS)
+    return which(exe, TOOL_DIRS, path_fallback=True)
 
 
 def classify_argv(argv: list[str]) -> tuple[set[str], str, str]:
@@ -194,3 +226,79 @@ def classify_shell(shell: str) -> tuple[set[str], str]:
     if shell not in ("powershell", "cmd"):
         raise ValueError("UNSUPPORTED_SHELL")
     return {"terminal"}, "unmediated"
+
+
+# ---------------------------------------------------------------- shared git policy (PM-S1-02)
+# Every git call of a dedicated tool runs the pinned git.exe with these overrides: no hooks, no fsmonitor, no
+# external diff, no pager, no credential helper (routine), no editor, no signing program, no ext:: transport.
+GIT_HARDEN = ("-c", "core.hooksPath=NUL", "-c", "core.fsmonitor=false", "-c", "diff.external=",
+              "-c", "core.pager=cat", "-c", "core.editor=false", "-c", "sequence.editor=false",
+              "-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false", "-c", "core.askPass=",
+              "-c", "protocol.ext.allow=never")
+GIT_NO_CREDENTIAL = ("-c", "credential.helper=")
+# Keys the overrides above neutralize: they do not make a repository risky for a hardened call.
+_GIT_NEUTRALIZED = ("core.hookspath", "core.fsmonitor", "diff.external", "core.pager", "core.editor",
+                    "sequence.editor", "commit.gpgsign", "tag.gpgsign", "core.askpass", "alias.")
+# Non-program system settings forwarded with -c when the system config is skipped (line endings, TLS...).
+_GIT_SYSTEM_SAFE = ("core.autocrlf", "core.eol", "core.safecrlf", "core.symlinks", "core.longpaths",
+                    "core.fscache", "core.filemode", "core.ignorecase", "core.checkstat", "http.sslbackend",
+                    "http.sslcainfo", "init.defaultbranch")
+
+
+def _git_listing(exe: str, cwd: Path, env: dict[str, str], *args: str) -> str | None:
+    from .proc import run as _run
+
+    res = _run([exe, *args], cwd=str(cwd), env=env, timeout=15, max_out=200_000, env_drop_prefixes=("GIT_",))
+    if res["exit_code"] != 0 or res["timed_out"] or res["stdout_truncated"]:
+        return None
+    return res["stdout"]
+
+
+def git_hardened(cwd: Path | str, *, network: bool = False) -> tuple[list[str], dict[str, str]]:
+    """PM-S1-02: shared policy for every dedicated git call. Returns ``(argv prefix, env extra)`` to run as
+    ``proc.run(prefix + [subcommand, ...], env=extra, env_drop_prefixes=("GIT_",))``; raises
+    ``ValueError(code)`` when the repository cannot be used safely:
+
+    * ``TOOL_NOT_PINNED:git`` - no git.exe in its pinned folder;
+    * ``GIT_REPO_CONFIG_RUNS_PROGRAMS:<key>`` - effective config defines a program-launching key the overrides
+      do not neutralize (filter.*, diff.*.textconv, core.sshCommand, include.path, url.*, credential.* ...);
+    * any ``GIT_*`` containment code of dc_v2 (work tree / git dir outside scope, reparse points, alternates).
+
+    Routine calls skip the system config (GIT_CONFIG_NOSYSTEM=1, safe non-program keys forwarded) and blank the
+    credential helper. ``network=True`` (git push, approval-gated) keeps the system/global credential helper but
+    only from administrator/user-owned config files (dc_v2 trusted origins), never from the repository."""
+    from dc_v2.winops.git_policy import config_risk_from_listing, trusted_config_origins
+    from dc_v2.winops.process_tools import _git_containment_risk, build_env
+
+    exe = trusted_tool("git")
+    if not exe:
+        raise ValueError("TOOL_NOT_PINNED:git")
+    cwd = Path(cwd)
+    env = {"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
+    prefix = [exe, *GIT_HARDEN]
+    if not network:
+        system = _git_listing(exe, cwd, env, "config", "--system", "--list") or ""
+        for line in system.splitlines():
+            key, sep, value = line.partition("=")
+            if sep and key.strip().casefold() in _GIT_SYSTEM_SAFE and len(value) < 500:
+                prefix += ["-c", f"{key.strip()}={value}"]
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        prefix += list(GIT_NO_CREDENTIAL)
+    listing = _git_listing(exe, cwd, env, "config", "--list", "--show-scope", "--show-origin")
+    if listing is None:
+        raise ValueError("GIT_CONFIG_UNREADABLE")
+    kept = []
+    for line in listing.splitlines():
+        key = line.split("\t")[-1].split("=", 1)[0].strip().casefold()
+        if key.startswith(_GIT_NEUTRALIZED):
+            continue
+        if not network and key.startswith("credential."):
+            continue  # blanked by credential.helper= on routine calls
+        kept.append(line)
+    risky = config_risk_from_listing("\n".join(kept), trusted_config_origins(dict(os.environ), Path(exe)))
+    if risky:
+        raise ValueError(f"GIT_REPO_CONFIG_RUNS_PROGRAMS:{risky}")
+    contained = _git_containment_risk(Path(exe), cwd, build_env(None))
+    if contained:
+        raise ValueError(contained)
+    return prefix, env

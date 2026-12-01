@@ -57,6 +57,8 @@ def main(a: list[str]) -> int:
     elif cmd == "trust":
         cur = s.read()["scopes"]["trusted_projects"]
         out = s.set_scope("trusted_projects", cur + [a[1]], ACTOR, passphrase())
+        from pdc_ext.mod_dev import record_trust_manifest
+        out = {"scope": out, "trust_manifest": record_trust_manifest(a[1])}
     elif cmd == "approve":  # test-only: grant an approval request in the TEST state dir
         from dc_v2.winops.common import grant_approval
         out = grant_approval(a[1], 900, grantor="test-harness")

@@ -32,7 +32,12 @@ Rollback B: restore the previous tunnel profile file (kept by step 2), restart t
 
 ## Hardening before promotion (open items)
 
-1. Run the backend under a dedicated low-privilege Windows account and ACL the control state to the owner
-   (turns the control state into a real boundary; today it is tamper-evident only).
+1. **Blocking prerequisite for the owner-only guarantee against arbitrary code:** run the backend under a
+   dedicated low-privilege Windows account, keep the control key, owner record and approval writer under the
+   owner's account (broker), and ACL the control state to the owner. Until then the control state is
+   tamper-evident only and the guarantee holds only for agents acting through the MCP tools (GPT-PM round 1,
+   PM-S1-04).
+1a. With option B the ChatGPT tunnel exposes the extension in addition to (or instead of) the production
+   profile; if both stay reachable, the production profile's own rules apply there, not the extension's switches.
 2. Decide whether free-form PowerShell should exist at all in the promoted profile (today: per-call approval).
 3. Owner sets real scopes (`fs_roots` default is the user profile and `D:\`).

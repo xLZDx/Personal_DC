@@ -25,21 +25,26 @@ MAX_OUT = 200_000
 _SECRET_ENV = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL")
 
 
-def child_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+def child_env(extra: dict[str, str] | None = None, drop_prefixes: tuple[str, ...] = ()) -> dict[str, str]:
+    """Inherited environment without secrets; ``drop_prefixes`` removes whole families (e.g. ``GIT_``)."""
+    drop = ("PDC_", "CONTROL_PLANE_", "OPENAI_") + tuple(p.upper() for p in drop_prefixes)
     env = {k: v for k, v in os.environ.items()
-           if not k.upper().startswith(("PDC_", "CONTROL_PLANE_", "OPENAI_"))
+           if not k.upper().startswith(drop)
            and not any(m in k.upper() for m in _SECRET_ENV)}
     env.update(extra or {})
     return env
 
 
-def which(name: str, extra_dirs: list[str] | None = None) -> str | None:
+def which(name: str, extra_dirs: list[str] | None = None, *, path_fallback: bool = False) -> str | None:
+    """Find ``name`` in ``extra_dirs``. The PATH search is OFF by default (PM-S1-05): dedicated tools resolve
+    only pinned executables (``classify.trusted_tool``); only terminal classification asks for the PATH
+    fallback, and a file found that way is never a catalog match (it is unmediated)."""
     for d in extra_dirs or []:
         for ext in (".exe", ".bat", ".cmd", ""):  # extension-less files are often POSIX scripts
             p = Path(d) / (name + ext)
             if p.is_file():
                 return str(p)
-    return shutil.which(name)
+    return shutil.which(name) if path_fallback else None
 
 
 def _read_bounded(path: Path, limit: int) -> tuple[str, bool, int]:
@@ -52,7 +57,7 @@ def _read_bounded(path: Path, limit: int) -> tuple[str, bool, int]:
 
 def run(argv: list[str], *, timeout: float = 60, cwd: str | None = None, env: dict[str, str] | None = None,
         max_out: int = 60_000, stdin_bytes: bytes | None = None, binary_stdout: bool = False,
-        memory_mb: int | None = None) -> dict[str, Any]:
+        memory_mb: int | None = None, env_drop_prefixes: tuple[str, ...] = ()) -> dict[str, Any]:
     """Run ``argv`` (no shell). Returns exit code, bounded stdout/stderr, timing; raises Cancelled."""
     if not argv:
         raise ValueError("EMPTY_ARGV")
@@ -70,7 +75,7 @@ def run(argv: list[str], *, timeout: float = 60, cwd: str | None = None, env: di
     try:
         flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP | procs.CREATE_SUSPENDED
         with open(out_path, "wb") as so, open(err_path, "wb") as se:
-            proc = subprocess.Popen(argv, cwd=cwd, env=child_env(env), stdout=so, stderr=se,
+            proc = subprocess.Popen(argv, cwd=cwd, env=child_env(env, env_drop_prefixes), stdout=so, stderr=se,
                                     stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
                                     shell=False, creationflags=flags)
         if not job.assign(int(proc._handle)):

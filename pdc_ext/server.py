@@ -89,7 +89,7 @@ def control_status() -> dict[str, Any]:
         "not_mediated": {
             "paths": ["command_execute/command_start with shell=powershell|cmd", "exec of interpreters "
                       "(python, node, pwsh, cmd, wscript...) or of any executable outside the catalog",
-                      "terminal_session_*", "wsl_exec", "desktop_app_launch of an arbitrary path",
+                      "terminal_session_*", "wsl_exec",
                       "desktop_mouse/desktop_keyboard into an app outside scopes.desktop_input_apps"],
             "rule": "each call needs an operator approval and is refused while any module is OFF",
             "notes": ["desktop input (desktop_mouse, desktop_keyboard) is routine only into apps whose process "
@@ -105,8 +105,10 @@ def control_status() -> dict[str, Any]:
         },
         "not_haltable": ["remote ssh commands already sent", "containers left running by docker_compose_up",
                          "work inside WSL after the wsl.exe client is killed"],
-        "trust_boundary": "same Windows user as the owner; tampering is detected (HMAC, fail closed) but "
-                          "this is not OS-level isolation",
+        "trust_boundary": "control state is tamper-evident (HMAC, fail closed), not an OS boundary, while the "
+                          "backend runs as the owner's Windows user; the production profile on 18765 is a "
+                          "separate, more permissive endpoint not governed by these switches "
+                          "(see control.guarantees)",
     }
 
 
@@ -286,6 +288,11 @@ def main() -> None:
     token = load_or_create_token()
     init_approval_key()
     GATE.port = PORT
+    # PM-S1-17: managed processes that survived a restart are outside the gate (their authorization is not
+    # persisted): terminate them before the watcher starts and before the endpoint accepts any call.
+    from .mod_terminal import reconcile_orphans
+
+    reconciled = reconcile_orphans()
     GATE.start_watcher()
     # Child processes started by bare name must not find look-alikes in the repo root (Windows searches
     # the cwd): run from the extension's own run directory once every module is imported.
@@ -293,9 +300,12 @@ def main() -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     os.chdir(run_dir)
     audit.record("server.start", "OK", actor="system", port=PORT, tools=len(REGISTERED),
-                 control=store().status().get("state"))
+                 control=store().status().get("state"), orphans_stopped=len(reconciled.get("stopped", [])),
+                 orphans_failed=len(reconciled.get("failed", [])))
     print(json.dumps({"listening": f"http://127.0.0.1:{PORT}/mcp", "tools": len(REGISTERED),
-                      "control": store().status().get("state")}), flush=True)
+                      "control": store().status().get("state"),
+                      "orphans": {"stopped": len(reconciled.get("stopped", [])),
+                                  "failed": len(reconciled.get("failed", []))}}), flush=True)
     uvicorn.run(create_app(token), host="127.0.0.1", port=PORT, log_level="warning", limit_concurrency=32)
 
 

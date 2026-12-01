@@ -8,8 +8,10 @@
     python -m pdc_ext.owner grant <name> on|off
     python -m pdc_ext.owner scope <name> <value> [<value> ...]
     python -m pdc_ext.owner recover | reset
+    python -m pdc_ext.owner audit-rotate         # AUDIT_CHAIN_CORRUPT: keep the broken log, start a new chain
 
-Restricting changes (OFF, estop, grant off, narrower scope) need only local presence; anything that permits
+recover always restores into a stopped state (all modules OFF, Emergency Stop ON, grants OFF); only the
+scopes of a valid last-good copy are kept. Restricting changes (OFF, estop, grant off, narrower scope) need only local presence; anything that permits
 more asks for the owner passphrase. Every command refuses to run without an interactive console or under
 the extension backend.
 """
@@ -28,6 +30,20 @@ ACTOR = "owner-console"
 
 def _ask(prompt: str = "Owner passphrase: ") -> str:
     return getpass.getpass(prompt)
+
+
+def _record_trust(projects: list[str]) -> dict[str, str]:
+    """Bind each newly trusted project to its current content manifest (owner side only)."""
+    from .mod_dev import record_trust_manifest
+
+    out: dict[str, str] = {}
+    for proj in projects:
+        try:
+            record_trust_manifest(proj)
+            out[proj] = "recorded"
+        except Exception as exc:  # reported, never hidden: the project then needs approvals
+            out[proj] = f"NOT_RECORDED: {type(exc).__name__}: {exc}"[:200]
+    return out
 
 
 def _apply(fn, needs_pass: bool) -> dict:
@@ -69,8 +85,15 @@ def main(argv: list[str] | None = None) -> int:
             out = _apply(lambda p: s.set_grant(args[1], args[2] == "on", ACTOR, p), True)
         elif cmd == "scope" and len(args) >= 3:
             out = _apply(lambda p: s.set_scope(args[1], args[2:], ACTOR, p), True)
+            if args[1] == "trusted_projects" and isinstance(out, dict):
+                out = {**out, "trust_manifests": _record_trust(args[2:])}
         elif cmd == "recover":
             out = s.recover(_ask(), ACTOR)
+        elif cmd == "audit-rotate":
+            from . import audit
+
+            s.verify_passphrase(_ask())
+            out = audit.rotate_corrupt(ACTOR)
         elif cmd == "reset":
             print("Reset sets every module OFF, Emergency Stop ON and wipes grants and trusted projects.")
             if input("Type RESET to continue: ").strip() != "RESET":

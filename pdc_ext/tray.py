@@ -88,12 +88,17 @@ class PanelController:
         return self._with_pass(lambda p: self.s.set_grant(grant, on, ACTOR, p))
 
     def set_scope(self, scope: str, values: list[str]) -> tuple[bool, str]:
-        return self._with_pass(lambda p: self.s.set_scope(scope, values, ACTOR, p))
+        ok, msg = self._with_pass(lambda p: self.s.set_scope(scope, values, ACTOR, p))
+        if ok and scope == "trusted_projects":
+            # Trust is bound to the project's content at this moment (GPT-PM PM-S1-08).
+            from .owner import _record_trust
+            msg = f"{msg}\ntrust manifests: {_record_trust(values)}"
+        return ok, msg
 
     def initialize(self, passphrase: str) -> tuple[bool, str]:
         try:
-            self.s.initialize(passphrase, ACTOR)
-            return True, "initialized: all modules ON"
+            out = self.s.initialize(passphrase, ACTOR)
+            return self._applied(out, "initialized: all modules ON")
         except Exception as exc:
             return False, self._error(exc)
 
@@ -103,7 +108,8 @@ class PanelController:
             return False, "cancelled"
         try:
             out = self.s.recover(pw, ACTOR)
-            return self._applied(out, f"recovered from {out.get('restored')}")
+            return self._applied(out, f"recovered into a stopped state (all modules OFF, Emergency Stop ON); "
+                                      f"scopes from {out.get('restored')}")
         except Exception as exc:
             return False, self._error(exc)
 

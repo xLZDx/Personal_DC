@@ -140,3 +140,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: two of five traceability rows named tests that do not cover the module (desktop in test_ext13, mod_system in test_ext03); code-reviewer found it by searching the test files.
 - **Root cause**: I wrote the rows from the regression reports instead of grepping the test files. Layer that caught it: code-reviewer.
 - Rule next time: every "tests:" claim in a document is checked with a grep for the module import in the named test file before commit.
+
+## 2026-12-01 -- External review found a missing common boundary that six local rounds did not
+- **Kind**: FAILURE
+- **Facts**: after six local review rounds GPT-PM round 1 still found 8 BLOCKER and 19 MAJOR issues; the root cause was architectural: each tool implemented its own subset of authorization, scope and cancellation (dedicated git/ssh/compose/android tools bypassed the checks the terminal path had). A live check after the fixes also found an Android 8 regression (`readlink -f`).
+- **Root cause**: the local fix-check rounds looked only at previous fixes, never at "is every entry point behind the same rule"; tests were per tool. Layer that caught it: GPT-PM adversarial sweep over the whole mechanism.
+- Rule next time: for a gate design, list every entry point that can start a process, write files or reach a device, and prove each goes through the same admission, scope and cancellation path before the first review round; re-run live device checks on the oldest supported OS after touching device shell code.

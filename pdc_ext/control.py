@@ -44,6 +44,19 @@ PATH_SCOPES = ("fs_roots", "apk_dirs", "trusted_projects")
 SCRYPT = {"n": 2 ** 15, "r": 8, "p": 1}
 MIN_PASSPHRASE = 8
 
+# What the Module Control Center does and does not guarantee (shown by ``status()``, hence ``control_status``).
+GUARANTEES = {
+    "control_state": "tamper-evident, not an OS security boundary",
+    "detail": ("The control state and owner credential are HMAC-sealed with a DPAPI CurrentUser key and every "
+               "check fails closed on tampering. The backend runs as the owner's Windows user, so native code "
+               "it runs can use the same DPAPI key and call the control and approval functions directly; the "
+               "local-console checks guard only the owner CLI and tray. Only a separate Windows account for "
+               "the backend (dedicated-account hardening) would make the switches an OS-enforced boundary."),
+    "scope": ("The switches govern only this experimental extension endpoint. The production profile "
+              "(personal_dc on port 18765) is a separate, more permissive execution endpoint that these "
+              "switches, grants and Emergency Stop do not govern."),
+}
+
 
 class ControlError(RuntimeError):
     def __init__(self, code: str) -> None:
@@ -96,7 +109,7 @@ class ControlStore:
         self.owner_path = self.root / "secrets" / "owner.json"
         self._tlock = threading.RLock()
         self._key_cache: tuple[tuple[int, int, int], bytes] | None = None
-        self._state_cache: tuple[tuple[int, int, int], dict[str, Any]] | None = None
+        self._state_cache: tuple[tuple[tuple[int, int, int], ...], dict[str, Any]] | None = None
 
     # ------------------------------------------------------------ key and sealing
     def _key(self) -> bytes:
@@ -169,10 +182,17 @@ class ControlStore:
             raise ControlError("CONTROL_NOT_INITIALIZED") from None
         except OSError:
             raise ControlError("CONTROL_STATE_INVALID") from None
-        stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
+        # The cache is valid only while state, key AND owner credential keep their identity: any change or a
+        # missing key/owner file forces a full re-verification (missing -> CONTROL_STATE_INVALID).
+        try:
+            kst = self.key_path.stat()
+            ost = self.owner_path.stat()
+        except OSError:
+            raise ControlError("CONTROL_STATE_INVALID") from None
+        stamp = ((st.st_mtime_ns, st.st_size, st.st_ino), (kst.st_mtime_ns, kst.st_size, kst.st_ino),
+                 (ost.st_mtime_ns, ost.st_size, ost.st_ino))
         with self._tlock:
             if self._state_cache and self._state_cache[0] == stamp:
-                self._key()  # a removed or replaced key still fails closed
                 return copy.deepcopy(self._state_cache[1])
             try:
                 raw = json.loads(self.state_path.read_bytes())
@@ -189,10 +209,10 @@ class ControlStore:
             s = self.read()
         except ControlError as exc:
             return {"state": "NOT_INITIALIZED" if exc.code == "CONTROL_NOT_INITIALIZED" else "INVALID",
-                    "code": exc.code, "all_operations_refused": True}
+                    "code": exc.code, "all_operations_refused": True, "guarantees": GUARANTEES}
         return {"state": "OK", "seq": s["seq"], "epoch": s["epoch"], "emergency_stop": s["emergency_stop"],
                 "modules": s["modules"], "grants": s["grants"], "scopes": s["scopes"],
-                "updated_at": s["updated_at"], "updated_by": s["updated_by"]}
+                "updated_at": s["updated_at"], "updated_by": s["updated_by"], "guarantees": GUARANTEES}
 
     # ------------------------------------------------------------------- owner
     def _read_owner(self) -> dict[str, Any]:
@@ -300,24 +320,44 @@ class ControlStore:
 
     # ------------------------------------------------------------ initialization
     def initialize(self, passphrase: str, actor: str = "owner-console") -> dict[str, Any]:
-        """First owner initialization: all 14 modules ON. Refused if anything exists already."""
+        """First owner initialization: all 14 modules ON. Refused if anything exists already. The all-ON
+        state is permitting: a durable PENDING audit record is written before anything is created (refused
+        with AUDIT_UNAVAILABLE_INIT_REFUSED if the audit is unavailable), OK after, FAILED on an error."""
         with self._locked():
             if self.state_path.exists() or self.owner_path.exists() or self.key_path.exists():
                 raise ControlError("CONTROL_ALREADY_INITIALIZED")
-            self.key_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.key_path, "xb") as fh:
-                fh.write(dpapi_protect(secrets.token_bytes(32)))
-            self._key_cache = None
-            owner = self._owner_record(passphrase)
-            with open(self.owner_path, "xb") as fh:
-                fh.write(json.dumps(owner, indent=1).encode("utf-8"))
-            now = _now()
-            body = {"schema": SCHEMA, "seq": 1, "epoch": 1, "initialized_at": now, "updated_at": now,
-                    "updated_by": actor, "modules": {k: True for k in KEYS}, "emergency_stop": False,
-                    "grants": {g: True for g in GRANT_KEYS}, "scopes": default_scopes()}
-            self._write_state(body)
-        audit.record("control.init", "OK", actor=actor, modules_on=len(KEYS))
-        return self.status()
+            if not isinstance(passphrase, str) or len(passphrase) < MIN_PASSPHRASE:
+                raise ControlError("OWNER_PASSPHRASE_TOO_SHORT")
+            epoch = max(audit.max_control_epoch(), 0) + 1
+            fields = dict(actor=actor, seq=1, epoch=epoch, modules_on=len(KEYS))
+            try:
+                audit.record("control.init", "PENDING", **fields)
+            except Exception:
+                raise ControlError("AUDIT_UNAVAILABLE_INIT_REFUSED") from None
+            try:
+                self.key_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(self.key_path, "xb") as fh:
+                    fh.write(dpapi_protect(secrets.token_bytes(32)))
+                self._key_cache = None
+                owner = self._owner_record(passphrase)
+                with open(self.owner_path, "xb") as fh:
+                    fh.write(json.dumps(owner, indent=1).encode("utf-8"))
+                now = _now()
+                body = {"schema": SCHEMA, "seq": 1, "epoch": epoch, "initialized_at": now, "updated_at": now,
+                        "updated_by": actor, "modules": {k: True for k in KEYS}, "emergency_stop": False,
+                        "grants": {g: True for g in GRANT_KEYS}, "scopes": default_scopes()}
+                self._write_state(body)
+            except Exception as exc:
+                with contextlib.suppress(Exception):
+                    audit.record("control.init", "FAILED", error=getattr(exc, "code", type(exc).__name__),
+                                 **fields)
+                raise
+        result = self.status()
+        try:
+            audit.record("control.init", "OK", **fields)
+        except Exception as exc:
+            result["audit_error"] = f"{type(exc).__name__}:{exc}"
+        return result
 
     # -------------------------------------------------------------- direction
     @staticmethod
@@ -456,29 +496,49 @@ class ControlStore:
 
     # --------------------------------------------------------------- recovery
     def recover(self, passphrase: str, actor: str = "owner-console") -> dict[str, Any]:
-        """Repair an invalid state: last-good copy if valid, else all OFF + Emergency Stop. Never all ON."""
+        """Repair an invalid state INTO A STOPPED STATE: every module OFF, Emergency Stop ON, grants OFF,
+        never all ON - even when the last-good copy is valid. Only the scopes (including trusted projects) are
+        kept from a valid last-good copy (``restored="last_good"``), else defaults (``"safe_default"``).
+        seq and epoch never regress: epoch = max(current, last-good, highest audited control epoch,
+        unix time) + 1."""
         with self._locked():
             self.verify_passphrase(passphrase)
             restored = "safe_default"
-            body = None
+            good = None
             try:
                 raw = json.loads(self.last_good.read_bytes())
-                body = self._validate(self._check_seal(raw))
+                good = self._validate(self._check_seal(raw))
                 restored = "last_good"
             except (OSError, ValueError, ControlError):
-                body = None
-            if body is None:
-                now = _now()
-                body = {"schema": SCHEMA, "seq": 1, "epoch": 1, "initialized_at": now, "updated_at": now,
-                        "updated_by": actor, "modules": {k: False for k in KEYS}, "emergency_stop": True,
-                        "grants": {g: False for g in GRANT_KEYS}, "scopes": default_scopes()}
-            body["seq"] += 1
-            body["epoch"] += 1
-            body["updated_at"] = _now()
-            body["updated_by"] = actor
+                good = None
+            seq, epoch = self._monotonic_generation(good)
+            now = _now()
+            body = {"schema": SCHEMA, "seq": seq, "epoch": epoch,
+                    "initialized_at": good["initialized_at"] if good and isinstance(good.get("initialized_at"),
+                                                                                   str) else now,
+                    "updated_at": now, "updated_by": actor, "modules": {k: False for k in KEYS},
+                    "emergency_stop": True, "grants": {g: False for g in GRANT_KEYS},
+                    "scopes": copy.deepcopy(good["scopes"]) if good else default_scopes()}
             last_good_error = self._write_state(body)
         return {**self.status(), "restored": restored,
-                **_after_safe_write("control.recover", actor, last_good_error, restored=restored)}
+                **_after_safe_write("control.recover", actor, last_good_error, restored=restored,
+                                    seq=seq, epoch=epoch)}
+
+    def _monotonic_generation(self, last_good: dict[str, Any] | None) -> tuple[int, int]:
+        """(seq, epoch) for a state written by recover/reset that never regress: the maximum of the current
+        state (verified or not: a larger unverified value only makes approvals stricter), the last-good copy,
+        the highest epoch in the audited control records and the unix time, plus one."""
+        seqs, epochs = [0], [audit.max_control_epoch(), int(time.time())]
+        current: Any = None
+        with contextlib.suppress(OSError, ValueError):
+            current = json.loads(self.state_path.read_bytes())
+        for data in (current, last_good):
+            if isinstance(data, dict):
+                for key, bucket in (("seq", seqs), ("epoch", epochs)):
+                    v = data.get(key)
+                    if isinstance(v, int) and not isinstance(v, bool):
+                        bucket.append(v)
+        return max(seqs) + 1, max(epochs) + 1
 
     def reset_owner(self, new_passphrase: str, actor: str = "owner-console") -> dict[str, Any]:
         """Forgotten passphrase: new owner credential, all OFF + Emergency Stop, grants and trust wiped."""
@@ -494,7 +554,8 @@ class ControlStore:
             os.replace(tmpo, self.owner_path)
             now = _now()
             scopes = default_scopes()
-            body = {"schema": SCHEMA, "seq": 1, "epoch": int(time.time()), "initialized_at": now,
+            seq, epoch = self._monotonic_generation(None)
+            body = {"schema": SCHEMA, "seq": seq, "epoch": epoch, "initialized_at": now,
                     "updated_at": now, "updated_by": actor, "modules": {k: False for k in KEYS},
                     "emergency_stop": True, "grants": {g: False for g in GRANT_KEYS}, "scopes": scopes}
             last_good_error = self._write_state(body)

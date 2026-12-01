@@ -1,4 +1,8 @@
-"""Local-presence checks for owner commands (console tools and the tray)."""
+"""Local-presence checks for owner commands (console tools and the tray).
+
+These checks guard only the owner CLI and the tray. They are not an OS boundary: code running as the same
+Windows user can call the control and approval functions directly (see ``control.GUARANTEES``).
+"""
 from __future__ import annotations
 
 import ctypes

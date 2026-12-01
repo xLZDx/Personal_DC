@@ -13,8 +13,8 @@ import winreg
 from pathlib import Path
 from typing import Any
 
-from . import proc
-from .gate import gated
+from . import DEFAULT_PORT, PRODUCTION_PORT, proc
+from .gate import checkpoint, current_op, gated
 
 from dc_v2 import windows_native_tools as wnt
 from dc_v2.winops import deploy_tools, procs, process_tools, service_tools
@@ -37,17 +37,90 @@ def process_inspect(pid: int) -> dict[str, Any]:
     return process_tools.process_inspect(pid)
 
 
-@gated({"system"}, risk="destructive")
-def process_kill(pid: int, approval_id: str | None = None) -> dict[str, Any]:
-    """Terminate a process tree by pid (needs an operator approval). Personal DC's own backends are refused."""
-    pid = int(pid)
-    if pid in (os.getpid(), 4, 0):
-        raise ValueError("PROTECTED_PROCESS")
+# PM-S1-27: one inventory query: every process (pid, parent, image, command line) plus the owners of the
+# Personal DC listeners. Fails closed: no inventory -> no kill.
+_INVENTORY_PS = r"""
+$p = Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, ExecutablePath, CommandLine
+$l = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
+  Where-Object { $_.LocalPort -in @(%PORTS%) } | Select-Object -ExpandProperty OwningProcess)
+[ordered]@{ procs = @($p); listeners = @($l) } | ConvertTo-Json -Depth 3 -Compress
+"""
+PROTECTED_IMAGE_MARKERS = ("tunnel-client",)
+PROTECTED_CMDLINE_MARKERS = ("pdc_ext", "personal_dc.server")
+
+
+def protected_pids() -> set[int]:
+    """Processes process_kill never touches, plus every ancestor of one (killing an ancestor's tree would kill
+    it): this backend, the owners of the production (18765) and extension (18790) listeners, tunnel clients,
+    extension server/tray processes (command line contains ``pdc_ext``) and production backends (command line
+    contains ``personal_dc.server``). Raises ValueError("PROTECTED_INVENTORY_UNAVAILABLE") when it cannot be
+    built."""
+    script = _INVENTORY_PS.replace("%PORTS%", f"{int(PRODUCTION_PORT)},{int(DEFAULT_PORT)}")
+    try:
+        inv = ps_json(script, timeout=60) or {}
+        rows = inv.get("procs") or []
+        listeners = {int(x) for x in (inv.get("listeners") or []) if x}
+    except Exception:
+        raise ValueError("PROTECTED_INVENTORY_UNAVAILABLE") from None
+    if not rows:
+        raise ValueError("PROTECTED_INVENTORY_UNAVAILABLE")
+    parent: dict[int, int] = {}
+    seeds = {0, 4, os.getpid()} | listeners
+    for row in rows:
+        pid = int(row.get("ProcessId") or 0)
+        parent[pid] = int(row.get("ParentProcessId") or 0)
+        image = str(row.get("ExecutablePath") or "").casefold()
+        cmd = str(row.get("CommandLine") or "").casefold()
+        if any(m in image for m in PROTECTED_IMAGE_MARKERS) or any(m in cmd for m in PROTECTED_CMDLINE_MARKERS):
+            seeds.add(pid)
+    out: set[int] = set()
+    for pid in seeds:
+        seen = 0
+        while pid not in out and seen < 64:
+            out.add(pid)
+            nxt = parent.get(pid)
+            if nxt is None or nxt in (0, pid):
+                break
+            pid, seen = nxt, seen + 1
+    return out
+
+
+def _identity(pid: int) -> tuple[int, str]:
     created = procs.creation_time(pid)
-    image = (procs.image_path(pid) or "").casefold()
-    if "tunnel-client" in image or created is None:
-        raise ValueError("PROTECTED_OR_GONE")
-    return {"pid": pid, "terminated": procs.terminate_tree(pid, created)}
+    image = procs.image_path(pid)
+    if created is None or not image:
+        raise ValueError("PROCESS_GONE_OR_INACCESSIBLE")
+    return created, image
+
+
+def _kill_classify(params: dict[str, Any]) -> tuple[set[str], str]:
+    """Bind the exact process identity (creation time + image path) into the approval digest and refuse
+    protected processes before an approval is even requested."""
+    pid = int(params.get("pid"))
+    if pid <= 4 or pid in protected_pids():
+        raise ValueError("PROTECTED_PROCESS")
+    created, image = _identity(pid)
+    params["pid"] = pid
+    params["pid_created"] = created
+    params["pid_image"] = image
+    return set(), "destructive"
+
+
+@gated({"system"}, risk="destructive", classify=_kill_classify)
+def process_kill(pid: int, approval_id: str | None = None) -> dict[str, Any]:
+    """Terminate a process tree by pid (needs an operator approval bound to the pid, its creation time and image
+    path; a reused pid is refused). Personal DC backends, the extension, tunnel clients and their ancestors are
+    refused."""
+    pid = int(pid)
+    op = current_op()
+    created, image = _identity(pid)
+    if op is not None and (op.params.get("pid_created") != created
+                           or str(op.params.get("pid_image", "")).casefold() != image.casefold()):
+        raise PermissionError("PROCESS_IDENTITY_CHANGED_SINCE_APPROVAL")
+    if pid in protected_pids():  # re-checked: a protected process may have appeared in the tree meanwhile
+        raise ValueError("PROTECTED_PROCESS")
+    checkpoint()
+    return {"pid": pid, "created": created, "image": image, "terminated": procs.terminate_tree(pid, created)}
 
 
 @gated({"system"})
@@ -63,12 +136,16 @@ def service_inspect(name: str) -> dict[str, Any]:
 
 
 def _svc(action: str) -> Any:
-    @gated({"system"}, name=f"service_{action}")
+    # PM-S1-22: every service change is destructive and needs the extension approval, whatever the production
+    # allowlist says is approval-free. The extension approval (bound to name + action + epoch) is the only one:
+    # dc_v2 still applies its name/protected/allowlist policy but is told the step is pre-approved, so no
+    # second approval is demanded or consumed.
+    @gated({"system"}, risk="destructive", name=f"service_{action}")
     def tool(name: str, timeout_s: int = 60, approval_id: str | None = None) -> dict[str, Any]:
-        fn = getattr(service_tools, f"service_{action}")
-        return fn(name, timeout_s, approval_id)
+        checkpoint()
+        return service_tools._mutate(name, action, timeout_s, None, pre_approved=True)
     tool.__doc__ = (f"{action.capitalize()} a service. Only services in the operator's service_allowlist; "
-                    "returns APPROVAL_REQUIRED (python -m pdc_ext.approve) unless the action is approval-free there.")
+                    "always needs an operator approval (APPROVAL_REQUIRED, python -m pdc_ext.approve).")
     tool.__name__ = f"service_{action}"
     return tool
 
@@ -192,10 +269,12 @@ def deployment_plan(installer_path: str, expected_sha256: str, profile: str = "m
     return deploy_tools.deployment_plan(installer_path, expected_sha256, profile, install_dir)
 
 
-@gated({"system", "software_install"}, risk="elevated")
+@gated({"system", "software_install"})
 def deployment_apply(plan_id: str, approval_id: str | None = None, timeout_s: int = 3600) -> dict[str, Any]:
-    """Run a deployment plan. Needs an operator approval (and dc_v2's own approval for the plan)."""
-    return deploy_tools.deployment_apply(plan_id, approval_id, timeout_s)
+    """Disabled (PM-S1-21): running an installer needs one approval passed to dc_v2's deployment runner and the
+    installer adopted by the watcher; until that is consolidated this tool refuses. Use deployment_plan /
+    deployment_status to prepare and inspect; install outside the extension."""
+    return {"status": "REFUSED", "code": "TOOL_DISABLED_PENDING_CONSOLIDATION", "plan_id": plan_id}
 
 
 @gated({"system", "software_install"})

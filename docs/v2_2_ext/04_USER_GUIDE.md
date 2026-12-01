@@ -81,7 +81,14 @@ Unmediated actions (scripts, interpreters, sessions) are refused outright while 
 ## 5. Limits you should know
 
 - The backend runs as your Windows user. The control state is sealed (HMAC) and fails closed on tampering,
-  but code you approve on the unmediated path runs with your rights. This is not OS-level isolation.
+  but code you approve on the unmediated path runs with your rights. This is not OS-level isolation: such
+  code can use the same DPAPI keys and could change the control state or write approvals itself. One approved
+  unmediated run therefore has to be treated as full trust for its duration. The owner-only guarantee for
+  switches and approvals holds only against agents that act through the MCP tools; making it hold against
+  arbitrary code needs the backend under a separate Windows account (blocking prerequisite before that
+  guarantee is claimed, see `05_MIGRATION_AND_ROLLBACK.md`).
+- The switches govern only this extension (port 18790). The production Personal DC profile (port 18765) is a
+  separate, more permissive endpoint; an agent that can reach both is not restricted by these switches there.
 - Remote work already started (ssh commands, containers from `compose up -d`, processes inside WSL) is not
   stopped by Emergency Stop; `control_status` lists these as *not haltable*.
 - Text checks on scripts (deletion words, control-state paths) are best effort.

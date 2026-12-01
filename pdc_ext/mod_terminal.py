@@ -12,7 +12,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from .classify import classify_argv, classify_shell
+from .classify import classify_argv, classify_shell, trusted_tool
 from .gate import GATE, Cancelled, current_op, file_sha256, gated
 from .scope import fs_path, mentions_protected_state
 from .proc import child_env
@@ -81,7 +81,10 @@ def git_read_risk(cwd: Path) -> str | None:
                                             resolve_exe, trusted_config_origins)
     env = build_env(None)
     try:
-        exe = resolve_exe("git.exe", env)
+        pinned = trusted_tool("git")  # PM-S1-05: the pinned git.exe the catalog runs, never a PATH look-up
+        if not pinned:
+            return "TOOL_NOT_PINNED:git"
+        exe = resolve_exe(pinned, env)
         done = sp.run([str(exe), "config", "--list", "--show-scope", "--show-origin"], cwd=str(cwd), env=env,
                       stdin=sp.DEVNULL, capture_output=True, timeout=10, check=False,
                       creationflags=sp.CREATE_NO_WINDOW)
@@ -244,11 +247,26 @@ class Session:
         return time.monotonic() - self.started > SESSION_MAX_S
 
     def done(self) -> bool:
-        """Watcher done_check: also enforces the session lifetime when the program is idle (no output)."""
-        if self.proc.poll() is None and self.expired() and not self.closed:
-            # closing may wait; the watcher calls this under the gate lock, so close in the background
-            threading.Thread(target=self.close, name=f"close-{self.id}", daemon=True).start()
-        return self.proc.poll() is not None
+        """Watcher done_check: also enforces the session lifetime when the program is idle (no output).
+
+        PM-S1-16: the session is done only when its Job holds no process. When the root program has exited,
+        descendants it left in the Job are terminated here; until the Job is verified empty the session stays
+        running (and under the watcher), so a surviving child is never outside the module switches."""
+        if self.proc.poll() is None:
+            if self.expired() and not self.closed:
+                # closing may wait; the watcher calls this under the gate lock, so close in the background
+                threading.Thread(target=self.close, name=f"close-{self.id}", daemon=True).start()
+            return False
+        job = self.job
+        if job.handle is None:  # closed: close() terminated the whole Job
+            return True
+        members = job.pids()
+        if members or not job.query_ok:
+            job.terminate()  # quick kernel call: the root is gone, its leftovers go with it
+            members = job.pids()
+            if members or not job.query_ok:
+                return False
+        return True
 
     def close(self) -> None:
         with self.lock:
@@ -321,6 +339,40 @@ def terminal_session_start(argv: list[str], cwd: str = "", approval_id: str | No
     if op is not None:
         GATE.adopt_background(op, sid, session.close, session.done)
     return {"status": "STARTED", "session_id": sid, "pid": session.proc.pid}
+
+
+def reconcile_orphans() -> dict[str, Any]:
+    """PM-S1-17: call once at server startup, before the MCP endpoint accepts calls.
+
+    Managed processes started by ``command_start`` survive a backend restart and dc_v2 re-adopts them into its
+    registry, outside this gate (no op, no module check, no watcher). Their authorization (approval epoch,
+    modules at admission) is not persisted, so it cannot be verified: every recovered running process of the
+    extension state is terminated (verified by creation time / Job) and audited. Interactive sessions and
+    ``proc.run`` children use kill-on-close Jobs and die with the old backend, so they need nothing here.
+    Returns ``{"stopped": [...], "failed": [...]}``; never raises."""
+    from dc_v2.winops import process_tools
+
+    stopped: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+    try:
+        process_tools.ensure_recovered()
+        with process_tools._REG_LOCK:
+            survivors = [m for m in process_tools._REGISTRY.values()
+                         if m.meta.get("recovered") and m.meta.get("state") not in TERMINAL]
+    except Exception as exc:
+        GATE._audit_safe("reconcile", "FAILED", error=f"{type(exc).__name__}: {exc}"[:300])
+        return {"stopped": stopped, "failed": [{"error": f"{type(exc).__name__}: {exc}"[:300]}]}
+    for managed in survivors:
+        pid_id = managed.meta.get("id")
+        try:
+            res = stop_managed(managed, "pdc_ext_restart_authorization_unverifiable")
+            row = {"id": pid_id, "pid": managed.meta.get("pid"), "state": managed.meta.get("state"),
+                   "status": res.get("status", "STOPPED")}
+            (failed if res.get("status") == "STOP_INCOMPLETE" else stopped).append(row)
+        except Exception as exc:
+            failed.append({"id": pid_id, "error": f"{type(exc).__name__}: {exc}"[:300]})
+    GATE._audit_safe("reconcile", "FAILED" if failed else "OK", stopped=stopped, failed=failed)
+    return {"stopped": stopped, "failed": failed}
 
 
 def _purge_closed() -> None:

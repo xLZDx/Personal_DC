@@ -8,6 +8,8 @@ server is shared with other tools and is never killed.
 """
 from __future__ import annotations
 
+import contextlib
+import os
 import re
 import shlex
 import shutil
@@ -16,14 +18,16 @@ import subprocess
 import threading
 import time
 import uuid
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import proc
-from .classify import ANDROID_SDK, resolve
-from .gate import current_op, file_sha256, gated, verify_bound_hash
-from .scope import apk_path_ok, device_path_ok, ensure_dir, existing_dest_classify, fs_path, test_package_ok
+from . import proc, state_root
+from .classify import ANDROID_SDK, trusted_tool
+from .control import _under
+from .gate import GATE, current_op, file_sha256, gated, verify_bound_hash
+from .modules import with_parents
+from .scope import (apk_path_ok, device_path_ok, device_root_for, device_roots, ensure_dir, existing_dest_classify,
+                    fs_path, publish, temp_beside, test_package_ok, unique_name, write_bytes_new)
 
 from dc_v2.winops.common import safe_path
 
@@ -31,6 +35,12 @@ SERIAL_RE = re.compile(r"^[A-Za-z0-9._:\-]{3,64}$")
 PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
 DEFAULT_CAPTURE_DIR = r"D:\Temp\pdc_ext\captures"
 SAFE_ARG = re.compile(r"^[A-Za-z0-9_./:=,@%+\-]*$")
+FLAG = re.compile(r"^-[A-Za-z]{1,8}$")
+NAME_ARG = re.compile(r"^[A-Za-z0-9_.\-]{1,128}$")
+ABS_PATH = re.compile(r"^/[A-Za-z0-9_./\-]*$")
+SETTINGS_NS = {"system", "secure", "global"}
+PM_LIST = {"packages", "features", "libraries", "permission-groups", "permissions", "instrumentation", "users"}
+# PM-S1-15: every read-only command has an explicit argument grammar (see readonly_shell).
 READONLY_SHELL = {
     "getprop": None, "dumpsys": None, "pidof": None, "ps": None, "df": None, "uptime": None, "id": None,
     "whoami": None, "uname": None, "ls": None, "date": None, "service": {"list"}, "wm": {"size", "density"},
@@ -44,10 +54,23 @@ CAT_OK = ("/proc/meminfo", "/proc/cpuinfo", "/proc/stat", "/proc/loadavg", "/pro
 
 
 def adb_exe() -> str:
-    path = resolve("adb")
+    """PM-S1-05: adb only from its owner-pinned folder (no PATH fallback)."""
+    path = trusted_tool("adb")
     if not path:
-        raise RuntimeError("ADB_NOT_FOUND")
+        raise RuntimeError("TOOL_NOT_PINNED:adb")
     return path
+
+
+def aapt_exe() -> str:
+    """aapt from the pinned catalog when it lists it, else the newest build-tools of the owner-pinned Android
+    SDK (an absolute, write-protected tool root; never PATH)."""
+    path = trusted_tool("aapt")
+    if path:
+        return path
+    tools = sorted((Path(ANDROID_SDK) / "build-tools").glob("*/aapt.exe"))
+    if not tools or not tools[-1].is_file():
+        raise RuntimeError("TOOL_NOT_PINNED:aapt")
+    return str(tools[-1])
 
 
 ADB_SERVER = ("127.0.0.1", 5037)
@@ -130,32 +153,128 @@ def list_devices() -> list[dict[str, Any]]:
     return devices
 
 
-def _serial(serial: str | None) -> str:
+def _device(serial: str | None) -> dict[str, Any]:
     devices = [d for d in list_devices() if d["state"] == "device"]
     if serial:
         if not SERIAL_RE.match(serial):
             raise ValueError("INVALID_SERIAL")
-        if not any(d["serial"] == serial for d in devices):
-            raise ValueError(f"DEVICE_NOT_CONNECTED_OR_UNAUTHORIZED:{serial}")
-        return serial
+        for d in devices:
+            if d["serial"] == serial:
+                return d
+        raise ValueError(f"DEVICE_NOT_CONNECTED_OR_UNAUTHORIZED:{serial}")
     if len(devices) == 1:
-        return devices[0]["serial"]
+        return devices[0]
     raise ValueError("SERIAL_REQUIRED:" + ",".join(d["serial"] for d in devices) if devices else "NO_DEVICE")
+
+
+def _serial(serial: str | None) -> str:
+    """PM-S1-13: inside an admitted call the device is the one the classifier resolved and bound into the
+    approval digest (``params.serial`` + ``params.device_model``); it must still be connected and unchanged."""
+    op = current_op()
+    bound = op.params.get("serial") if op is not None else None
+    if not bound:
+        return _device(serial)["serial"]
+    if serial and serial != bound:
+        raise ValueError("DEVICE_CHANGED_SINCE_ADMISSION")
+    dev = _device(bound)
+    if (dev.get("model") or "") != (op.params.get("device_model") or ""):
+        raise ValueError("DEVICE_CHANGED_SINCE_ADMISSION")
+    return bound
+
+
+def _bind_device(params: dict[str, Any]) -> None:
+    dev = _device(params.get("serial") or None)  # empty serial with several devices -> SERIAL_REQUIRED
+    params["serial"] = dev["serial"]
+    params["device_model"] = dev.get("model") or ""
+
+
+def _dev_classify(inner: Any = None):
+    """Classifier wrapper: the inner classification first, then the concrete device bound into the params
+    (and so into an approval digest) before admission."""
+    def classify(params: dict[str, Any]) -> tuple[set[str], str]:
+        extra, risk = inner(params) if inner is not None else (set(), "routine")
+        _bind_device(params)
+        return extra, risk
+    return classify
 
 
 def _sh(serial: str, cmd: str, timeout: float = 30) -> str:
     return _ok(_adb(["shell", cmd], serial, timeout=timeout), cmd.split()[0])
 
 
+def _replace_ok(overwrite: bool) -> bool:
+    op = current_op()
+    return bool(overwrite) and op is not None and op.risk == "destructive"
+
+
 def _capture_path(local_path: str, suffix: str, serial: str) -> Path:
+    """A capture never overwrites: an explicit destination must not exist; the default name is unique
+    (milliseconds + random suffix); publication is exclusive in both cases."""
     if local_path:
         target = fs_path(local_path, write=True)
-        if target.exists():
-            raise FileExistsError("DESTINATION_EXISTS")  # a capture never overwrites
+        if os.path.lexists(target):
+            raise FileExistsError("DESTINATION_EXISTS")
         return target
     d = ensure_dir(fs_path(DEFAULT_CAPTURE_DIR, write=True))
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    return d / f"{re.sub(r'[^A-Za-z0-9]', '_', serial)}_{stamp}{suffix}"
+    return fs_path(str(d / unique_name(re.sub(r"[^A-Za-z0-9]", "_", serial), suffix)), write=True)
+
+
+# ``realpath`` first: Android 8 toybox ``readlink -f`` fails on /sdcard paths (verified live on SM-G950F),
+# ``readlink -f`` stays as the fallback for builds without ``realpath``.
+DEVICE_RESOLVE = ('rp() {{ realpath "$1" 2>/dev/null || readlink -f "$1"; }}; '
+                  'r=$(rp {root}) && p={path} && '
+                  'while [ ! -e "$p" ] && [ ! -L "$p" ]; do p=${{p%/*}}; [ -n "$p" ] || p=/; done && '
+                  'c=$(rp "$p") && echo "R=$r" && echo "P=$p" && echo "C=$c"')
+
+
+def _device_canonical(serial: str, path: str, *, must_exist: bool = False) -> str:
+    """PM-S1-12: canonical containment on the device. The configured root is resolved on the device
+    (``/sdcard`` itself is a link), then the deepest existing component of ``path``; below the root nothing
+    may be a link (the canonical form must equal canonical root + the same relative path). Returns the
+    canonical path used for the transfer."""
+    if not device_path_ok(path):
+        raise ValueError("DEVICE_PATH_OUTSIDE_SCOPE")
+    root = device_root_for(path)
+    out = _sh(serial, DEVICE_RESOLVE.format(root=shlex.quote(root), path=shlex.quote(path)), timeout=15)
+    vals = dict(line.split("=", 1) for line in out.splitlines() if line[:2] in ("R=", "P=", "C="))
+    r, p, c = vals.get("R", ""), vals.get("P", ""), vals.get("C", "")
+    if not r.startswith("/") or not p or not c:
+        raise ValueError("DEVICE_PATH_UNRESOLVED")
+    if not (p == root or p.startswith(root.rstrip("/") + "/")):
+        raise ValueError("DEVICE_SCOPE_ROOT_MISSING")
+    if c != r.rstrip("/") + p[len(root):]:
+        raise ValueError("DEVICE_PATH_LINK_REFUSED")
+    if must_exist and p != path:
+        raise ValueError("DEVICE_FILE_NOT_FOUND")
+    return r.rstrip("/") + path[len(root):]
+
+
+def _device_prepare_parent(serial: str, path: str) -> str:
+    """Canonical check, create the missing parent folders, check again (a link created in between fails).
+    The owner-configured root itself is created first when missing (it is the trust anchor)."""
+    root = device_root_for(path) if device_path_ok(path) else None
+    if root is None:
+        raise ValueError("DEVICE_PATH_OUTSIDE_SCOPE")
+    _ok(_adb(["shell", "mkdir -p " + shlex.quote(root)], serial, timeout=15), "mkdir")
+    _device_canonical(serial, path)
+    parent = path.rsplit("/", 1)[0] or "/"
+    canon_parent = _device_canonical(serial, parent)
+    _ok(_adb(["shell", "mkdir -p " + shlex.quote(canon_parent)], serial, timeout=15), "mkdir")
+    return _device_canonical(serial, path)
+
+
+def _pull_new(serial: str, remote: str, local: Path, *, replace: bool = False, timeout: float = 600) -> None:
+    """adb pull into a private temp file beside ``local``, then publish (no overwrite unless approved)."""
+    local.parent.mkdir(parents=True, exist_ok=True)
+    tmp, fh = temp_beside(local)
+    fh.close()
+    try:
+        _ok(_adb(["pull", remote, str(tmp)], serial, timeout=timeout), "pull")
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    publish(tmp, local, replace=replace)
 
 
 # ---------------------------------------------------------------- parsers
@@ -236,7 +355,7 @@ def adb_devices() -> dict[str, Any]:
             "authorized": [d["serial"] for d in devices if d["state"] == "device"]}
 
 
-@gated({"android"}, grant="adb_routine")
+@gated({"android"}, grant="adb_routine", classify=_dev_classify())
 def adb_device_info(serial: str = "") -> dict[str, Any]:
     """Device specification: model, manufacturer, Android version/SDK, CPU ABI and cores, RAM, storage,
     screen, battery and temperatures. ``serial`` is required when more than one device is connected."""
@@ -263,7 +382,7 @@ def adb_device_info(serial: str = "") -> dict[str, Any]:
     }
 
 
-@gated({"android"}, grant="adb_routine")
+@gated({"android"}, grant="adb_routine", classify=_dev_classify())
 def adb_metrics(serial: str = "", sample_ms: int = 1000) -> dict[str, Any]:
     """Live metrics: CPU utilisation over a short sample, RAM, load average, battery and temperatures."""
     s = _serial(serial or None)
@@ -277,7 +396,7 @@ def adb_metrics(serial: str = "", sample_ms: int = 1000) -> dict[str, Any]:
             "temperatures": _temperatures(s)}
 
 
-@gated({"android", "filesystem"}, grant="adb_routine")
+@gated({"android", "filesystem"}, grant="adb_routine", classify=_dev_classify())
 def adb_screenshot(serial: str = "", local_path: str = "") -> dict[str, Any]:
     """Capture the device screen as PNG into a local file inside the owner's scope (default D:\\Temp\\pdc_ext\\captures)."""
     s = _serial(serial or None)
@@ -286,23 +405,25 @@ def adb_screenshot(serial: str = "", local_path: str = "") -> dict[str, Any]:
     data = res["stdout"]
     if res["exit_code"] != 0 or not data.startswith(b"\x89PNG"):
         raise RuntimeError("SCREENCAP_FAILED")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(data)
+    write_bytes_new(target, data)  # exclusive publication: DESTINATION_EXISTS instead of an overwrite
     import hashlib
     return {"serial": s, "path": str(target), "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
 
 
-@gated({"android", "filesystem"}, grant="adb_routine", cancellable=True)
+@gated({"android", "filesystem"}, grant="adb_routine", cancellable=True, classify=_dev_classify())
 def adb_screenrecord(serial: str = "", seconds: int = 10, local_path: str = "") -> dict[str, Any]:
-    """Record the screen for 1-60 s to an MP4 in the owner's scope; the device temp file is removed.
+    """Record the screen for 1-60 s to an MP4 in the owner's scope; the device temp file (in a scratch
+    folder inside the first scopes.android_device_dirs entry) is removed.
     Cancelling (module off / Emergency Stop) also stops screenrecord on the device."""
     s = _serial(serial or None)
     secs = max(1, min(int(seconds), 60))
     target = _capture_path(local_path, ".mp4", s)
     tag = uuid.uuid4().hex[:12]
-    remote = f"/data/local/tmp/pdc/rec_{tag}.mp4"
+    roots = device_roots()
+    if not roots:
+        raise ValueError("DEVICE_SCOPE_EMPTY")
+    remote = _device_prepare_parent(s, f"{roots[0].rstrip('/')}/.pdc_rec/rec_{tag}.mp4")
     qremote = shlex.quote(remote)
-    _sh(s, "mkdir -p /data/local/tmp/pdc")
     op = current_op()
     if op is not None:
         # Stop only THIS recording: the process whose command line holds the unique file name (other
@@ -313,14 +434,13 @@ def adb_screenrecord(serial: str = "", seconds: int = 10, local_path: str = "") 
             s, f"for p in $(pgrep -f {pattern}); do kill -INT $p; done; true", timeout=10))
     try:
         _ok(_adb(["shell", f"screenrecord --time-limit {secs} {qremote}"], s, timeout=secs + 20), "screenrecord")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        _ok(_adb(["pull", remote, str(target)], s, timeout=120), "pull")
+        _pull_new(s, remote, target, timeout=120)
     finally:
         _adb_plain(s, f"rm -f {qremote}")
     return {"serial": s, "path": str(target), "seconds": secs, "bytes": target.stat().st_size}
 
 
-@gated({"android"}, grant="adb_routine")
+@gated({"android"}, grant="adb_routine", classify=_dev_classify())
 def adb_logcat(serial: str = "", lines: int = 500, package: str = "", filterspec: str = "",
                max_chars: int = 60000) -> dict[str, Any]:
     """Dump recent logcat lines (max 5000), optionally only one package's process (``package``) and/or a
@@ -344,18 +464,34 @@ def adb_logcat(serial: str = "", lines: int = 500, package: str = "", filterspec
 
 
 def _apk_package(apk: Path) -> str:
-    tools = sorted((Path(ANDROID_SDK) / "build-tools").glob("*/aapt.exe"))
-    if not tools:
-        raise RuntimeError("AAPT_NOT_FOUND")
-    out = proc.run([str(tools[-1]), "dump", "badging", str(apk)], timeout=60)
+    out = proc.run([aapt_exe(), "dump", "badging", str(apk)], timeout=60)
     m = re.search(r"package: name='([^']+)'", out["stdout"])
     if not m:
         raise RuntimeError("APK_PACKAGE_UNREADABLE")
     return m.group(1)
 
 
+def _apk_source(raw: str) -> Path:
+    """The APK through the shared file-system scope (``fs_path``). Only the owner-staged APK folder inside the
+    extension state (``<ext>\\apk``, a default ``apk_dirs`` entry that ``fs_path`` refuses as control state) is
+    accepted through the shared ``safe_path`` policy instead, and only when it is an ``apk_dirs`` entry."""
+    try:
+        return fs_path(raw)
+    except ValueError as exc:
+        if str(exc) != "PATH_IN_PROTECTED_CONTROL_STATE":
+            raise
+    apk = safe_path(raw)
+    if not (_under(str(apk), [str(state_root() / "apk")]) and apk_path_ok(apk)):
+        raise ValueError("PATH_IN_PROTECTED_CONTROL_STATE")
+    return apk
+
+
 def _install_classify(params: dict[str, Any]) -> tuple[set[str], str]:
-    apk = safe_path(params.get("apk_path") or "")
+    # PM-S1-14: the dynamic File System module is checked BEFORE the APK is opened, hashed or given to aapt.
+    refusal = GATE.check_state(with_parents({"android", "filesystem"}), "routine")
+    if refusal is not None:
+        raise ValueError(refusal["code"])
+    apk = _apk_source(params.get("apk_path") or "")
     if not apk.is_file() or apk.suffix.casefold() != ".apk":
         raise ValueError("APK_NOT_FOUND")
     params["apk_sha256"] = file_sha256(apk)  # the approval digest covers the exact APK content
@@ -364,12 +500,12 @@ def _install_classify(params: dict[str, Any]) -> tuple[set[str], str]:
     return {"filesystem"}, "routine" if routine else "security"
 
 
-@gated({"android"}, classify=_install_classify, grant="adb_routine")
+@gated({"android"}, classify=_dev_classify(_install_classify), grant="adb_routine")
 def adb_install(apk_path: str, serial: str = "", approval_id: str | None = None) -> dict[str, Any]:
     """Install (or replace, keeping data) an APK. Test packages from the owner's APK folders install under the
     standing grant; any other package needs an operator approval (bound to the APK's SHA-256)."""
     s = _serial(serial or None)
-    apk = safe_path(apk_path)
+    apk = _apk_source(apk_path)
     work = proc.tempdir()  # private copy under the extension state: the source can no longer be swapped
     try:
         copy = work / "install.apk"
@@ -395,14 +531,14 @@ def _pkg_classify(params: dict[str, Any], destructive: bool = False) -> tuple[se
     return set(), "destructive" if destructive else "security"
 
 
-@gated({"android"}, classify=lambda p: _pkg_classify(p, destructive=True), grant="adb_routine")
+@gated({"android"}, classify=_dev_classify(lambda p: _pkg_classify(p, destructive=True)), grant="adb_routine")
 def adb_uninstall(package: str, serial: str = "", approval_id: str | None = None) -> dict[str, Any]:
     """Uninstall a package. Test packages under the standing grant; others need an approval (data loss)."""
     s = _serial(serial or None)
     return {"serial": s, "package": package, "result": _ok(_adb(["uninstall", package], s, timeout=120), "uninstall").strip()}
 
 
-@gated({"android"}, classify=_pkg_classify, grant="adb_routine")
+@gated({"android"}, classify=_dev_classify(_pkg_classify), grant="adb_routine")
 def adb_app_start(package: str, serial: str = "", activity: str = "", approval_id: str | None = None) -> dict[str, Any]:
     """Launch an app (launcher intent, or ``activity`` like ``.MainActivity``). Non-test apps need an approval."""
     s = _serial(serial or None)
@@ -422,7 +558,7 @@ def adb_app_start(package: str, serial: str = "", activity: str = "", approval_i
     return result
 
 
-@gated({"android"}, classify=_pkg_classify, grant="adb_routine")
+@gated({"android"}, classify=_dev_classify(_pkg_classify), grant="adb_routine")
 def adb_app_stop(package: str, serial: str = "", approval_id: str | None = None) -> dict[str, Any]:
     """Force-stop an app. Non-test apps need an approval."""
     s = _serial(serial or None)
@@ -430,34 +566,30 @@ def adb_app_stop(package: str, serial: str = "", approval_id: str | None = None)
     return {"serial": s, "package": package, "running": bool(_sh(s, f"pidof {package} || true").strip())}
 
 
-@gated({"android", "filesystem"}, grant="adb_routine")
+@gated({"android", "filesystem"}, grant="adb_routine", classify=_dev_classify())
 def adb_push(local_path: str, remote_path: str, serial: str = "") -> dict[str, Any]:
     """Copy a local file (owner scope) to the device, only inside scopes.android_device_dirs."""
     s = _serial(serial or None)
     local = fs_path(local_path)
     if not local.is_file():
         raise ValueError("LOCAL_FILE_NOT_FOUND")
-    if not device_path_ok(remote_path):
-        raise ValueError("DEVICE_PATH_OUTSIDE_SCOPE")
-    parent = remote_path.rsplit("/", 1)[0]
-    _adb(["shell", "mkdir -p " + shlex.quote(parent)], s, timeout=15)
-    return {"serial": s, "remote_path": remote_path,
-            "result": _ok(_adb(["push", str(local), remote_path], s, timeout=600), "push").strip()[-300:]}
+    remote = _device_prepare_parent(s, remote_path)  # canonical containment, no linked component
+    return {"serial": s, "remote_path": remote_path, "canonical_remote_path": remote,
+            "result": _ok(_adb(["push", str(local), remote], s, timeout=600), "push").strip()[-300:]}
 
 
-@gated({"android", "filesystem"}, grant="adb_routine", classify=existing_dest_classify("local_path"))
+@gated({"android", "filesystem"}, grant="adb_routine", classify=_dev_classify(existing_dest_classify("local_path")))
 def adb_pull(remote_path: str, local_path: str, serial: str = "", overwrite: bool = False,
              approval_id: str | None = None) -> dict[str, Any]:
     """Copy a device file from scopes.android_device_dirs to a local path in the owner's scope. Replacing an
     existing local file needs an operator approval and the File Deletion switch."""
     s = _serial(serial or None)
-    if not device_path_ok(remote_path):
-        raise ValueError("DEVICE_PATH_OUTSIDE_SCOPE")
+    remote = _device_canonical(s, remote_path, must_exist=True)
     local = fs_path(local_path, write=True)
-    if local.exists() and not overwrite:
+    replace = _replace_ok(overwrite)
+    if os.path.lexists(local) and not (replace and local.is_file()):
         raise ValueError("LOCAL_PATH_EXISTS")
-    local.parent.mkdir(parents=True, exist_ok=True)
-    _ok(_adb(["pull", remote_path, str(local)], s, timeout=600), "pull")
+    _pull_new(s, remote, local, replace=replace)  # no overwrite unless the replacement was approved
     return {"serial": s, "local_path": str(local), "bytes": local.stat().st_size}
 
 
@@ -472,25 +604,70 @@ def readonly_shell(argv: list[str]) -> bool:
     subs = READONLY_SHELL[head]
     if subs is not None and (len(argv) < 2 or argv[1] not in subs):
         return False
-    if head == "cmd":  # only "cmd package list ..."; every other cmd package verb mutates
-        return len(argv) >= 3 and argv[2] == "list"
+    rest = argv[1:]
+    if head == "cmd":  # only "cmd package list <what> [flags]"; every other cmd package verb mutates
+        return len(argv) >= 4 and argv[2] == "list" and argv[3] in PM_LIST and all(FLAG.match(a) for a in argv[4:])
     if head == "wm":
         return len(argv) == 2
     if head == "dumpsys":
         if len(argv) > 3:
             return False
-        rest = [a.casefold() for a in argv[1:]]
-        if any(a in DUMPSYS_REFUSED or a.lstrip("-").startswith("force") for a in rest):
+        low = [a.casefold() for a in rest]
+        if any(a in DUMPSYS_REFUSED or a.lstrip("-").startswith("force") for a in low):
             return False
-        return len(argv) < 3 or argv[2].startswith("-")
+        if rest and not (NAME_ARG.match(rest[0]) or FLAG.match(rest[0])):
+            return False
+        return len(argv) < 3 or bool(FLAG.match(argv[2]))
     if head == "cat":
-        return len(argv) >= 2 and all(any(a == p or a.startswith(p) for p in CAT_OK) for a in argv[1:])
+        return len(argv) >= 2 and all(any(a == p or a.startswith(p) for p in CAT_OK) for a in rest)
     if head == "top":
-        return "-b" in argv and "-n" in argv
+        return _top_readonly(rest)
     if head == "logcat":
-        return _logcat_readonly(argv[1:])
-    if head == "settings" and argv[1] == "list":
-        return True
+        return _logcat_readonly(rest)
+    if head == "settings":  # settings get <ns> <key> | settings list <ns>
+        if argv[1] == "get":
+            return len(argv) == 4 and argv[2] in SETTINGS_NS and bool(NAME_ARG.match(argv[3]))
+        return len(argv) == 3 and argv[2] in SETTINGS_NS
+    if head == "pm":  # pm list <what> [flags] | pm path <pkg> | pm dump <pkg>
+        if argv[1] == "list":
+            return len(argv) >= 3 and argv[2] in PM_LIST and all(FLAG.match(a) for a in argv[3:])
+        return len(argv) == 3 and bool(PACKAGE_RE.match(argv[2]))
+    if head == "service":
+        return len(argv) == 2
+    if head == "date":  # no argument or one +FORMAT (a bare argument would set the clock)
+        return not rest or (len(rest) == 1 and rest[0].startswith("+"))
+    if head == "getprop":  # one property name at most; never setprop-like forms
+        return len(rest) <= 1 and all(NAME_ARG.match(a) for a in rest)
+    if head == "pidof":
+        return bool(rest) and all(NAME_ARG.match(a) for a in rest)
+    if head in ("ls", "df"):
+        return all(FLAG.match(a) or ABS_PATH.match(a) for a in rest)
+    if head == "ps":
+        return all(FLAG.match(a) or re.match(r"^[A-Za-z0-9_,]{1,128}$", a) for a in rest)
+    # id, whoami, uname, uptime, getenforce, nproc, free: flags only
+    return all(FLAG.match(a) for a in rest)
+
+
+TOP_VALUE_FLAGS = {"-n", "-d", "-m", "-o", "-p", "-s"}
+TOP_BARE_FLAGS = {"-b", "-H", "-q"}
+
+
+def _top_readonly(args: list[str]) -> bool:
+    """Batch mode with a bounded iteration count; only display flags."""
+    if "-b" not in args or "-n" not in args:
+        return False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in TOP_VALUE_FLAGS:
+            if i + 1 >= len(args) or not re.match(r"^[A-Za-z0-9_,.%]{1,64}$", args[i + 1]):
+                return False
+            i += 2
+            continue
+        if a in TOP_BARE_FLAGS:
+            i += 1
+            continue
+        return False
     return True
 
 
@@ -526,7 +703,7 @@ def _shell_classify(params: dict[str, Any]) -> tuple[set[str], str]:
     return set(), "routine" if readonly_shell(argv) else "security"
 
 
-@gated({"android"}, classify=_shell_classify, grant="adb_routine")
+@gated({"android"}, classify=_dev_classify(_shell_classify), grant="adb_routine")
 def adb_shell(argv: list[str], serial: str = "", timeout_s: int = 60, approval_id: str | None = None) -> dict[str, Any]:
     """Run a device shell command given as an argument list. Read-only commands (getprop, dumpsys, pm list,
     ps, top -b -n 1, cat of /proc and /sys info files, df, wm size, settings get...) run under the standing
@@ -538,13 +715,30 @@ def adb_shell(argv: list[str], serial: str = "", timeout_s: int = 60, approval_i
             "truncated": res["stdout_truncated"], "timed_out": res["timed_out"]}
 
 
-@gated({"android"}, grant="adb_routine")
-def adb_perf_sample(package: str, serial: str = "", reset_frames: bool = True, seconds: int = 5) -> dict[str, Any]:
+def _perf_classify(params: dict[str, Any]) -> tuple[set[str], str]:
+    """PM-S1-15: sampling is read-only (routine); resetting another app's gfxinfo counters changes its state,
+    so ``reset_frames=true`` is routine only for the owner's test packages and needs an approval otherwise."""
+    pkg = params.get("package") or ""
+    if not PACKAGE_RE.match(pkg):
+        raise ValueError("INVALID_PACKAGE")
+    if params.get("reset_frames") and not test_package_ok(pkg):
+        return set(), "security"
+    return set(), "routine"
+
+
+@gated({"android"}, grant="adb_routine", classify=_dev_classify(_perf_classify))
+def adb_perf_sample(package: str, serial: str = "", reset_frames: bool = False, seconds: int = 5,
+                    approval_id: str | None = None) -> dict[str, Any]:
     """Performance sample of a running app: CPU% of its process over ``seconds``, PSS memory and frame stats
-    (total, janky %, 50/90/95/99th percentile frame times) from gfxinfo collected during the window."""
+    (total, janky %, 50/90/95/99th percentile frame times) from gfxinfo. Frame counters are NOT reset by
+    default (they then cover the app's lifetime); ``reset_frames=true`` is routine for test packages only and
+    needs an operator approval for any other app."""
     if not PACKAGE_RE.match(package or ""):
         raise ValueError("INVALID_PACKAGE")
     s = _serial(serial or None)
+    op = current_op()
+    if reset_frames and op is not None and op.risk == "routine" and not test_package_ok(package):
+        raise PermissionError("RESET_NO_LONGER_ROUTINE")
     pid = _sh(s, f"pidof {package} || true").strip().split()
     if not pid:
         return {"serial": s, "package": package, "running": False}
@@ -575,7 +769,7 @@ def adb_perf_sample(package: str, serial: str = "", reset_frames: bool = True, s
     m = re.search(r"TOTAL PSS:\s+(\d+)", mem) or re.search(r"^\s*TOTAL\s+(\d+)", mem, re.M)
     cores = len([x for x in _sh(s, "cat /proc/stat").splitlines() if re.match(r"^cpu\d+", x)]) or 1
     cpu = 100.0 * cores * (p2 - p1) / (t2 - t1) if t2 > t1 else None
-    return {"serial": s, "package": package, "pid": pid[0], "window_s": secs,
+    return {"serial": s, "package": package, "pid": pid[0], "window_s": secs, "frames_reset": bool(reset_frames),
             "cpu_pct_of_one_core": round(cpu, 1) if cpu is not None else None,
             "pss_mb": round(int(m.group(1)) / 1024, 1) if m else None, "frames": frames}
 

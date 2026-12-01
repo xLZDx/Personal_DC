@@ -478,7 +478,12 @@ def test_r8_capture_existing_local_path_refused(owner_store, workdir):
     assert "DESTINATION_EXISTS" in str(ei.value)
 
 
-def test_r8_adb_pull_existing_local_path_refused_before_device(owner_store, workdir):
+def test_r8_adb_pull_existing_local_path_refused_before_device(owner_store, workdir, monkeypatch):
+    # PM-S1-13 (GPT-PM round 1): the concrete device is now resolved and bound before approval, so the
+    # overwrite case needs a connected device to reach APPROVAL_REQUIRED; the device list is faked (no adb).
+    import pdc_ext.mod_android as _ma
+    monkeypatch.setattr(_ma, "list_devices", lambda: [{"serial": "NO_SUCH_DEVICE", "state": "device",
+                                                       "model": "Fake"}])
     f = _existing(workdir)
     res = adb_pull("/sdcard/Download/pdc_test/a.txt", str(f), serial="NO_SUCH_DEVICE")
     assert res == {"status": "REFUSED", "code": "DESTINATION_EXISTS"}

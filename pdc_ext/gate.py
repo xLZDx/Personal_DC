@@ -6,8 +6,12 @@ Every extension MCP tool is wrapped by :func:`gated`. Per call (design sections 
 2. risk classes ``destructive``/``elevated``/``security``/``unmediated``/``project_code`` and routine ops whose
    standing grant is off need a one-time operator approval bound to the parameters and the state ``epoch``;
    ``unmediated`` and ``project_code`` are refused outright unless every module is ON;
-3. the watcher (0.5 s) cancels every running operation whose modules were switched off, or all of them on
-   Emergency Stop or an invalid/missing state. Cancellation callbacks are attached by the runners.
+3. after approval consumption and the admit audit, ``Gate.precall`` re-checks the state against the
+   generation (seq, epoch) captured at admission right before the tool runs (ADMISSION_STALE otherwise);
+   tools call ``checkpoint()`` / ``Gate.checkpoint(op)`` before irreversible side effects;
+4. the watcher (0.5 s) cancels every running operation whose modules were switched off, or all of them on
+   Emergency Stop or an invalid/missing state. Cancellation callbacks are attached by the runners; a
+   callback failure or timeout leaves the op cancelled and its callbacks are retried (``Op.cancel_state``).
 """
 from __future__ import annotations
 
@@ -40,6 +44,17 @@ class Cancelled(RuntimeError):
     pass
 
 
+# Cancellation states of an operation (``Op.cancel_state``). The revocation latch (``Op.cancelled``) is set
+# once and never cleared: a cancelled op stays refused; only its callbacks are retried until confirmed.
+CANCEL_NONE = ""
+CANCEL_REQUESTED = "REQUESTED"    # latch set, callbacks not started yet
+CANCEL_PENDING = "PENDING"        # callbacks running (one attempt in progress)
+CANCEL_FAILED = "FAILED"          # an attempt ended with a callback error or timeout: the sweep retries it
+CANCEL_CONFIRMED = "CONFIRMED"    # every registered callback completed without error
+CANCEL_FAILED_FINAL = "FAILED_FINAL"  # CANCEL_MAX_ATTEMPTS attempts failed: audited CANCEL_FAILED, watcher error
+CANCEL_MAX_ATTEMPTS = 5
+
+
 @dataclass
 class Op:
     id: str
@@ -54,7 +69,15 @@ class Op:
     done_check: Callable[[], Any] | None = None  # bool, or a status / (done, result) - see _done_status
     cancel_errors: list[str] = field(default_factory=list)
     params: dict[str, Any] = field(default_factory=dict)  # admitted (approval-bound) params incl. classifier hashes
+    generation: tuple[int, int] | None = None  # (seq, epoch) of the control state the op was admitted under
+    grant: str | None = None   # standing grant the admission relied on (None: no grant needed)
+    approved: bool = False     # admitted with a one-time operator approval (the grant was not relied on)
+    cancel_state: str = CANCEL_NONE
+    cancel_attempts: int = 0
+    fail_error: str | None = None  # done_check failure waiting for a confirmed cancel before finishing
     _callbacks: list[Callable[[], None]] = field(default_factory=list)
+    _cb_ok: set[int] = field(default_factory=set)  # indexes of callbacks that completed without error
+    _cb_threads: dict[int, threading.Thread] = field(default_factory=dict)
     _event: threading.Event = field(default_factory=threading.Event)
 
     @property
@@ -62,23 +85,33 @@ class Op:
         return self._event.is_set()
 
     def on_cancel(self, cb: Callable[[], None]) -> None:
-        self._callbacks.append(cb)
-        if self.cancelled:
-            _safe(cb)
+        with GATE.lock:
+            self._callbacks.append(cb)
+            index = len(self._callbacks) - 1
+            run_now = self.cancelled
+        if run_now:  # registered after the cancel: run it now; a failure is retried by the sweep
+            try:
+                cb()
+            except Exception as exc:
+                self.cancel_errors.append(f"{type(exc).__name__}: {exc}"[:300])
+                with GATE.lock:
+                    if self.cancel_state not in (CANCEL_PENDING, CANCEL_FAILED_FINAL):
+                        self.cancel_state = CANCEL_FAILED
+            else:
+                with GATE.lock:
+                    self._cb_ok.add(index)
 
     def checkpoint(self) -> None:
         """Raise if cancelled or if the state no longer allows this operation (before a side effect)."""
-        if self.cancelled:
-            raise Cancelled(f"OPERATION_CANCELLED:{self.reason}")
-        refusal = GATE.check_state(self.modules, self.risk)
-        if refusal:
-            GATE.cancel(self, refusal["code"])
-            raise Cancelled(f"OPERATION_CANCELLED:{refusal['code']}")
+        GATE.checkpoint(self)
 
     def public(self) -> dict[str, Any]:
-        return {"id": self.id, "tool": self.tool, "modules": sorted(self.modules), "risk": self.risk,
-                "state": self.state if not self.cancelled else "cancelled",
-                "running_s": round(time.time() - self.started, 1), "cancellable": self.cancellable}
+        out = {"id": self.id, "tool": self.tool, "modules": sorted(self.modules), "risk": self.risk,
+               "state": self.state if not self.cancelled else "cancelled",
+               "running_s": round(time.time() - self.started, 1), "cancellable": self.cancellable}
+        if self.cancel_state:
+            out["cancel_state"] = self.cancel_state
+        return out
 
 
 def _safe(cb: Callable[[], None]) -> None:
@@ -91,16 +124,22 @@ def _safe(cb: Callable[[], None]) -> None:
 CANCEL_CALLBACK_JOIN_S = 2.0
 
 
-def _start_cancel_callback(op: "Op", cb: Callable[[], None]) -> threading.Thread:
+def _start_cancel_callback(op: "Op", cb: Callable[[], None], index: int | None = None) -> threading.Thread:
     """Start one cancel callback in its own daemon thread (a hung callback cannot stall the watcher or the
-    other callbacks); errors are recorded on the op."""
+    other callbacks); errors are recorded on the op, a clean return marks the callback confirmed."""
     def target() -> None:
         try:
             cb()
         except Exception as exc:
             op.cancel_errors.append(f"{type(exc).__name__}: {exc}"[:300])
+        else:
+            if index is not None:
+                with GATE.lock:
+                    op._cb_ok.add(index)
 
     t = threading.Thread(target=target, name=f"pdc-ext-cancel-{op.id}", daemon=True)
+    if index is not None:
+        op._cb_threads[index] = t
     t.start()
     return t
 
@@ -184,13 +223,22 @@ class Gate:
     def _refusal(code: str, **extra: Any) -> dict[str, Any]:
         return {"status": "REFUSED", "code": code, **extra}
 
-    def check_state(self, modules: frozenset[str], risk: str) -> dict[str, Any] | None:
+    def _read_state(self) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """One verified control-state snapshot, or (None, refusal) - fail closed."""
         try:
-            s = store().read()
+            return store().read(), None
         except ControlError as exc:
-            return self._refusal(exc.code)
+            return None, self._refusal(exc.code)
         except Exception:  # anything unexpected fails closed
-            return self._refusal("CONTROL_STATE_INVALID")
+            return None, self._refusal("CONTROL_STATE_INVALID")
+
+    def check_state(self, modules: frozenset[str], risk: str) -> dict[str, Any] | None:
+        s, refusal = self._read_state()
+        if refusal is not None:
+            return refusal
+        return self._evaluate(s, modules, risk)
+
+    def _evaluate(self, s: dict[str, Any], modules: frozenset[str], risk: str) -> dict[str, Any] | None:
         if s["emergency_stop"]:
             return self._refusal("EMERGENCY_STOP")
         off = sorted(k for k in modules if not s["modules"][k])
@@ -203,6 +251,48 @@ class Gate:
                                      modules_off=all_off)
         return None
 
+    def recheck(self, op: Op, *, strict: bool = False) -> dict[str, Any] | None:
+        """Re-run the admission decision for ``op`` against the current state: Emergency Stop, modules,
+        all-ON rule, then the generation it was admitted under (epoch always; seq too when ``strict``), then
+        the standing grant it relied on. Restriction codes win over ADMISSION_STALE."""
+        s, refusal = self._read_state()
+        if refusal is not None:
+            return refusal
+        refusal = self._evaluate(s, op.modules, op.risk)
+        if refusal is not None:
+            return refusal
+        if op.generation is not None:
+            seq, epoch = op.generation
+            if s["epoch"] != epoch or (strict and s["seq"] != seq):
+                return self._refusal("ADMISSION_STALE", admitted_generation=[seq, epoch],
+                                     current_generation=[s["seq"], s["epoch"]])
+        if op.grant is not None and not op.approved and not s["grants"].get(op.grant, False):
+            return self._refusal(f"GRANT_OFF:{op.grant}")
+        return None
+
+    def checkpoint(self, op: Op) -> None:
+        """Execution-boundary check for tools, right before an irreversible side effect: raises Cancelled if
+        the op is cancelled or the current state no longer allows it (the op is then cancelled)."""
+        if op.cancelled:
+            raise Cancelled(f"OPERATION_CANCELLED:{op.reason}")
+        refusal = self.recheck(op)
+        if refusal:
+            self.cancel(op, refusal["code"])
+            raise Cancelled(f"OPERATION_CANCELLED:{refusal['code']}")
+
+    def precall(self, op: Op) -> dict[str, Any] | None:
+        """Final check after approval consumption and the admit audit, immediately before the tool runs:
+        same generation (seq and epoch) as at admission, state/modules/grant still allow it, not cancelled.
+        On refusal the op is finished as REFUSED and the tool is never called."""
+        if op.cancelled:
+            refusal = self._refusal(f"OPERATION_CANCELLED:{op.reason}")
+        else:
+            refusal = self.recheck(op, strict=True)
+        if refusal is None:
+            return None
+        self.finish(op, "REFUSED", keep_status=True, code=refusal["code"], stage="precall")
+        return {**refusal, "op": op.id}
+
     # ------------------------------------------------------------- admission
     def admit(self, tool: str, modules: set[str], risk: str, params: dict[str, Any],
               approval_id: str | None, grant: str | None, cancellable: bool) -> Op | dict[str, Any]:
@@ -211,15 +301,21 @@ class Gate:
                 started=time.time(), cancellable=cancellable)
         with self.lock:
             self.ops[op.id] = op  # registered before the state check: the watcher cannot miss it
-            refusal = self.check_state(mods, risk)
+            # One verified snapshot decides modules, epoch, grants and the generation of this admission.
+            s, refusal = self._read_state()
             if refusal is None:
-                epoch = store().read()["epoch"]
-                grants = store().read()["grants"]
+                refusal = self._evaluate(s, mods, risk)
+            if refusal is None:
+                epoch = s["epoch"]
+                grants = s["grants"]
+                op.generation = (s["seq"], s["epoch"])
         if refusal is not None:
             self._drop(op)
             self._audit_safe("refuse", refusal["code"], tool=tool, modules=sorted(mods))
             return refusal
         needs_approval = risk in APPROVAL_RISKS or (grant is not None and not grants.get(grant, False))
+        op.grant = grant
+        op.approved = needs_approval
         clean = {k: v for k, v in params.items() if k != "approval_id"}
         op.params = dict(clean)
 
@@ -246,7 +342,8 @@ class Gate:
         # Audit the admission BEFORE an approval is consumed: an approval is never spent on an unaudited call.
         try:
             audit.record("admit", "OK", tool=tool, op=op.id, modules=sorted(mods), risk=risk,
-                         params=clean, approval_id=approval_id if needs_approval else None)
+                         params=clean, approval_id=approval_id if needs_approval else None,
+                         generation=list(op.generation or ()))
         except audit.AuditError as exc:
             self._drop(op)
             return self._refusal(str(exc))
@@ -275,37 +372,85 @@ class Gate:
             del self.recent[50:]
         if op.cancel_errors:
             details.setdefault("cancel_errors", list(op.cancel_errors))
+        if op.cancel_state:
+            details.setdefault("cancel_state", op.cancel_state)
         self._audit_safe("done", final, tool=op.tool, op=op.id, reason=op.reason, **details)
 
     def cancel(self, op: Op, reason: str) -> None:
-        """Mark cancelled and run the callbacks. Callers must not hold ``self.lock`` (callbacks may block)."""
+        """Set the revocation latch and run the callbacks. Callers must not hold ``self.lock`` (callbacks may
+        block). Idempotent: an op already cancelled is left to the retry path of the sweep."""
         with self.lock:
             if op.cancelled:
                 return
             op.reason = reason
             op._event.set()
+            op.cancel_state = CANCEL_REQUESTED
             if not op.cancellable:
                 op.state = "completing"
-            callbacks = list(op._callbacks)
-        threads = [_start_cancel_callback(op, cb) for cb in callbacks]
-        deadline = time.monotonic() + CANCEL_CALLBACK_JOIN_S
-        for t in threads:
-            t.join(max(0.0, deadline - time.monotonic()))
-            if t.is_alive():
-                op.cancel_errors.append(f"CANCEL_CALLBACK_TIMEOUT: still running after {CANCEL_CALLBACK_JOIN_S}s")
-        self._audit_safe("cancel", reason, tool=op.tool, op=op.id,
+        self._run_cancel_callbacks(op, reason)
+
+    def _run_cancel_callbacks(self, op: Op, status: str | None = None) -> str:
+        """One attempt to run every not-yet-confirmed callback of a cancelled op (in parallel, bounded by
+        CANCEL_CALLBACK_JOIN_S). Sets ``op.cancel_state`` to CONFIRMED, FAILED (the sweep retries) or, after
+        CANCEL_MAX_ATTEMPTS attempts, FAILED_FINAL (audited CANCEL_FAILED, counted as a watcher error).
+        The latch stays set in every outcome. ``status`` is the audit status of a first attempt (the reason);
+        retries are audited CANCEL_RETRY_OK / CANCEL_RETRY_FAILED."""
+        with self.lock:
+            if op.cancel_state in (CANCEL_PENDING, CANCEL_CONFIRMED, CANCEL_FAILED_FINAL):
+                return op.cancel_state
+            op.cancel_state = CANCEL_PENDING
+            op.cancel_attempts += 1
+            attempt = op.cancel_attempts
+            pending = [(i, cb) for i, cb in enumerate(op._callbacks) if i not in op._cb_ok]
+        final = CANCEL_FAILED
+        try:
+            threads: list[tuple[int, threading.Thread]] = []
+            for i, cb in pending:
+                prev = op._cb_threads.get(i)
+                if prev is not None and prev.is_alive():  # still running from an earlier attempt: wait, no 2nd copy
+                    threads.append((i, prev))
+                else:
+                    threads.append((i, _start_cancel_callback(op, cb, i)))
+            deadline = time.monotonic() + CANCEL_CALLBACK_JOIN_S
+            for _, t in threads:
+                t.join(max(0.0, deadline - time.monotonic()))
+                if t.is_alive():
+                    op.cancel_errors.append(
+                        f"CANCEL_CALLBACK_TIMEOUT: still running after {CANCEL_CALLBACK_JOIN_S}s")
+        finally:
+            with self.lock:
+                all_ok = all(i in op._cb_ok for i in range(len(op._callbacks)))
+                if all_ok:
+                    final = CANCEL_CONFIRMED
+                elif op.cancel_attempts >= CANCEL_MAX_ATTEMPTS:
+                    final = CANCEL_FAILED_FINAL
+                    self.watcher_errors += 1
+                    self.watcher_last_error = (f"cancel {op.id}: callbacks not confirmed after "
+                                               f"{op.cancel_attempts} attempts")
+                op.cancel_state = final
+        if final == CANCEL_FAILED_FINAL:
+            audit_status = "CANCEL_FAILED"
+        elif attempt == 1 and status is not None:
+            audit_status = status
+        else:
+            audit_status = "CANCEL_RETRY_OK" if final == CANCEL_CONFIRMED else "CANCEL_RETRY_FAILED"
+        self._audit_safe("cancel", audit_status, tool=op.tool, op=op.id, reason=op.reason,
+                         cancel_state=final, attempt=attempt, final=final == CANCEL_FAILED_FINAL or None,
                          callback_errors=list(op.cancel_errors) or None)
+        return final
 
     def adopt_background(self, parent: Op, label: str, cancel_cb: Callable[[], None],
                          done_check: Callable[[], Any]) -> Op:
         """Keep a job that outlives its tool call (async command, session, recording) under the watcher."""
         op = Op(id="job-" + uuid.uuid4().hex[:12], tool=f"{parent.tool}:{label}", modules=parent.modules,
                 risk=parent.risk, started=time.time(), cancellable=True, background=True,
-                done_check=done_check)
+                done_check=done_check, generation=parent.generation, grant=parent.grant,
+                approved=parent.approved)
         op.on_cancel(cancel_cb)
         with self.lock:
             self.ops[op.id] = op
-            refusal = self.check_state(op.modules, op.risk)
+            refusal = self._refusal(f"OPERATION_CANCELLED:{parent.reason}") if parent.cancelled \
+                else self.recheck(op)
         if refusal:
             self.cancel(op, refusal["code"])
         return op
@@ -314,49 +459,72 @@ class Gate:
     def sweep(self) -> int:
         """Cancel operations the current state no longer allows. Returns how many were cancelled.
 
-        Decisions are taken under the lock; cancel callbacks (which may block) run outside it."""
+        Decisions are taken under the lock; cancel callbacks (which may block) run outside it. Cancel workers
+        (new cancels and retries of unconfirmed ones) start before completed jobs are finished and audited."""
         to_cancel: list[tuple[Op, str]] = []
+        to_retry: list[Op] = []
         to_finish: list[tuple[Op, str]] = []
         to_fail: list[tuple[Op, str]] = []
+        to_finish_failed: list[tuple[Op, str]] = []
         with self.lock:
             for op in list(self.ops.values()):
                 if op.background and op.done_check is not None:
                     try:
                         done = _done_status(op.done_check())
                     except Exception as exc:
-                        to_fail.append((op, f"{type(exc).__name__}: {exc}"[:300]))
+                        err = f"{type(exc).__name__}: {exc}"[:300]
+                        if not op.cancelled:
+                            to_fail.append((op, err))
+                        elif op.cancel_state == CANCEL_FAILED:
+                            to_retry.append(op)
+                        elif op.cancel_state in (CANCEL_CONFIRMED, CANCEL_FAILED_FINAL):
+                            to_finish_failed.append((op, op.fail_error or err))
                         continue
                     if done is not None:
                         to_finish.append((op, done))
                         continue
                 if op.cancelled:
+                    if op.cancel_state == CANCEL_FAILED:
+                        to_retry.append(op)
+                    elif op.fail_error is not None and op.cancel_state in (CANCEL_CONFIRMED,
+                                                                          CANCEL_FAILED_FINAL):
+                        to_finish_failed.append((op, op.fail_error))
                     continue
-                refusal = self.check_state(op.modules, op.risk)
+                refusal = self.recheck(op)
                 if refusal:
                     to_cancel.append((op, refusal["code"]))
-        for op, status in to_finish:
-            self.finish(op, "CANCELLED" if op.cancelled else status)
+
         def fail_job(op: Op, err: str) -> None:
-            # A broken done_check must not leave a job running unobserved: stop it, then record FAILED.
+            # A broken done_check must not leave a job running unobserved: stop it, then record FAILED once
+            # the stop is confirmed (or finally failed); until then the sweep retries the callbacks.
+            op.fail_error = err
             self.cancel(op, "DONE_CHECK_FAILED")
-            self.finish(op, "FAILED", keep_status=True, error=err)
+            if op.cancel_state in (CANCEL_CONFIRMED, CANCEL_FAILED_FINAL):
+                self.finish(op, "FAILED", keep_status=True, error=err)
 
         # Cancel all affected operations at the same time: a slow callback of one op must not delay the others
         # (Emergency Stop has to reach every job within CANCEL_CALLBACK_JOIN_S, not N times that).
         jobs = [(op, self.cancel, (op, code)) for op, code in to_cancel] + \
-               [(op, fail_job, (op, err)) for op, err in to_fail]
+               [(op, fail_job, (op, err)) for op, err in to_fail] + \
+               [(op, self._run_cancel_callbacks, (op,)) for op in to_retry]
         workers = [threading.Thread(target=self._sweep_worker, args=job, name=f"pdc-ext-sweep-{job[0].id}",
                                     daemon=True) for job in jobs]
         for w in workers:
             w.start()
+        # Lifecycle audits of completed jobs only after every cancel worker is running.
+        for op, status in to_finish:
+            self.finish(op, "CANCELLED" if op.cancelled else status)
+        for op, err in to_finish_failed:
+            self.finish(op, "FAILED", keep_status=True, error=err)
         deadline = time.monotonic() + CANCEL_CALLBACK_JOIN_S + 0.5
         for w in workers:
             w.join(max(0.0, deadline - time.monotonic()))
         return len(to_cancel)
 
     def _sweep_worker(self, op: Op, fn: Callable[..., None], args: tuple[Any, ...]) -> None:
-        """Run one cancel of a sweep. A failure is counted and audited, and the op is re-armed so the next
-        sweep retries it: an op must never look cancelled while its callbacks never ran."""
+        """Run one cancel (or callback retry) of a sweep. A failure is counted and audited; the revocation
+        latch is never cleared (the op stays refused) - its callbacks are marked FAILED so the next sweep
+        retries them, or the next sweep re-cancels it if the latch was never set."""
         try:
             fn(*args)
         except Exception as exc:
@@ -364,10 +532,11 @@ class Gate:
             with self.lock:
                 self.watcher_errors += 1
                 self.watcher_last_error = f"cancel {op.id}: {err}"
-                op._event.clear()
-                op.reason = ""
+                if op.cancelled and op.cancel_state not in (CANCEL_CONFIRMED, CANCEL_FAILED_FINAL):
+                    op.cancel_state = CANCEL_FAILED
             op.cancel_errors.append(f"CANCEL_FAILED: {err}")
-            self._audit_safe("cancel", "CANCEL_FAILED", tool=op.tool, op=op.id, error=err)
+            self._audit_safe("cancel", "CANCEL_FAILED", tool=op.tool, op=op.id, error=err,
+                             cancel_state=op.cancel_state or None)
 
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
@@ -464,6 +633,11 @@ def gated(modules: set[str] | frozenset[str], risk: str = "routine", *, grant: s
             if isinstance(admitted, dict):
                 return admitted
             op = admitted
+            # Final checkpoint after approval consumption and the admit audit: an Emergency Stop, module OFF,
+            # grant OFF or any state change since admission (generation seq/epoch) refuses before the tool runs.
+            stale = GATE.precall(op)
+            if stale is not None:
+                return stale
             token = _CURRENT.set(op)
             try:
                 result = fn(*bound.args, **bound.kwargs)

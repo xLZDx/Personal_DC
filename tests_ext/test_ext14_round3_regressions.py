@@ -393,11 +393,18 @@ def test_r7_record_after_torn_tail_is_own_line(monkeypatch, workdir):
     audit.record("test.a", "OK", actor="t")
     with path.open("ab") as fh:
         fh.write(b'{"ts":"2026-12-01T00:00:00.000+00:00","event":"torn')
+    # PM-S1-25 (GPT-PM round 1): a torn last line is a corrupt chain head. The tail is still terminated (the
+    # torn bytes stay on their own line, never merged with a new record) but nothing is appended to a broken
+    # chain: AUDIT_CHAIN_CORRUPT until the owner rotates the log.
+    with pytest.raises(audit.AuditError, match="AUDIT_CHAIN_CORRUPT"):
+        audit.record("test.after", "OK", actor="t")
+    raw = path.read_bytes()
+    assert b"test.after" not in raw
+    assert raw.endswith(b'"event":"torn\n')
+    audit.rotate_corrupt(actor="test")
     audit.record("test.after", "OK", actor="t")
-    lines = path.read_bytes().splitlines()
-    last = json.loads(lines[-1])
-    assert last["event"] == "test.after"
-    assert lines[-2].startswith(b'{"ts":"2026-12-01') and b"test.after" not in lines[-2]
+    assert json.loads(path.read_bytes().splitlines()[-1])["event"] == "test.after"
+    assert audit.verify_chain()["ok"] is True
 
 
 # ================================================================ 8. gate done_check / cancel callbacks
@@ -860,7 +867,10 @@ def test_r5_1_cancel_raises_in_sweep_worker_cancel_replaced(owner_store, monkeyp
         GATE.sweep()
         assert GATE.watcher_errors == errors_before + 1
         assert job.id in (GATE.watcher_last_error or ""), GATE.watcher_last_error
-        assert job.cancelled is False, "op must not look cancelled after a failed cancel"
+        # PM-S1-18 (GPT-PM round 1): the revocation latch is never cleared after a failed cancel; the op is
+        # marked FAILED and its callbacks are retried by the next sweep.
+        assert job.cancelled is True
+        assert job.cancel_state == gate_mod.CANCEL_FAILED
         assert any("CANCEL_FAILED" in e for e in job.cancel_errors), job.cancel_errors
         assert any(e["status"] == "CANCEL_FAILED" for e in _cancel_audits(job.id)), _cancel_audits(job.id)
         assert ran == []
@@ -868,6 +878,7 @@ def test_r5_1_cancel_raises_in_sweep_worker_cancel_replaced(owner_store, monkeyp
         GATE.sweep()
         assert job.cancelled is True
         assert ran == [1]
+        assert job.cancel_state == gate_mod.CANCEL_CONFIRMED
         assert GATE.watcher_errors == errors_before + 1
     finally:
         monkeypatch.undo()
@@ -897,12 +908,16 @@ def test_r5_1_cancel_raises_via_audit_in_sweep_worker(owner_store, monkeypatch):
         assert state["failed"] is True
         assert GATE.watcher_errors == errors_before + 1
         assert job.id in (GATE.watcher_last_error or ""), GATE.watcher_last_error
-        assert job.cancelled is False
+        # PM-S1-18: latch stays set. The callback itself ran and completed (CONFIRMED) before the audit of
+        # the attempt raised, so the sweep must not run it a second time.
+        assert job.cancelled is True
+        assert ran == [1]
+        assert job.cancel_state == gate_mod.CANCEL_CONFIRMED
         assert any("CANCEL_FAILED" in e for e in job.cancel_errors), job.cancel_errors
         assert any(e["status"] == "CANCEL_FAILED" for e in _cancel_audits(job.id))
-        GATE.sweep()  # retried
+        GATE.sweep()
         assert job.cancelled is True
-        assert any(e["status"] != "CANCEL_FAILED" for e in _cancel_audits(job.id)), _cancel_audits(job.id)
+        assert ran == [1]
     finally:
         monkeypatch.undo()
         _drop_ops(job)
@@ -926,7 +941,8 @@ def test_r5_1_cancel_failure_when_audit_also_fails_still_counted(owner_store, mo
         GATE.sweep()
         assert GATE.watcher_errors == errors_before + 1
         assert job.id in (GATE.watcher_last_error or "")
-        assert job.cancelled is False
+        assert job.cancelled is True  # PM-S1-18: the latch is never cleared
+        assert job.cancel_state == gate_mod.CANCEL_FAILED
         assert any("CANCEL_FAILED" in e for e in job.cancel_errors)
     finally:
         monkeypatch.undo()
@@ -955,9 +971,19 @@ def test_r5_2_done_check_failure_does_not_delay_emergency_stop_cancel(owner_stor
         assert b_start, "Emergency Stop job's cancel callback never ran"
         assert b_start[0] - t0 < 1.0, b_start[0] - t0
         assert bb["job"].cancelled is True
+        # PM-S1-18: the failing-done_check job stays registered until its stop is CONFIRMED (the 3 s callback
+        # outlives the 2 s join: FAILED, retried), then it is finished as FAILED.
+        with GATE.lock:
+            assert ba["job"].id in GATE.ops
+        assert ba["job"].cancel_state == gate_mod.CANCEL_FAILED
+        time.sleep(max(0.0, a_start[0] + 3.3 - time.monotonic()))
+        GATE.sweep()  # retry: the callback has completed meanwhile -> CONFIRMED
+        assert ba["job"].cancel_state == gate_mod.CANCEL_CONFIRMED
+        GATE.sweep()  # finish as FAILED
         with GATE.lock:
             assert ba["job"].id not in GATE.ops
         assert _recent_for(ba["job"].tool)["result"] == "FAILED"
+        assert len(a_start) == 1  # the slow callback was waited for, never started twice
     finally:
         _drop_ops(ba["job"], bb["job"])
 
