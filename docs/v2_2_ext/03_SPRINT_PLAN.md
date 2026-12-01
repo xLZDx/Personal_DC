@@ -37,3 +37,4 @@ The code of these stories landed in commits that named another story of the spri
 |---|---|---|---|
 | EXT-04 | da60685 (mod_terminal, proc, classify), 8c459d6, 205ad09, dea931f, 336fa92, f6bb0e3 | tests_ext/test_ext04_terminal.py (33), test_ext13/test_ext14 terminal and classify sections | smoke terminal_* cases 30/30; bypass attempts in 07_TEST_EVIDENCE.md §5 |
 | EXT-06 | 8c459d6 (mod_fs, scope), 205ad09, dea931f, 336fa92 | tests_ext/test_ext06_filesystem.py (14), test_ext13/test_ext14 scope, overwrite and recycle sections | smoke fs_* cases; protected-code and state-dir refusals |
+| EXT-07 | 8c459d6 (mod_desktop), fe91d7e (panel refusal), 205ad09, dea931f | test_ext13/test_ext14 desktop sections (chords, shell windows, desktop_input_apps, FOREGROUND_CHANGED) | smoke desktop_windows, desktop_screenshot (both monitors), clipboard_read; win / ctrl+shift+esc refused live |
