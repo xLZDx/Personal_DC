@@ -255,3 +255,7 @@ Durable decisions and evidence only. Newest entries at the bottom. Full per-comm
 
 ## 2026-12-01 -- Traceability for EXT-10
 * **Decision:** the code of EXT-10 was committed under other story IDs of sprint S1; a traceability row in docs/v2_2_ext/03_SPRINT_PLAN.md links its commits, tests and live evidence so the ledger records the story against real evidence.
+
+## 2026-12-01 -- Review round 6 result and sprint S1 review-ready
+* **Evidence:** silent-failure-hunter fix check at f6bb0e3: F1 (lost cancel errors), F2 (serial failing-job cancels) and the send race are fixed; 3 new MINOR (ERROR instead of CANCELLED in a narrow re-arm race, unbounded CANCEL_FAILED retries, misleading CANCEL_FAILED after finish error). functional-test-reviewer at f6bb0e3: `256 passed in 105.36s`. Ledger: EXT-12 review accepted (50 findings over rounds 2-6), EXT-01/02/03/05/09/11 verified and accepted; EXT-04/06/07/08/10 linked by traceability commits.
+* **Decision:** the round-6 MINORs go to the backlog (docs/v2_2_ext/08_REVIEW_PACKET.md item 11a): none bypasses a switch or loses data, and every one fails toward "still running and visible" rather than "silently OK". Sprint S1 stops at review-ready: no push, no PR, no GPT-PM, no promotion without the owner.

@@ -128,3 +128,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the ledger had EXT-10 as todo at sprint end although its code and tests existed, because the module was committed together with another story.
 - **Root cause**: I grouped several stories per commit and used one `Task:` trailer. Layer that caught it: ledger status at sprint close.
 - Rule next time: one story per commit, or commit each module with its own `Task:` trailer as soon as it is done.
+
+## 2026-12-01 -- Fix-check rounds converged after five passes
+- **Kind**: SUCCESS
+- **Facts**: review rounds 2-6 found 4 + 1 + 2 + 1 + 0 BLOCKER/MAJOR; each round only re-checked the previous fixes, and the last round found only MINORs. 256 named functional tests, 30/30 live smoke, live bypass attempts and both phones stayed green through every round.
+- **Root cause**: why it worked: each fix round was small, re-tested by functional-test-reviewer, re-checked by the reviewer who raised it, and committed separately so every verdict is bound to a commit.
+- Rule next time: after a large review, run narrow fix-check rounds by the raising reviewer only, and stop when a round returns no BLOCKER/MAJOR.
