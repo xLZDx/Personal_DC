@@ -1,0 +1,125 @@
+"""Bounded, cancellable subprocess runner for tool binaries (adb, flutter, docker, git, schtasks...).
+
+Each child starts suspended, is assigned to a kill-on-close Job object, then resumed, so the whole tree
+dies on cancel, on timeout and when the backend exits. Output goes to temp files (no pipe deadlock) and is
+returned bounded. The current gated operation (if any) gets a cancel callback, and the state is re-checked
+right before the process starts (execution-boundary checkpoint).
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from . import state_root
+from .gate import Cancelled, checkpoint, current_op
+
+from dc_v2.winops import procs
+
+MAX_OUT = 200_000
+_SECRET_ENV = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL")
+
+
+def child_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items()
+           if not k.upper().startswith(("PDC_", "CONTROL_PLANE_", "OPENAI_"))
+           and not any(m in k.upper() for m in _SECRET_ENV)}
+    env.update(extra or {})
+    return env
+
+
+def which(name: str, extra_dirs: list[str] | None = None) -> str | None:
+    for d in extra_dirs or []:
+        for ext in ("", ".exe", ".bat", ".cmd"):
+            p = Path(d) / (name + ext)
+            if p.is_file():
+                return str(p)
+    return shutil.which(name)
+
+
+def _read_bounded(path: Path, limit: int) -> tuple[str, bool, int]:
+    size = path.stat().st_size if path.exists() else 0
+    with open(path, "rb") as fh:
+        data = fh.read(limit + 1)
+    text = data[:limit].decode("utf-8", errors="replace")
+    return text, size > limit, size
+
+
+def run(argv: list[str], *, timeout: float = 60, cwd: str | None = None, env: dict[str, str] | None = None,
+        max_out: int = 60_000, stdin_bytes: bytes | None = None, binary_stdout: bool = False,
+        memory_mb: int | None = None) -> dict[str, Any]:
+    """Run ``argv`` (no shell). Returns exit code, bounded stdout/stderr, timing; raises Cancelled."""
+    if not argv:
+        raise ValueError("EMPTY_ARGV")
+    checkpoint()
+    max_out = max(1000, min(int(max_out), MAX_OUT))
+    work = state_root() / "run" / "tmp"
+    work.mkdir(parents=True, exist_ok=True)
+    tag = uuid.uuid4().hex[:10]
+    out_path, err_path = work / f"{tag}.out", work / f"{tag}.err"
+    job = procs.Job(memory_limit_bytes=(memory_mb * 1024 * 1024) if memory_mb else None, kill_on_close=True)
+    proc = None
+    timed_out = False
+    started = time.monotonic()
+    op = current_op()
+    try:
+        flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP | procs.CREATE_SUSPENDED
+        with open(out_path, "wb") as so, open(err_path, "wb") as se:
+            proc = subprocess.Popen(argv, cwd=cwd, env=child_env(env), stdout=so, stderr=se,
+                                    stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
+                                    shell=False, creationflags=flags)
+        if not job.assign(int(proc._handle)):
+            proc.kill()
+            raise RuntimeError("JOB_ASSIGNMENT_FAILED")
+        if op is not None:
+            op.on_cancel(job.terminate)
+        procs.resume_process(int(proc._handle))
+        if stdin_bytes is not None and proc.stdin:
+            try:
+                proc.stdin.write(stdin_bytes)
+                proc.stdin.close()
+            except OSError:
+                pass
+        deadline = started + max(1.0, float(timeout))
+        while proc.poll() is None:
+            if op is not None and op.cancelled:
+                job.terminate()
+                proc.wait(timeout=10)
+                raise Cancelled(f"OPERATION_CANCELLED:{op.reason}")
+            if time.monotonic() > deadline:
+                timed_out = True
+                job.terminate()
+                proc.wait(timeout=10)
+                break
+            time.sleep(0.05)
+        if op is not None and op.cancelled:  # killed by the cancel callback before the loop saw the flag
+            raise Cancelled(f"OPERATION_CANCELLED:{op.reason}")
+        if binary_stdout:
+            data = out_path.read_bytes()
+            stdout: Any = data
+            out_cut, out_size = False, len(data)
+        else:
+            stdout, out_cut, out_size = _read_bounded(out_path, max_out)
+        stderr, err_cut, _ = _read_bounded(err_path, 20_000)
+        return {"argv0": Path(argv[0]).name, "exit_code": proc.returncode, "timed_out": timed_out,
+                "stdout": stdout, "stderr": stderr, "stdout_truncated": out_cut, "stderr_truncated": err_cut,
+                "stdout_bytes": out_size, "duration_s": round(time.monotonic() - started, 3)}
+    finally:
+        if proc is not None and proc.poll() is None:
+            job.terminate()
+        job.close()
+        for p in (out_path, err_path):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+
+def tempdir() -> Path:
+    path = Path(tempfile.mkdtemp(prefix="pdc_ext_", dir=str(state_root() / "run")))
+    return path

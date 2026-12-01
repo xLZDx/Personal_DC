@@ -1,0 +1,77 @@
+{
+ "isError": false,
+ "result": {
+  "serial": "RFCRB17WMVE",
+  "model": "SM-G996B",
+  "manufacturer": "samsung",
+  "device": "t2s",
+  "android_version": "15",
+  "sdk": "35",
+  "security_patch": "2026-01-01",
+  "build": "AP3A.240905.015.A2.G996BXXSJHZC2",
+  "cpu_abi": "arm64-v8a",
+  "hardware": "exynos2100",
+  "cpu_cores_possible": "0-7",
+  "memory": {
+   "total_mb": 7200,
+   "available_mb": 2773
+  },
+  "storage_data": [
+   "/dev/block/dm-52 106G  65G   41G  62% /storage/emulated/0/Android/obb"
+  ],
+  "screen": "Physical size: 1080x2400",
+  "battery": {
+   "level_pct": 79,
+   "temperature_c": 29.6,
+   "status": "4",
+   "health": "2",
+   "plugged_usb": true,
+   "plugged_ac": false,
+   "voltage_mv": 4099
+  },
+  "temperatures": [
+   {
+    "name": "SUBBAT",
+    "type": 2,
+    "celsius": 0.0,
+    "status": 0
+   },
+   {
+    "name": "SUBBATRAW",
+    "type": 2,
+    "celsius": 0.0,
+    "status": 0
+   },
+   {
+    "name": "AP",
+    "type": 0,
+    "celsius": 29.1,
+    "status": 0
+   },
+   {
+    "name": "PA",
+    "type": 5,
+    "celsius": 29.4,
+    "status": 0
+   },
+   {
+    "name": "BAT",
+    "type": 2,
+    "celsius": 29.6,
+    "status": 0
+   },
+   {
+    "name": "USB",
+    "type": 4,
+    "celsius": 29.6,
+    "status": 0
+   },
+   {
+    "name": "SKIN",
+    "type": 3,
+    "celsius": 29.7,
+    "status": 0
+   }
+  ]
+ }
+}

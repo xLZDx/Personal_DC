@@ -1,0 +1,467 @@
+"""Control state of the Module Control Center: sealed, owner-protected, fail closed.
+
+Files under ``<ext>``:
+  control/state.json            sealed state (HMAC-SHA256, key below)
+  control/state.last-good.json  copy of the last valid state, used by ``recover``
+  control/state.lock            cross-process lock (msvcrt byte lock, released if the holder dies)
+  secrets/control-key.dpapi     32-byte HMAC key, DPAPI CurrentUser
+  secrets/owner.json            scrypt hash of the owner passphrase, sealed with the same key
+
+Rules (docs/v2_2_ext/02_DESIGN.md sections 2.2 and 7):
+- missing state -> CONTROL_NOT_INITIALIZED, bad state/key/owner -> CONTROL_STATE_INVALID; callers refuse.
+- the direction of a change is computed from the diff; only pure restrictions skip the passphrase.
+- Emergency Stop (newly set) always turns every grant off, bumps ``epoch`` and denies pending approvals.
+"""
+from __future__ import annotations
+
+import contextlib
+import copy
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+from . import state_root
+from . import audit
+from .modules import KEYS
+
+from dc_v2.winops.common import dpapi_protect, dpapi_unprotect
+
+SCHEMA = "pdc-ext-control/1"
+OWNER_SCHEMA = "pdc-ext-owner/1"
+GRANT_KEYS = ("terminal_catalog", "adb_routine", "dev_build_test", "network_diag")
+SCOPE_KEYS = ("fs_roots", "android_device_dirs", "android_test_packages", "apk_dirs", "trusted_projects")
+PATH_SCOPES = ("fs_roots", "apk_dirs", "trusted_projects")
+SCRYPT = {"n": 2 ** 15, "r": 8, "p": 1}
+MIN_PASSPHRASE = 8
+
+
+class ControlError(RuntimeError):
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def default_scopes() -> dict[str, list[str]]:
+    home = str(Path.home())
+    root = state_root()
+    repo = Path(__file__).resolve().parents[1]
+    return {
+        "fs_roots": [home, "D:\\"],
+        "android_device_dirs": ["/sdcard/Download/pdc_test", "/data/local/tmp/pdc"],
+        "android_test_packages": ["dev.personaldc."],
+        "apk_dirs": [str(root / "apk"), str(repo / "tests_ext" / "fixtures")],
+        "trusted_projects": [],
+    }
+
+
+def _canonical(obj: dict[str, Any]) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+
+
+def _norm_path(raw: str) -> str:
+    return os.path.normcase(os.path.abspath(raw)).rstrip("\\/")
+
+
+def _under(path: str, roots: list[str]) -> bool:
+    p = _norm_path(path)
+    for root in roots:
+        r = _norm_path(root)
+        if p == r or p.startswith(r + os.sep) or (r.endswith(":") and p.startswith(r)):
+            return True
+    return False
+
+
+class ControlStore:
+    def __init__(self, root: Path | None = None) -> None:
+        self.root = Path(root) if root else state_root()
+        self.state_path = self.root / "control" / "state.json"
+        self.last_good = self.root / "control" / "state.last-good.json"
+        self.lock_path = self.root / "control" / "state.lock"
+        self.key_path = self.root / "secrets" / "control-key.dpapi"
+        self.owner_path = self.root / "secrets" / "owner.json"
+        self._tlock = threading.RLock()
+        self._key_cache: tuple[tuple[int, int], bytes] | None = None
+        self._state_cache: tuple[tuple[int, int], dict[str, Any]] | None = None
+
+    # ------------------------------------------------------------ key and sealing
+    def _key(self) -> bytes:
+        try:
+            st = self.key_path.stat()
+        except FileNotFoundError:
+            raise ControlError("CONTROL_STATE_INVALID") from None
+        stamp = (st.st_mtime_ns, st.st_size)
+        if self._key_cache and self._key_cache[0] == stamp:
+            return self._key_cache[1]
+        try:
+            key = dpapi_unprotect(self.key_path.read_bytes())
+        except Exception:
+            raise ControlError("CONTROL_STATE_INVALID") from None
+        if len(key) != 32:
+            raise ControlError("CONTROL_STATE_INVALID")
+        self._key_cache = (stamp, key)
+        return key
+
+    def _seal(self, body: dict[str, Any]) -> dict[str, Any]:
+        out = {k: v for k, v in body.items() if k != "hmac"}
+        out["hmac"] = hmac.new(self._key(), _canonical(out), hashlib.sha256).hexdigest()
+        return out
+
+    def _check_seal(self, data: Any) -> dict[str, Any]:
+        if not isinstance(data, dict) or not isinstance(data.get("hmac"), str):
+            raise ControlError("CONTROL_STATE_INVALID")
+        body = {k: v for k, v in data.items() if k != "hmac"}
+        expect = hmac.new(self._key(), _canonical(body), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expect, data["hmac"]):
+            raise ControlError("CONTROL_STATE_INVALID")
+        return body
+
+    @staticmethod
+    def _validate(body: dict[str, Any]) -> dict[str, Any]:
+        ok = (
+            body.get("schema") == SCHEMA
+            and isinstance(body.get("seq"), int) and isinstance(body.get("epoch"), int)
+            and isinstance(body.get("modules"), dict) and set(body["modules"]) == set(KEYS)
+            and all(isinstance(v, bool) for v in body["modules"].values())
+            and isinstance(body.get("emergency_stop"), bool)
+            and isinstance(body.get("grants"), dict) and set(body["grants"]) == set(GRANT_KEYS)
+            and all(isinstance(v, bool) for v in body["grants"].values())
+            and isinstance(body.get("scopes"), dict) and set(body["scopes"]) == set(SCOPE_KEYS)
+            and all(isinstance(v, list) and all(isinstance(i, str) and i for i in v)
+                    for v in body["scopes"].values())
+        )
+        if not ok:
+            raise ControlError("CONTROL_STATE_INVALID")
+        return body
+
+    # ------------------------------------------------------------------- reading
+    def initialized(self) -> bool:
+        return self.state_path.exists() or self.owner_path.exists()
+
+    def read(self) -> dict[str, Any]:
+        """Return the verified state or raise ControlError (fail closed)."""
+        try:
+            st = self.state_path.stat()
+        except FileNotFoundError:
+            if self.owner_path.exists() or self.key_path.exists():
+                raise ControlError("CONTROL_STATE_INVALID") from None
+            raise ControlError("CONTROL_NOT_INITIALIZED") from None
+        stamp = (st.st_mtime_ns, st.st_size)
+        with self._tlock:
+            if self._state_cache and self._state_cache[0] == stamp:
+                self._key()  # a removed or replaced key still fails closed
+                return copy.deepcopy(self._state_cache[1])
+            try:
+                raw = json.loads(self.state_path.read_bytes())
+            except (OSError, ValueError):
+                raise ControlError("CONTROL_STATE_INVALID") from None
+            body = self._validate(self._check_seal(raw))
+            self._read_owner()  # owner credential must be intact as well
+            self._state_cache = (stamp, body)
+            return copy.deepcopy(body)
+
+    def status(self) -> dict[str, Any]:
+        """Never raises: the shape the panel and ``control_status`` show."""
+        try:
+            s = self.read()
+        except ControlError as exc:
+            return {"state": "NOT_INITIALIZED" if exc.code == "CONTROL_NOT_INITIALIZED" else "INVALID",
+                    "code": exc.code, "all_operations_refused": True}
+        return {"state": "OK", "seq": s["seq"], "epoch": s["epoch"], "emergency_stop": s["emergency_stop"],
+                "modules": s["modules"], "grants": s["grants"], "scopes": s["scopes"],
+                "updated_at": s["updated_at"], "updated_by": s["updated_by"]}
+
+    # ------------------------------------------------------------------- owner
+    def _read_owner(self) -> dict[str, Any]:
+        try:
+            data = json.loads(self.owner_path.read_bytes())
+        except (OSError, ValueError):
+            raise ControlError("CONTROL_STATE_INVALID") from None
+        body = self._check_seal(data)
+        if body.get("schema") != OWNER_SCHEMA:
+            raise ControlError("CONTROL_STATE_INVALID")
+        return body
+
+    @staticmethod
+    def _hash(passphrase: str, salt: bytes, params: dict[str, int]) -> str:
+        return hashlib.scrypt(passphrase.encode("utf-8"), salt=salt, n=params["n"], r=params["r"],
+                              p=params["p"], maxmem=128 * 1024 * 1024, dklen=32).hex()
+
+    def _owner_record(self, passphrase: str) -> dict[str, Any]:
+        if not isinstance(passphrase, str) or len(passphrase) < MIN_PASSPHRASE:
+            raise ControlError("OWNER_PASSPHRASE_TOO_SHORT")
+        salt = secrets.token_bytes(16)
+        return self._seal({"schema": OWNER_SCHEMA, "salt": salt.hex(), **SCRYPT,
+                           "hash": self._hash(passphrase, salt, SCRYPT), "created_at": _now()})
+
+    def verify_passphrase(self, passphrase: str | None) -> None:
+        if not passphrase:
+            raise ControlError("OWNER_PASSPHRASE_REQUIRED")
+        owner = self._read_owner()
+        got = self._hash(passphrase, bytes.fromhex(owner["salt"]),
+                         {"n": owner["n"], "r": owner["r"], "p": owner["p"]})
+        if not hmac.compare_digest(got, owner["hash"]):
+            audit.record("control.owner_auth", "DENIED", actor="owner")
+            raise ControlError("OWNER_PASSPHRASE_INVALID")
+
+    # ------------------------------------------------------------------ locking
+    @contextlib.contextmanager
+    def _locked(self) -> Iterator[None]:
+        import msvcrt
+
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._tlock:
+            fh = open(self.lock_path, "a+b")
+            try:
+                deadline = time.monotonic() + 15
+                while True:
+                    try:
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        if time.monotonic() > deadline:
+                            raise ControlError("CONTROL_LOCK_TIMEOUT") from None
+                        time.sleep(0.05)
+                try:
+                    yield
+                finally:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            finally:
+                fh.close()
+
+    def _write_state(self, body: dict[str, Any]) -> None:
+        sealed = self._seal(body)
+        data = json.dumps(sealed, indent=1, sort_keys=True).encode("utf-8")
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.state_path.with_suffix(".tmp")
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, self.state_path)
+        tmp2 = self.last_good.with_suffix(".tmp")
+        tmp2.write_bytes(data)
+        os.replace(tmp2, self.last_good)
+        self._state_cache = None
+
+    # ------------------------------------------------------------ initialization
+    def initialize(self, passphrase: str, actor: str = "owner-console") -> dict[str, Any]:
+        """First owner initialization: all 14 modules ON. Refused if anything exists already."""
+        with self._locked():
+            if self.state_path.exists() or self.owner_path.exists() or self.key_path.exists():
+                raise ControlError("CONTROL_ALREADY_INITIALIZED")
+            self.key_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.key_path, "xb") as fh:
+                fh.write(dpapi_protect(secrets.token_bytes(32)))
+            self._key_cache = None
+            owner = self._owner_record(passphrase)
+            with open(self.owner_path, "xb") as fh:
+                fh.write(json.dumps(owner, indent=1).encode("utf-8"))
+            now = _now()
+            body = {"schema": SCHEMA, "seq": 1, "epoch": 1, "initialized_at": now, "updated_at": now,
+                    "updated_by": actor, "modules": {k: True for k in KEYS}, "emergency_stop": False,
+                    "grants": {g: True for g in GRANT_KEYS}, "scopes": default_scopes()}
+            self._write_state(body)
+        audit.record("control.init", "OK", actor=actor, modules_on=len(KEYS))
+        return self.status()
+
+    # -------------------------------------------------------------- direction
+    @staticmethod
+    def changes(old: dict[str, Any], new: dict[str, Any]) -> tuple[list[str], list[str]]:
+        """Return (restricting, permitting) change descriptions; anything unclassified permits."""
+        restricting, permitting = [], []
+        for k in KEYS:
+            a, b = old["modules"][k], new["modules"][k]
+            if a and not b:
+                restricting.append(f"module:{k}:off")
+            elif b and not a:
+                permitting.append(f"module:{k}:on")
+        for g in GRANT_KEYS:
+            a, b = old["grants"][g], new["grants"][g]
+            if a and not b:
+                restricting.append(f"grant:{g}:off")
+            elif b and not a:
+                permitting.append(f"grant:{g}:on")
+        if new["emergency_stop"] and not old["emergency_stop"]:
+            restricting.append("emergency_stop:set")
+        elif old["emergency_stop"] and not new["emergency_stop"]:
+            permitting.append("emergency_stop:clear")
+        for s in SCOPE_KEYS:
+            olds, news = old["scopes"][s], new["scopes"][s]
+            for item in news:
+                if item in olds:
+                    continue
+                if s in PATH_SCOPES and _under(item, olds):
+                    restricting.append(f"scope:{s}:narrow")
+                elif s == "android_device_dirs" and any(item.startswith(o.rstrip("/") + "/") for o in olds):
+                    restricting.append(f"scope:{s}:narrow")
+                else:
+                    permitting.append(f"scope:{s}:add")
+            for item in olds:
+                if item not in news:
+                    restricting.append(f"scope:{s}:remove")
+        if new["epoch"] < old["epoch"]:
+            permitting.append("epoch:decrease")
+        return restricting, permitting
+
+    # ----------------------------------------------------------------- updates
+    def update(self, mutate: Callable[[dict[str, Any]], None], actor: str,
+               passphrase: str | None = None) -> dict[str, Any]:
+        with self._locked():
+            old = self.read()
+            new = copy.deepcopy(old)
+            mutate(new)
+            new = self._validate({k: v for k, v in new.items() if k != "hmac"})
+            for fixed in ("schema", "seq", "initialized_at"):
+                new[fixed] = old[fixed]
+            restricting, permitting = self.changes(old, new)
+            if permitting:
+                self.verify_passphrase(passphrase)
+            if not restricting and not permitting:
+                return self.status()
+            newly_stopped = new["emergency_stop"] and not old["emergency_stop"]
+            if newly_stopped:
+                new["grants"] = {g: False for g in GRANT_KEYS}
+                new["epoch"] = old["epoch"] + 1
+            new["seq"] = old["seq"] + 1
+            new["updated_at"] = _now()
+            new["updated_by"] = actor
+            # Re-read under the lock: a writer that bypassed the lock must not be overwritten silently.
+            if self.read()["seq"] != old["seq"]:
+                raise ControlError("CONTROL_CONCURRENT_UPDATE")
+            audit.record("control.update", "OK", actor=actor, seq=new["seq"], epoch=new["epoch"],
+                         restricting=restricting, permitting=permitting)
+            self._write_state(new)
+        if newly_stopped:
+            denied = deny_pending_approvals()
+            audit.record("control.emergency_stop", "OK", actor=actor, approvals_denied=denied)
+        return self.status()
+
+    # ------------------------------------------------------------ convenience
+    def set_module(self, key: str, on: bool, actor: str, passphrase: str | None = None) -> dict[str, Any]:
+        if key not in KEYS:
+            raise ControlError(f"UNKNOWN_MODULE:{key}")
+
+        def m(s: dict[str, Any]) -> None:
+            s["modules"][key] = bool(on)
+        return self.update(m, actor, passphrase)
+
+    def set_all(self, on: bool, actor: str, passphrase: str | None = None) -> dict[str, Any]:
+        def m(s: dict[str, Any]) -> None:
+            s["modules"] = {k: bool(on) for k in KEYS}
+        return self.update(m, actor, passphrase)
+
+    def emergency_stop(self, actor: str) -> dict[str, Any]:
+        def m(s: dict[str, Any]) -> None:
+            s["emergency_stop"] = True
+        return self.update(m, actor)
+
+    def clear_emergency(self, actor: str, passphrase: str | None) -> dict[str, Any]:
+        def m(s: dict[str, Any]) -> None:
+            s["emergency_stop"] = False
+        return self.update(m, actor, passphrase)
+
+    def set_grant(self, grant: str, on: bool, actor: str, passphrase: str | None = None) -> dict[str, Any]:
+        if grant not in GRANT_KEYS:
+            raise ControlError(f"UNKNOWN_GRANT:{grant}")
+
+        def m(s: dict[str, Any]) -> None:
+            s["grants"][grant] = bool(on)
+        return self.update(m, actor, passphrase)
+
+    def set_scope(self, scope: str, values: list[str], actor: str, passphrase: str | None = None) -> dict[str, Any]:
+        if scope not in SCOPE_KEYS:
+            raise ControlError(f"UNKNOWN_SCOPE:{scope}")
+
+        def m(s: dict[str, Any]) -> None:
+            s["scopes"][scope] = [str(v) for v in values]
+        return self.update(m, actor, passphrase)
+
+    # --------------------------------------------------------------- recovery
+    def recover(self, passphrase: str, actor: str = "owner-console") -> dict[str, Any]:
+        """Repair an invalid state: last-good copy if valid, else all OFF + Emergency Stop. Never all ON."""
+        with self._locked():
+            self.verify_passphrase(passphrase)
+            restored = "safe_default"
+            body = None
+            try:
+                raw = json.loads(self.last_good.read_bytes())
+                body = self._validate(self._check_seal(raw))
+                restored = "last_good"
+            except (OSError, ValueError, ControlError):
+                body = None
+            if body is None:
+                now = _now()
+                body = {"schema": SCHEMA, "seq": 1, "epoch": 1, "initialized_at": now, "updated_at": now,
+                        "updated_by": actor, "modules": {k: False for k in KEYS}, "emergency_stop": True,
+                        "grants": {g: False for g in GRANT_KEYS}, "scopes": default_scopes()}
+            body["seq"] += 1
+            body["epoch"] += 1
+            body["updated_at"] = _now()
+            body["updated_by"] = actor
+            self._write_state(body)
+        audit.record("control.recover", "OK", actor=actor, restored=restored)
+        deny_pending_approvals()
+        return {**self.status(), "restored": restored}
+
+    def reset_owner(self, new_passphrase: str, actor: str = "owner-console") -> dict[str, Any]:
+        """Forgotten passphrase: new owner credential, all OFF + Emergency Stop, grants and trust wiped."""
+        with self._locked():
+            self.key_path.parent.mkdir(parents=True, exist_ok=True)
+            tmpk = self.key_path.with_suffix(".tmp")
+            tmpk.write_bytes(dpapi_protect(secrets.token_bytes(32)))
+            os.replace(tmpk, self.key_path)
+            self._key_cache = None
+            owner = self._owner_record(new_passphrase)
+            tmpo = self.owner_path.with_suffix(".tmp")
+            tmpo.write_bytes(json.dumps(owner, indent=1).encode("utf-8"))
+            os.replace(tmpo, self.owner_path)
+            now = _now()
+            scopes = default_scopes()
+            body = {"schema": SCHEMA, "seq": 1, "epoch": int(time.time()), "initialized_at": now,
+                    "updated_at": now, "updated_by": actor, "modules": {k: False for k in KEYS},
+                    "emergency_stop": True, "grants": {g: False for g in GRANT_KEYS}, "scopes": scopes}
+            self._write_state(body)
+        audit.record("control.owner_reset", "OK", actor=actor)
+        deny_pending_approvals()
+        return self.status()
+
+
+def deny_pending_approvals() -> int:
+    """Deny every pending or granted-but-unused approval of the extension (Emergency Stop)."""
+    from dc_v2.winops.common import approvals_dir, deny_approval
+
+    base = approvals_dir()
+    count = 0
+    for req in base.glob("req-*.json"):
+        if req.name.endswith(".grant.json"):
+            continue
+        rid = req.name[:-5]
+        if (base / (rid + ".used")).exists() or (base / (rid + ".denied")).exists():
+            continue
+        with contextlib.suppress(Exception):
+            deny_approval(rid)
+            count += 1
+    return count
+
+
+_STORE: ControlStore | None = None
+
+
+def store() -> ControlStore:
+    global _STORE
+    if _STORE is None:
+        _STORE = ControlStore()
+    return _STORE

@@ -1,0 +1,34 @@
+{
+ "isError": false,
+ "result": {
+  "serial": "ce02171299f0711005",
+  "model": "SM-G950F",
+  "manufacturer": "samsung",
+  "device": "dreamlte",
+  "android_version": "8.0.0",
+  "sdk": "26",
+  "security_patch": "2018-04-01",
+  "build": "G95X CRD7 by SoLdieR9312 || 4.0",
+  "cpu_abi": "arm64-v8a",
+  "hardware": "samsungexynos8895",
+  "cpu_cores_possible": "0-7",
+  "memory": {
+   "total_mb": 3461,
+   "available_mb": 757
+  },
+  "storage_data": [
+   "/dev/block/sda24  54G   51G  2.8G  95% /data"
+  ],
+  "screen": "Physical size: 1440x2960\r\nOverride size: 1080x2220",
+  "battery": {
+   "level_pct": 100,
+   "temperature_c": 32.2,
+   "status": "5",
+   "health": "2",
+   "plugged_usb": true,
+   "plugged_ac": false,
+   "voltage_mv": 4173
+  },
+  "temperatures": []
+ }
+}

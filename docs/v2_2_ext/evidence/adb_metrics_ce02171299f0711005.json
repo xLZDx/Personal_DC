@@ -1,0 +1,22 @@
+{
+ "isError": false,
+ "result": {
+  "serial": "ce02171299f0711005",
+  "cpu_busy_pct": 14.2,
+  "loadavg": "7.11 7.41 7.85 2/2961 26527",
+  "memory": {
+   "total_mb": 3461,
+   "available_mb": 776
+  },
+  "battery": {
+   "level_pct": 100,
+   "temperature_c": 32.0,
+   "status": "5",
+   "health": "2",
+   "plugged_usb": true,
+   "plugged_ac": false,
+   "voltage_mv": 4175
+  },
+  "temperatures": []
+ }
+}

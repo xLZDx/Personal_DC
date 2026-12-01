@@ -49,4 +49,10 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Kind**: SHORTCOMING
 - **Facts**: the first `backup_and_verify.py verify` forced `core.autocrlf=false` for the restore checkout, so 150 files differed only in CRLF/LF, and `shutil.rmtree(ignore_errors=True)` silently left the restore folder because git pack files are read-only on Windows.
 - **Root cause**: I assumed the repository used LF checkouts without reading `git config core.autocrlf` (true, system level), and I hid the delete error. Layer that caught it: author, from the verify report fields.
-- **Rule next time**: a restore check reproduces the original checkout settings (read them from the source repo) and never swallows cleanup errors; make the check fail on a tampered copy before trusting a PASS.
+- Rule next time: a restore check reproduces the original checkout settings (read them from the source repo) and never swallows cleanup errors; make the check fail on a tampered copy before trusting a PASS.
+
+## 2026-12-01 -- Cancelled ADB call reported as an adb failure
+- **Kind**: SHORTCOMING
+- **Facts**: live test: android was switched OFF 42 ms after `adb_screenrecord` was admitted; the watcher cancelled the operation 114 ms later and killed the child, but the call returned `ADB_FAILED:devices` instead of `CANCELLED`.
+- **Root cause**: `proc.run` left its wait loop when the killed child exited and never looked at the cancel flag afterwards; the gate wrapper turned the resulting error into a tool error. Layer that caught it: live acceptance run through the MCP client (audit timestamps showed the order).
+- Rule next time: after any wait on a cancellable child, check the cancel flag before interpreting the exit code, and map any error of an already-cancelled operation to CANCELLED.
