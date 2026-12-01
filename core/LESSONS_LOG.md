@@ -62,3 +62,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: first live smoke run 24/30: bare `whoami` resolved to Git's `usr\bin\whoami.EXE` (so it was treated as unknown and needed an approval), git read commands needed an approval because the repo has `core.hooksPath`, `flutter`/`docker` resolved to extension-less POSIX scripts (WinError 193), and `desktop_windows` failed because the EnumWindows callback returned False to stop early.
 - **Root cause**: I wrote the resolver and catalog without running them against this workstation's PATH and git config; the pywin32 EnumWindows contract (False = error) was not checked. Layer that caught it: live smoke run (scripts_v2/ext_smoke.py) through the MCP client.
 - Rule next time: resolve bare system tool names to System32 explicitly, prefer .exe/.bat/.cmd over extension-less files, and run every new tool once through the real client before writing it up.
+
+## 2026-12-01 -- Tray icon constant missing in pywin32
+- **Kind**: SHORTCOMING
+- **Facts**: the first tray start raised `AttributeError: module 'win32con' has no attribute 'IDI_SHIELD'` in the icon thread; the panel window still opened, so only the log showed it.
+- **Root cause**: I assumed every Win32 constant is exported by win32con. Layer that caught it: live start of the tray with its log read back.
+- Rule next time: read the background log of every new GUI process right after start; use numeric Win32 constants when pywin32 does not export them.
