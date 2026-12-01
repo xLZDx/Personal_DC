@@ -170,3 +170,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: after the round-4 fixes the live smoke failed twice (`process_kill` refused with PROTECTED_INVENTORY_UNAVAILABLE about half of the time); 663 unit tests were green. The PowerShell process list with full command lines was ~400 KB and was cut by the runner's output cap; direct runs of the same query passed, so the flake only showed through the server path.
 - **Root cause**: the round-2 inventory was written and tested with small fakes; nobody measured its real output size. Layer that caught it: live smoke, not tests or reviewers.
 - Rule next time: every external-command query that feeds a fail-closed decision gets a test with the real command, a size bound well below the runner cap and a measured margin; run the live smoke after every fix batch and never trust one green run of an intermittent path (run it twice).
+
+## 2026-12-01 -- Five external review rounds: each fix opened an adjacent gap of the same class
+- **Kind**: SHORTCOMING
+- **Facts**: findings per round 27, 16, 11, 6, 4; most late findings were incomplete coverage of an accepted mechanism (a reservation not held over every staging write, a probe not shared by every caller, a fallback that bypassed a new check), not new ideas.
+- **Root cause**: each fix was verified against its reported scenario; the new mechanism was not applied by a systematic sweep over every call site that creates a temp file, probes a process or reads durable state. Layer that caught it: GPT-PM fix checks.
+- Rule next time: when a fix introduces a shared primitive (reservation, probe, durable read), grep every call site of the old pattern in the same batch and list them in the disposition; a fallback to in-memory state is never evidence for a durability check.

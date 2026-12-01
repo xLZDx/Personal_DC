@@ -205,30 +205,8 @@ def process_kill(pid: int, approval_id: str | None = None) -> dict[str, Any]:
             "status": "OK" if ok else "PARTIAL"}
 
 
-def _probe_outcome(pid: int, created: int) -> str:
-    """Verified classification of a target after a failed terminate_exact: exited | identity_changed |
-    termination_failed (alive, same identity) | access_denied (cannot verify; treated as alive)."""
-    import ctypes
-    from ctypes import wintypes
-    k = procs.k32()
-    handle = k.OpenProcess(procs.PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
-    if not handle:
-        err = ctypes.get_last_error()
-        if err == 87:  # ERROR_INVALID_PARAMETER: no such process
-            return "exited"
-        return "access_denied"  # ERROR_ACCESS_DENIED or anything else: unverified, never "gone"
-    try:
-        c, e, kt, ut = procs._FILETIME(), procs._FILETIME(), procs._FILETIME(), procs._FILETIME()
-        if not k.GetProcessTimes(handle, c, e, kt, ut):
-            return "access_denied"
-        if c.value() != created:
-            return "identity_changed"
-        code = wintypes.DWORD(0)
-        if not k.GetExitCodeProcess(handle, ctypes.byref(code)):
-            return "access_denied"
-        return "termination_failed" if code.value == procs.STILL_ACTIVE else "exited"
-    finally:
-        k.CloseHandle(handle)
+# PM-S1-18-R5: one shared implementation (proc.probe_outcome); tests patch this module-level name.
+_probe_outcome = proc.probe_outcome
 
 
 @gated({"system"})

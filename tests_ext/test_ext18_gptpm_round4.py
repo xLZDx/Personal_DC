@@ -242,11 +242,12 @@ def test_r4_08_reentrancy_same_thread_does_not_deadlock(workdir):
     assert time.monotonic() - t0 < 4, "re-entrant acquisition waited for a timeout"
 
 
-def test_r4_08_two_writers_do_not_exclude_each_other_and_registries_empty_after_error(workdir):
+def test_r4_08_disjoint_writers_run_together_overlapping_exclude_and_registries_empty_after_error(workdir):
+    # PM-S1-06-R5 (intended change): writers on the SAME path now exclude each other; disjoint paths do not
     proj = workdir / "mproj"
     proj.mkdir()
     with scope_mod.write_reservation(proj / "a"):
-        assert _writer_outcome(proj / "a") == "acquired"
+        assert _writer_outcome(proj / "a") == "PROJECT_BUSY"
         assert _writer_outcome(proj / "b") == "acquired"
     with pytest.raises(RuntimeError):
         with scope_mod.write_reservation(proj / "a"):
@@ -515,34 +516,23 @@ def test_r4_06_emergency_stop_during_legacy_copy_refused_no_file_no_temp(owner_s
     assert _no_bin_temps(workdir) == []
 
 
-def test_r4_06_exec_guard_acquired_during_legacy_copy_refused_no_file_no_temp(owner_store, workdir, monkeypatch):
+def test_r4_06_exec_guard_cannot_register_during_legacy_copy_upload_still_publishes(owner_store, workdir, monkeypatch):
+    # PM-S1-08-R5 (intended change): the reservation covers the legacy copy, so an execution cannot start meanwhile
     proj = workdir / "uproj"
     proj.mkdir()
     dest = proj / "guard_up.png"
     up = _begin_upload(dest, b"GUARDBYTES")
-    entered, release = threading.Event(), threading.Event()
+    seen = {}
 
-    def hold():
-        with scope_mod.exec_guard(proj):
-            entered.set()
-            release.wait(30)
+    def try_start():
+        seen["outcome"] = _guard_outcome(proj)
 
-    t = threading.Thread(target=hold, daemon=True)
-
-    def start_run():
-        t.start()
-        assert entered.wait(10)
-
-    _hook_legacy_finish(monkeypatch, start_run)
-    try:
-        t0 = time.monotonic()
-        assert _refused(lambda: mod_fs.binary_upload_finish(up))
-        assert time.monotonic() - t0 < 30
-        assert not dest.exists()
-        assert _no_bin_temps(proj) == []
-    finally:
-        release.set()
-        t.join(10)
+    _hook_legacy_finish(monkeypatch, try_start)
+    res = mod_fs.binary_upload_finish(up)
+    assert seen["outcome"] == "PROJECT_BUSY", seen
+    assert res.get("status") not in ("REFUSED", "CANCELLED"), res
+    assert dest.read_bytes() == b"GUARDBYTES"
+    assert _no_bin_temps(proj) == []
 
 
 def test_r4_06_metadata_dest_restored_when_legacy_fails(owner_store, workdir):

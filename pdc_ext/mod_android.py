@@ -267,17 +267,20 @@ def _device_prepare_parent(serial: str, path: str) -> str:
 
 
 def _pull_new(serial: str, remote: str, local: Path, *, replace: bool = False, timeout: float = 600) -> None:
-    """adb pull into a private temp file beside ``local``, then publish (no overwrite unless approved)."""
-    local.parent.mkdir(parents=True, exist_ok=True)
-    tmp, fh = temp_beside(local)
-    fh.close()
+    """adb pull into a private staging file outside any project, then publish (no overwrite unless approved)."""
+    from .gate import checkpoint
+    from .scope import copy_file_new, lstat_identity, private_stage, write_reservation
+
+    tmp = private_stage("pull-")  # PM-S1-08-R5: staged outside every project, published under the reservation
     try:
         _ok(_adb(["pull", remote, str(tmp)], serial, timeout=timeout), "pull")
-    except BaseException:
+        ident = lstat_identity(tmp)
+        with write_reservation(local):
+            local.parent.mkdir(parents=True, exist_ok=True)
+            copy_file_new(tmp, local, replace=replace, checkpoint=checkpoint, src_identity=ident)
+    finally:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
-        raise
-    publish(tmp, local, replace=replace)
 
 
 # ---------------------------------------------------------------- parsers

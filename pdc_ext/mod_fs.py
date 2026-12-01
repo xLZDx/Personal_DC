@@ -565,7 +565,10 @@ def binary_upload_finish(upload_id: str) -> dict[str, Any]:
     owner's current scope (it may have been narrowed since begin); publication never overwrites.
     PM-S1-06-R4: the legacy finish (long copy + hash) writes a PRIVATE temp name beside the destination; the
     verified temp is then published with ``publish_new`` (checkpoint + scope + busy re-check under the write
-    reservation), so the final rename always follows a fresh extension check."""
+    reservation), so the final rename always follows a fresh extension check.
+    PM-S1-08-R5: a refusal after the legacy finish completed (CHANGED_AFTER_VERIFICATION, DESTINATION_EXISTS,
+    scope or busy refusal at publication) CONSUMES the upload: the legacy call already removed its metadata and
+    data, so the client must upload again from the beginning."""
     dest = bt.binary_upload_status(upload_id)["path"]
     final = fs_path(dest, write=True)
     if is_link(dest):
@@ -578,28 +581,49 @@ def binary_upload_finish(upload_id: str) -> dict[str, Any]:
     tmp = final.with_name(f".{final.stem}.{secrets.token_hex(6)}.pdc-bin{final.suffix}")
     fs_path(str(tmp), write=True)
     meta, _part = bt._paths(upload_id)
-    with bt._LOCK:  # same lock the legacy finish takes: the metadata swap cannot interleave with a chunk/abort
-        data = bt._load_meta(meta)
-        if data.get("published") or data["dest"] != dest:
-            raise ValueError("UPLOAD_STATE_CHANGED")
-        bt.atomic_write_json(meta, {**data, "dest": str(tmp)})
+    # PM-S1-08-R5 / PM-S1-06-R5: ONE reservation on the destination and the staging name from BEFORE the legacy
+    # finish creates and writes the temp, through verification, publication and cleanup. No execution can start
+    # and no other mediated writer can touch the staging object meanwhile.
+    with write_reservation(final, tmp):
+        with bt._LOCK:  # same lock the legacy finish takes: the metadata swap cannot interleave with a chunk/abort
+            data = bt._load_meta(meta)
+            if data.get("published") or data["dest"] != dest:
+                raise ValueError("UPLOAD_STATE_CHANGED")
+            declared = data.get("sha256")
+            bt.atomic_write_json(meta, {**data, "dest": str(tmp)})
+            try:
+                res = bt.binary_upload_finish(upload_id)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
+                with contextlib.suppress(OSError, ValueError):  # keep the upload resumable towards the real name
+                    if meta.is_file():
+                        bt.atomic_write_json(meta, {**bt._load_meta(meta), "dest": dest})
+                raise
+            if meta.is_file():  # legacy cleanup failed: never leave metadata that points at the temp name
+                bt._cleanup(meta, _part)
         try:
-            res = bt.binary_upload_finish(upload_id)
+            # Bind the verified bytes to the published file: re-open the staged temp by identity, re-hash it and
+            # compare with the digest and size the legacy call verified (or, lacking one, the declared digest).
+            want = res.get("sha256") or declared
+            want_size = res.get("bytes")
+            st = lstat_identity(tmp)
+            digest = hashlib.sha256()
+            with open_verified(tmp, st) as fh:
+                size = 0
+                for block in iter(lambda: fh.read(1 << 20), b""):
+                    digest.update(block)
+                    size += len(block)
+                if os.fstat(fh.fileno()).st_size != size:
+                    raise ValueError("CHANGED_AFTER_VERIFICATION")
+            if (not want or digest.hexdigest() != want or size != st.st_size
+                    or (want_size is not None and size != want_size)):
+                raise ValueError("CHANGED_AFTER_VERIFICATION")
+            publish_new(tmp, final)  # re-entrant: checkpoint/scope/busy re-check; unlinks tmp
         except BaseException:
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
-            with contextlib.suppress(OSError, ValueError):  # keep the upload resumable towards the real name
-                if meta.is_file():
-                    bt.atomic_write_json(meta, {**bt._load_meta(meta), "dest": dest})
             raise
-        if meta.is_file():  # legacy cleanup failed: never leave metadata that points at the temp name
-            bt._cleanup(meta, _part)
-    try:
-        publish_new(tmp, final)  # re-checks checkpoint/scope/busy under the write reservation; unlinks tmp
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
     return {**res, "path": str(final)}
 
 

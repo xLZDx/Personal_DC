@@ -17,6 +17,7 @@ from typing import Any
 from .classify import classify_argv, classify_shell, trusted_tool
 from .gate import GATE, Cancelled, TreeUnverified, current_op, file_sha256, gated
 from .scope import fs_path, mentions_protected_state
+from . import proc as proc_mod
 from .proc import child_env
 
 from dc_v2.winops import command_tools, procs
@@ -100,10 +101,74 @@ def git_read_risk(cwd: Path) -> str | None:
     return config_risk_from_listing(listing, trusted_config_origins(env, exe)) or _git_containment_risk(exe, cwd, env)
 
 
+_GONE = ("exited", "identity_changed")
+
+
+def _probe(pid: Any, created: Any) -> str:
+    """PM-S1-18-R5: identity-aware probe. exited / identity_changed = gone; termination_failed = alive;
+    access_denied (or any query failure) = unverifiable. Never the boolean ``procs.is_alive``."""
+    try:
+        return proc_mod.probe_outcome(int(pid), int(created))
+    except Exception:
+        return "access_denied"
+
+
+def _identity_problem(pid: Any, created: Any, root: bool) -> str | None:
+    outcome = _probe(pid, created)
+    if outcome in _GONE:
+        return None
+    if outcome == "termination_failed":
+        return "ROOT_STILL_ALIVE" if root else "ORPHAN_ALIVE"
+    return "ROOT_UNVERIFIED" if root else "ORPHAN_UNVERIFIED"
+
+
+def _identities(meta: Any) -> list[tuple[int, int, str | None, bool]]:
+    """Recorded (pid, created, exe, is_root) identities of a record; tolerant of invalid shapes (orphans first)."""
+    out: list[tuple[int, int, str | None, bool]] = []
+    if not isinstance(meta, dict):
+        return out
+
+    def ok(pid: Any, created: Any) -> bool:
+        return all(isinstance(v, int) and not isinstance(v, bool) for v in (pid, created))
+
+    orphans = meta.get("orphans")
+    for item in orphans if isinstance(orphans, list) else []:
+        if isinstance(item, dict) and ok(item.get("pid"), item.get("created")):
+            out.append((item["pid"], item["created"], None, False))
+    if ok(meta.get("pid"), meta.get("created")):
+        exe = meta.get("exe")
+        out.append((meta["pid"], meta["created"], exe if isinstance(exe, str) and exe else None, True))
+    return out
+
+
+def _union(*groups: list[tuple[int, int, str | None, bool]]) -> list[tuple[int, int, str | None, bool]]:
+    seen: dict[tuple[int, int], tuple[int, int, str | None, bool]] = {}
+    for group in groups:
+        for pid, created, exe, root in group:
+            key = (pid, created)
+            prev = seen.get(key)
+            seen[key] = (pid, created, exe or (prev[2] if prev else None), root or bool(prev and prev[3]))
+    items = list(seen.values())
+    return [i for i in items if not i[3]] + [i for i in items if i[3]]  # root last
+
+
+def _identities_problem(ids: list[tuple[int, int, str | None, bool]]) -> str | None:
+    for pid, created, _exe, root in ids:
+        problem = _identity_problem(pid, created, root)
+        if problem:
+            return problem
+    return None
+
+
 def _stop_verified(managed: Any, reason: str) -> dict[str, Any]:
     """PM-S1-18-R2 cancel callback: stop_managed with an explicit verified result. STOPPED / ALREADY_EXITED
     only when the managed process reached a terminal state and dc_v2 reported no incomplete stop; otherwise
-    status STOP_INCOMPLETE (the gate counts it as a failed attempt and retries)."""
+    status STOP_INCOMPLETE (the gate counts it as a failed attempt and retries).
+
+    PM-S1-18-R5: the recorded identities (in-memory AND durable) are snapshotted before the legacy stop, and
+    the final verification probes the union of that snapshot and the re-read durable record, so a stop that
+    drops or rewrites an identity cannot hide a survivor; an unreadable durable record is never a success."""
+    snapshot = _union(_identities(managed.meta), _identities(_reread_meta(managed)))
     res = stop_managed(managed, reason)
     if res.get("status") == "STOP_INCOMPLETE":
         return res
@@ -111,51 +176,58 @@ def _stop_verified(managed: Any, reason: str) -> dict[str, Any]:
         return {**res, "status": "STOP_INCOMPLETE", "stop_incomplete": "STILL_RUNNING"}
     # PM-S1-18-R4: stop_managed on a terminal record may leave the original root (or recorded orphans) alive.
     # Terminate them by verified identity, then verify the re-read record again; only a clean tree is a success.
-    if _tree_problem(managed.meta) is not None:
-        _terminate_recorded(managed.meta)
-    problem = _tree_problem(_reread_meta(managed))
+    durable = _reread_meta(managed)
+    ids = _union(snapshot, _identities(managed.meta), _identities(durable))
+    if _tree_problem(managed.meta) is not None or _identities_problem(ids) is not None:
+        _terminate_identities(ids)
+        durable = _reread_meta(managed)
+        ids = _union(ids, _identities(durable))
+    if durable is None:
+        return {**res, "status": "STOP_INCOMPLETE", "stop_incomplete": "METADATA_UNREADABLE"}
+    problem = _tree_problem(durable) or _identities_problem(ids)
     if problem is not None:
         return {**res, "status": "STOP_INCOMPLETE", "stop_incomplete": problem}
     return {**res, "status": "ALREADY_EXITED" if res.get("already_ended") else "STOPPED"}
 
 
-def _reread_meta(managed: Any) -> dict[str, Any]:
-    """The durable metadata of a managed record (falls back to the in-memory one when the file is unreadable)."""
+def _reread_meta(managed: Any) -> dict[str, Any] | None:
+    """PM-S1-17-R5: the DURABLE metadata of a managed record, or None when the file cannot be read, is not a
+    valid record (schema) or belongs to another id. There is no fallback to the in-memory copy: that copy is
+    diagnostics / identity snapshot only, never verification evidence."""
     from dc_v2.winops.common import read_json, state_subdir
 
     try:
         data = read_json(state_subdir("procs") / str(managed.meta.get("id")) / "meta.json", None)
     except Exception:
-        return managed.meta
-    return data if isinstance(data, dict) else managed.meta
+        return None
+    if not isinstance(data, dict) or data.get("id") != managed.meta.get("id") or _record_problem(data) is not None:
+        return None
+    return data
 
 
 def _terminate_recorded(meta: dict[str, Any]) -> None:
-    """Terminate the recorded root and orphans, each only if (pid, creation time) still match; the root also
-    only if its image path (when readable) is the recorded executable. Waits briefly for the exits."""
-    import os
+    """Terminate the recorded root and orphans of one record (see ``_terminate_identities``)."""
+    _terminate_identities(_union(_identities(meta)))
 
-    targets: list[tuple[Any, Any, bool]] = []
-    for item in meta.get("orphans") or []:
-        if isinstance(item, dict):
-            targets.append((item.get("pid"), item.get("created"), False))
-    targets.append((meta.get("pid"), meta.get("created"), True))  # root last: orphans first
-    for pid, created, is_root in targets:
-        if not isinstance(pid, int) or not isinstance(created, int) or isinstance(pid, bool):
-            continue
+
+def _terminate_identities(ids: list[tuple[int, int, str | None, bool]]) -> None:
+    """Terminate each identity only if (pid, creation time) still match; a root also only if its image path
+    (when readable) is the recorded executable. Anything not provably gone is attempted (access_denied too).
+    Waits briefly for the exits."""
+    for pid, created, exe, is_root in ids:
         try:
-            if not procs.is_alive(pid, created):
+            if _probe(pid, created) in _GONE:
                 continue
-            if is_root and meta.get("exe"):
+            if is_root and exe:
                 image = procs.image_path(pid)
-                if image and os.path.normcase(os.path.abspath(image)) != os.path.normcase(os.path.abspath(str(meta["exe"]))):
+                if image and os.path.normcase(os.path.abspath(image)) != os.path.normcase(os.path.abspath(exe)):
                     continue  # identity doubt: fail closed, leave it to the final verification
             procs.terminate_exact(pid, created)
         except Exception:
             continue
     deadline = time.monotonic() + 2.0
     while time.monotonic() < deadline:
-        if not any(isinstance(p, int) and isinstance(c, int) and procs.is_alive(p, c) for p, c, _ in targets):
+        if all(_probe(p, c) in _GONE for p, c, _e, _r in ids):
             break
         time.sleep(0.05)
 
@@ -269,11 +341,16 @@ def _tree_problem(meta: dict[str, Any]) -> str | None:
     if meta.get("stop_incomplete"):
         return f"STOP_INCOMPLETE:{meta.get('stop_incomplete')}"
     pid, created = meta.get("pid"), meta.get("created")
-    if pid and created and procs.is_alive(pid, created):
-        return "ROOT_STILL_ALIVE"
+    if pid and created:
+        problem = _identity_problem(pid, created, True)
+        if problem:
+            return problem
     for item in meta.get("orphans") or []:
-        if not isinstance(item, dict) or procs.is_alive(item.get("pid"), item.get("created")):
-            return "ORPHAN_STILL_ALIVE"
+        if not isinstance(item, dict):
+            return "ORPHAN_UNVERIFIED"
+        problem = _identity_problem(item.get("pid"), item.get("created"), False)
+        if problem:
+            return problem
     if meta.get("job_name") and not pt._holder_clean(meta):
         job = pt._open_owned_job(meta)
         if job is None:
@@ -506,9 +583,14 @@ def reconcile_orphans() -> dict[str, Any]:
         pid_id = managed.meta.get("id")
         try:
             res = _stop_verified(managed, "pdc_ext_restart_authorization_unverifiable")
-            ok = res.get("status") in ("STOPPED", "ALREADY_EXITED") and _tree_problem(_reread_meta(managed)) is None
+            # PM-S1-17-R5: only a successful durable read + schema validation + clean tree is evidence
+            durable = _reread_meta(managed)
+            ok = (res.get("status") in ("STOPPED", "ALREADY_EXITED") and durable is not None
+                  and _tree_problem(durable) is None)
             row = {"id": pid_id, "pid": managed.meta.get("pid"), "state": managed.meta.get("state"),
                    "status": res.get("status") if ok else "STOP_INCOMPLETE"}
+            if durable is None:
+                row["problem"] = "METADATA_UNREADABLE"
             if ok:
                 verified_ids.add(pid_id)
             (stopped if ok else failed).append(row)
@@ -567,7 +649,8 @@ def _reconcile_store(skip_ids: set[Any], stopped: list[dict[str, Any]], failed: 
                 failed.append(row)
                 continue
             res = _stop_verified(managed, "pdc_ext_restart_authorization_unverifiable")
-            after = _tree_problem(managed.meta)
+            durable = _reread_meta(managed)  # PM-S1-17-R5: durable evidence only, never the in-memory copy
+            after = _tree_problem(durable) if durable is not None else "METADATA_UNREADABLE"
             row = {"id": directory.name, "pid": managed.meta.get("pid"), "state": managed.meta.get("state"),
                    "status": res.get("status") if after is None else "STOP_INCOMPLETE", "problem": problem}
             if after is None and res.get("status") in ("STOPPED", "ALREADY_EXITED"):

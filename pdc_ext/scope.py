@@ -9,6 +9,7 @@ import shutil
 import site
 import stat
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime
@@ -122,7 +123,11 @@ def write_reservation(*paths: Path | str, timeout: float = 5.0):
     with _BUSY_CV:
         while True:
             held = {w[1] for w in _WRITERS if w[0] == me}
-            if not any(_overlap(k, r) for k in keys if k not in held for r in _BUSY):
+            # PM-S1-06-R5: writers are mutually exclusive on overlapping paths (equal, ancestor, descendant); all
+            # of this call's paths are checked and taken together under the one Condition (all-or-nothing), so two
+            # multi-path calls in opposite order cannot deadlock (a wait is bounded and releases the Condition).
+            if (not any(_overlap(k, r) for k in keys if k not in held for r in _BUSY)
+                    and not any(w[0] != me and _overlap(k, w[1]) for k in keys for w in _WRITERS)):
                 break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -269,6 +274,17 @@ def temp_beside(dest: Path) -> tuple[Path, Any]:
         except FileExistsError:
             continue
     raise OSError("TEMP_NAME_COLLISION")
+
+
+def private_stage(prefix: str = "stage-") -> Path:
+    """PM-S1-08-R5: a private, exclusively created, owner-only staging file under the extension state
+    (``run/tmp``), OUTSIDE every user project: long transfers write here and need no project reservation;
+    the result is published with :func:`copy_file_new`. The caller always deletes it in ``finally``."""
+    work = state_root() / "run" / "tmp"
+    work.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=prefix, suffix=".stage", dir=str(work))
+    os.close(fd)
+    return Path(name)
 
 
 def _pre_publish(*paths: Path | str) -> None:

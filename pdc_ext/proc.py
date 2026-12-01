@@ -66,6 +66,33 @@ def terminate_job_verified(job: Any, settle_s: float = 1.0) -> bool:
         time.sleep(0.05)
 
 
+def probe_outcome(pid: int, created: int) -> str:
+    """Verified, identity-aware classification of a process: exited | identity_changed |
+    termination_failed (alive, same identity) | access_denied (cannot verify; treated as alive).
+    Unlike ``procs.is_alive`` an unopenable or unqueryable process is never reported as gone."""
+    import ctypes
+    from ctypes import wintypes
+    k = procs.k32()
+    handle = k.OpenProcess(procs.PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        err = ctypes.get_last_error()
+        if err == 87:  # ERROR_INVALID_PARAMETER: no such process
+            return "exited"
+        return "access_denied"  # ERROR_ACCESS_DENIED or anything else: unverified, never "gone"
+    try:
+        c, e, kt, ut = procs._FILETIME(), procs._FILETIME(), procs._FILETIME(), procs._FILETIME()
+        if not k.GetProcessTimes(handle, c, e, kt, ut):
+            return "access_denied"
+        if c.value() != created:
+            return "identity_changed"
+        code = wintypes.DWORD(0)
+        if not k.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return "access_denied"
+        return "termination_failed" if code.value == procs.STILL_ACTIVE else "exited"
+    finally:
+        k.CloseHandle(handle)
+
+
 def _read_bounded(path: Path, limit: int) -> tuple[str, bool, int]:
     size = path.stat().st_size if path.exists() else 0
     with open(path, "rb") as fh:

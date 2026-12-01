@@ -910,7 +910,21 @@ def test_pm17_reconcile_stops_recovered_running_processes(monkeypatch):
                         lambda m, reason: stopped.append(m.meta["id"]) or m.meta.update(state="exited")
                         or {"status": "STOPPED"})
     assert "exited" in mod_terminal.TERMINAL and "running" not in mod_terminal.TERMINAL
-    res = mod_terminal.reconcile_orphans()
+    # PM-S1-17-R5: verification needs a durable, schema-valid record (the in-memory copy is no evidence)
+    import shutil
+    from dc_v2.winops.common import state_subdir
+    folders = []
+    for mid in ("a", "d"):
+        folder = state_subdir("procs") / mid
+        folder.mkdir(parents=True)
+        folders.append(folder)
+        (folder / "meta.json").write_text(json.dumps({**reg[mid].meta, "state": "exited", "orphans": []}),
+                                          encoding="utf-8")
+    try:
+        res = mod_terminal.reconcile_orphans()
+    finally:
+        for folder in folders:
+            shutil.rmtree(folder, ignore_errors=True)
     assert sorted(stopped) == ["a", "d"], stopped
     assert sorted(r["id"] for r in res["stopped"]) == ["a", "d"]
     assert res["failed"] == []

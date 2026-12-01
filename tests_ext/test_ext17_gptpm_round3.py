@@ -234,7 +234,7 @@ def test_r3_18_orphan_alive_with_terminal_state_is_not_done():
     try:
         created = procs.creation_time(child.pid)
         meta_orphans = [{"pid": child.pid, "created": created}]
-        with pytest.raises(gate_mod.TreeUnverified, match="ORPHAN_STILL_ALIVE"):
+        with pytest.raises(gate_mod.TreeUnverified, match="ORPHAN_ALIVE"):
             mod_terminal._background_done(_managed(state="exited_unknown", orphans=meta_orphans))
         # the same record with the orphan's identity no longer matching (pid reused / gone) is clean
         done, _ = mod_terminal._background_done(

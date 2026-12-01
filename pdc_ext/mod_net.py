@@ -18,8 +18,8 @@ from . import proc
 from .classify import trusted_tool
 from .gate import checkpoint, current_op, file_sha256, gated, verify_bound_hash
 from . import state_root
-from .scope import (existing_dest_classify, fs_path, is_link, lstat_identity, open_verified, publish,
-                    temp_beside)
+from .scope import (existing_dest_classify, fs_path, is_link, lstat_identity, open_verified, copy_file_new,
+                    private_stage, write_reservation)
 
 import personal_dc.server as v1
 from personal_dc.audit import record as v1_record
@@ -253,7 +253,7 @@ def ssh_download(host: str, remote_path: str, local_path: str, overwrite: bool =
                  approval_id: str | None = None) -> dict[str, Any]:
     """Copy one file from an allowlisted SSH host into the owner's scope. Replacing an existing local file
     (overwrite=true) needs an operator approval and the File Deletion switch. PM-S1-10-R2: the file is
-    downloaded into a unique temp file beside the destination and published without overwrite unless the
+    downloaded into a private staging file outside every project and published (R5) without overwrite unless the
     replacement was approved (a destination that appears meanwhile -> DESTINATION_EXISTS)."""
     dest = fs_path(local_path, write=True)
     check_remote_path(remote_path)
@@ -261,26 +261,23 @@ def ssh_download(host: str, remote_path: str, local_path: str, overwrite: bool =
     replace = bool(overwrite) and op is not None and op.risk == "destructive"
     if os.path.lexists(dest) and not (replace and dest.is_file() and not is_link(dest)):
         raise ValueError("DESTINATION_EXISTS")
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp, fh = temp_beside(dest)
-    fh.close()
+    # PM-S1-08-R5: the long scp transfer lands in a private staging file OUTSIDE every project (no reservation
+    # needed); it is published by the identity-checked copy, which holds the write reservation, re-validates
+    # scope/checkpoint and never overwrites unless the replacement was approved.
+    tmp = private_stage("download-")
     try:
         checkpoint()
         res = _run_scp(host, tmp, remote_path, upload=False, timeout=timeout)
         if res.get("exit_code") != 0:
-            raise _DownloadFailed(res)
-        if is_link(tmp) or not tmp.is_file():
-            raise ValueError("CHANGED_DURING_OPERATION")
+            return res
+        ident = lstat_identity(tmp)  # raises CHANGED_DURING_OPERATION for a link / non-regular file
         checkpoint()
-    except _DownloadFailed as failed:
+        with write_reservation(dest):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            copy_file_new(tmp, dest, replace=replace, checkpoint=checkpoint, src_identity=ident)
+    finally:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
-        return failed.result
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
-    publish(tmp, dest, replace=replace)
     return {**res, "local_path": str(dest)}
 
 
