@@ -164,3 +164,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: `scope.publish(replace=True)` cleaned its temp file only on OSError, but the new pre-publication check raises ValueError/Cancelled; functional-test-reviewer's tests found it (4 failures) before GPT-PM did.
 - **Root cause**: the implementer added a new refusal inside an old `except OSError` block without checking which exceptions the new call raises. Layer that caught it: tests.
 - Rule next time: cleanup of a temp artifact belongs in `finally` / `except BaseException`; when a new call is added inside a try block, list the exception types it can raise.
+
+## 2026-12-01 -- A fail-closed inventory was flaky on the real machine because its output outgrew a cap
+- **Kind**: SHORTCOMING
+- **Facts**: after the round-4 fixes the live smoke failed twice (`process_kill` refused with PROTECTED_INVENTORY_UNAVAILABLE about half of the time); 663 unit tests were green. The PowerShell process list with full command lines was ~400 KB and was cut by the runner's output cap; direct runs of the same query passed, so the flake only showed through the server path.
+- **Root cause**: the round-2 inventory was written and tested with small fakes; nobody measured its real output size. Layer that caught it: live smoke, not tests or reviewers.
+- Rule next time: every external-command query that feeds a fail-closed decision gets a test with the real command, a size bound well below the runner cap and a measured margin; run the live smoke after every fix batch and never trust one green run of an intermittent path (run it twice).

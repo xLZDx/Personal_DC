@@ -127,6 +127,12 @@ the pinned Git installation.
   in the terminal are not covered by that exclusion.
 - `process_kill` of a tree terminates only the processes verified before the kill (PID plus creation time). A child that appeared later is
   never killed unverified; the result then says `PARTIAL` and lists it in `unverified_descendants`.
+  A target that Windows refuses to terminate (access denied or still alive) is listed in `failed_targets` and the status is `PARTIAL`, never `OK`.
+- Writes and project execution exclude each other: an extension write into a project (or a parent/child folder of it) waits up to 5 s while a Flutter
+  test/build of that project runs and then fails with `PROJECT_BUSY`; two executions of overlapping projects exclude each other the same way.
+  `binary_upload_finish` publishes the verified upload through the same final check (scope, Emergency Stop, project busy) and never overwrites.
+- At start the backend refuses to run (`ORPHANS_UNRECONCILED`) while a process record of a previous run is corrupt, incomplete or still has live
+  processes it could not stop; fix or remove that record under the extension state `procs` folder, then start again.
 - A closed terminal session stays readable (final output, `closed: true`) for 10 minutes.
 - The owner console exits with code 3 when a change took effect but its audit record or the approval
   denial failed (`audit_error`, `approvals_deny_failed` in the output).

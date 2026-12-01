@@ -893,7 +893,8 @@ def test_pm16_session_running_root_not_done():
 # ======================================================================== PM-S1-17 reconcile_orphans
 class _Managed:
     def __init__(self, mid, state, recovered):
-        self.meta = {"id": mid, "pid": 40000 + len(mid), "state": state, "recovered": recovered}
+        self.meta = {"id": mid, "pid": 40000 + len(mid), "created": 5, "job_name": None, "state": state,
+                     "recovered": recovered}
 
 
 def test_pm17_reconcile_stops_recovered_running_processes(monkeypatch):

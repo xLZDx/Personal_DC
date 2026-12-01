@@ -21,8 +21,8 @@ from typing import Any
 
 from .gate import checkpoint, current_op, gated
 from .scope import (NAMESPACE_LOCK, copy_file_new, entry_ok, existing_dest_classify, fs_path, is_link,
-                    lstat_identity, open_verified, _pre_publish, publish, rename_new, scoped_walk, temp_beside,
-                    write_bytes_new)
+                    lstat_identity, open_verified, _pre_publish, publish, publish_new, rename_new, scoped_walk,
+                    temp_beside, write_bytes_new, write_reservation)
 
 import personal_dc.server as v1
 from dc_v2 import binary_transfer as bt
@@ -85,17 +85,21 @@ def replace_text(path: str, old: str, new: str, expected_replacements: int = 1,
                  approval_id: str | None = None) -> dict[str, Any]:
     """Replace exact text in a UTF-8 file only when the match count equals expected_replacements. Changes an
     existing file, so it needs an operator approval and the File Deletion switch."""
-    fs_path(path, write=True)
+    p = fs_path(path, write=True)
     if not _replace_ok(True):  # the file did not exist at classification: no routine modification
         raise ValueError("NOT_FOUND_AT_ADMISSION")
-    return v1.replace_text(path, old, new, expected_replacements)
+    with write_reservation(p):  # PM-S1-08-R4: held through the in-place modification
+        _pre_publish(p)
+        return v1.replace_text(path, old, new, expected_replacements)
 
 
 @gated({"filesystem"})
 def create_directory(path: str) -> dict[str, Any]:
     """Create a directory (and parents) inside the owner's scope."""
-    fs_path(path, write=True)
-    return v1.create_directory(path)
+    p = fs_path(path, write=True)
+    with write_reservation(p):  # PM-S1-08-R4: held through the creation
+        _pre_publish(p)
+        return v1.create_directory(path)
 
 
 @gated({"filesystem"})
@@ -170,22 +174,23 @@ def fs_copy(source: str, destination: str, overwrite: bool = False, approval_id:
     with NAMESPACE_LOCK:
         src = fs_path(source)
         dst = fs_path(destination, write=True)
-        replace = _replace_ok(overwrite)
-        if os.path.lexists(dst) and (not replace or is_link(dst)):
-            raise ValueError("DESTINATION_EXISTS")
-        checkpoint()
-        if src.is_dir():
-            if _inside(dst, src):
-                raise ValueError("DESTINATION_INSIDE_SOURCE")
-            skipped = _copy_tree(src, dst, replace)
-            return {"source": str(src), "destination": str(dst), "skipped": skipped}
-        if replace and not dst.is_file():
-            raise ValueError("DESTINATION_IS_NOT_A_FILE")
-        ident = lstat_identity(src)
-        fs_path(source)  # validated after the identity snapshot: the opened file is the validated one
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        copy_file_new(src, dst, replace=replace, checkpoint=checkpoint, src_identity=ident)
-        return {"source": str(src), "destination": str(dst)}
+        with write_reservation(dst):  # PM-S1-08-R4: parent creation, temp files and publication
+            replace = _replace_ok(overwrite)
+            if os.path.lexists(dst) and (not replace or is_link(dst)):
+                raise ValueError("DESTINATION_EXISTS")
+            checkpoint()
+            if src.is_dir():
+                if _inside(dst, src):
+                    raise ValueError("DESTINATION_INSIDE_SOURCE")
+                skipped = _copy_tree(src, dst, replace)
+                return {"source": str(src), "destination": str(dst), "skipped": skipped}
+            if replace and not dst.is_file():
+                raise ValueError("DESTINATION_IS_NOT_A_FILE")
+            ident = lstat_identity(src)
+            fs_path(source)  # validated after the identity snapshot: the opened file is the validated one
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            copy_file_new(src, dst, replace=replace, checkpoint=checkpoint, src_identity=ident)
+            return {"source": str(src), "destination": str(dst)}
 
 
 def _copy_tree(src: Path, dst: Path, replace: bool) -> int:
@@ -221,36 +226,37 @@ def fs_move(source: str, destination: str, overwrite: bool = False, approval_id:
     with NAMESPACE_LOCK:
         src = fs_path(source, write=True)
         dst = fs_path(destination, write=True)
-        replace = _replace_ok(overwrite)
-        checkpoint()
-        if src.is_dir() and not is_link(src):
-            # PM-S1-03-R2: a directory move carries every descendant; refuse when the walk skipped anything.
-            for _dir, _files, refused in scoped_walk(src, write=True):
-                checkpoint()
-                if refused:
-                    raise ValueError("MOVE_REFUSED_PROTECTED_OR_LINK")
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        if os.path.lexists(dst):
-            if not replace:
-                raise ValueError("DESTINATION_EXISTS")
-            if is_link(dst) or not dst.is_file() or src.is_dir():
-                raise ValueError("REPLACE_ONLY_FILE_WITH_FILE")
-            _pre_publish(src, dst)
-            os.replace(src, dst)  # approved replacement
+        with write_reservation(src, dst):  # PM-S1-08-R4: held from the checks through the move
+            replace = _replace_ok(overwrite)
+            checkpoint()
+            if src.is_dir() and not is_link(src):
+                # PM-S1-03-R2: a directory move carries every descendant; refuse when the walk skipped anything.
+                for _dir, _files, refused in scoped_walk(src, write=True):
+                    checkpoint()
+                    if refused:
+                        raise ValueError("MOVE_REFUSED_PROTECTED_OR_LINK")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if os.path.lexists(dst):
+                if not replace:
+                    raise ValueError("DESTINATION_EXISTS")
+                if is_link(dst) or not dst.is_file() or src.is_dir():
+                    raise ValueError("REPLACE_ONLY_FILE_WITH_FILE")
+                _pre_publish(src, dst)
+                os.replace(src, dst)  # approved replacement
+                return {"source": str(src), "destination": str(dst)}
+            try:
+                _pre_publish(src, dst)
+                os.rename(src, dst)  # Windows: fails when the destination exists, so never overwrites
+            except FileExistsError:
+                raise ValueError("DESTINATION_EXISTS") from None
+            except OSError as exc:
+                if getattr(exc, "winerror", None) != 17:  # ERROR_NOT_SAME_DEVICE
+                    raise
+                if src.is_dir():
+                    raise ValueError("CROSS_VOLUME_DIRECTORY_MOVE_REFUSED") from None
+                copy_file_new(src, dst, checkpoint=checkpoint, src_identity=lstat_identity(src))
+                os.unlink(src)
             return {"source": str(src), "destination": str(dst)}
-        try:
-            _pre_publish(src, dst)
-            os.rename(src, dst)  # Windows: fails when the destination exists, so never overwrites
-        except FileExistsError:
-            raise ValueError("DESTINATION_EXISTS") from None
-        except OSError as exc:
-            if getattr(exc, "winerror", None) != 17:  # ERROR_NOT_SAME_DEVICE
-                raise
-            if src.is_dir():
-                raise ValueError("CROSS_VOLUME_DIRECTORY_MOVE_REFUSED") from None
-            copy_file_new(src, dst, checkpoint=checkpoint, src_identity=lstat_identity(src))
-            os.unlink(src)
-        return {"source": str(src), "destination": str(dst)}
 
 
 @gated({"filesystem"}, classify=existing_dest_classify("zip_path"), cancellable=True)
@@ -261,41 +267,42 @@ def fs_archive_create(paths: list[str], zip_path: str, overwrite: bool = False,
     skipped and counted in ``skipped``. The ZIP is published atomically and never overwrites unless approved."""
     with NAMESPACE_LOCK:
         target = fs_path(zip_path, write=True)
-        replace = _replace_ok(overwrite)
-        if os.path.lexists(target) and (not replace or is_link(target) or not target.is_file()):
-            raise ValueError("DESTINATION_EXISTS")
-        sources = [fs_path(p) for p in paths][:500]
-        count, skipped = 0, 0
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp, fh = temp_beside(target)
-        try:
-            with fh, zipfile.ZipFile(fh, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                for src in sources:
-                    identities: dict[Path, os.stat_result] = {}
-                    if src.is_file():
-                        identities[src] = lstat_identity(src)
-                        fs_path(str(src))  # validated after the identity snapshot
-                        walk = [(src.parent, [src], 0)]
-                    else:
-                        walk = scoped_walk(src, identities=identities)
-                    for _dir, files, refused in walk:
-                        skipped += refused
-                        for item in files:
-                            ident = identities.pop(item)
-                            if item == tmp:
-                                continue
-                            if count % 200 == 0:
-                                checkpoint()
-                            _zip_add(zf, item, item.relative_to(src.parent).as_posix(), ident)
-                            count += 1
-                            if count > MAX_ARCHIVE_ENTRIES:
-                                raise ValueError("TOO_MANY_FILES")
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp)
-            raise
-        publish(tmp, target, replace=replace)
-        return {"zip_path": str(target), "entries": count, "skipped": skipped, "bytes": target.stat().st_size}
+        with write_reservation(target):  # PM-S1-08-R4: temp ZIP and publication
+            replace = _replace_ok(overwrite)
+            if os.path.lexists(target) and (not replace or is_link(target) or not target.is_file()):
+                raise ValueError("DESTINATION_EXISTS")
+            sources = [fs_path(p) for p in paths][:500]
+            count, skipped = 0, 0
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp, fh = temp_beside(target)
+            try:
+                with fh, zipfile.ZipFile(fh, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    for src in sources:
+                        identities: dict[Path, os.stat_result] = {}
+                        if src.is_file():
+                            identities[src] = lstat_identity(src)
+                            fs_path(str(src))  # validated after the identity snapshot
+                            walk = [(src.parent, [src], 0)]
+                        else:
+                            walk = scoped_walk(src, identities=identities)
+                        for _dir, files, refused in walk:
+                            skipped += refused
+                            for item in files:
+                                ident = identities.pop(item)
+                                if item == tmp:
+                                    continue
+                                if count % 200 == 0:
+                                    checkpoint()
+                                _zip_add(zf, item, item.relative_to(src.parent).as_posix(), ident)
+                                count += 1
+                                if count > MAX_ARCHIVE_ENTRIES:
+                                    raise ValueError("TOO_MANY_FILES")
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
+                raise
+            publish(tmp, target, replace=replace)
+            return {"zip_path": str(target), "entries": count, "skipped": skipped, "bytes": target.stat().st_size}
 
 
 def _zip_add(zf: zipfile.ZipFile, item: Path, arcname: str, ident: os.stat_result) -> None:
@@ -321,33 +328,34 @@ def fs_archive_extract(zip_path: str, destination: str) -> dict[str, Any]:
     with NAMESPACE_LOCK:
         src = fs_path(zip_path)
         dest = fs_path(destination, write=True)
-        existed = os.path.lexists(dest)
-        if existed and (is_link(dest) or not dest.is_dir()):
-            raise ValueError("DESTINATION_EXISTS")
-        if existed and any(dest.iterdir()):
-            raise ValueError("DESTINATION_NOT_EMPTY")
-        with zipfile.ZipFile(src) as zf:
-            infos = zf.infolist()
-            if len(infos) > MAX_ARCHIVE_ENTRIES or sum(i.file_size for i in infos) > MAX_ARCHIVE_BYTES:
-                raise ValueError("ARCHIVE_TOO_LARGE")
-            plan = _zip_plan(infos, dest)
-            # A new destination is staged beside it (published by one directory rename); an existing empty
-            # destination gets the staging folder inside it (its parent may lie outside the owner's scope).
-            staging = _make_staging(dest if existed else dest.parent)
-            try:
-                for i, (info, parts) in enumerate(plan):
-                    if i % 200 == 0:
-                        checkpoint()
-                    _zip_write(zf, info, parts, staging)
-                checkpoint()
-                if existed:
-                    _publish_entries(staging, dest)
-                else:
-                    rename_new(staging, dest)
-            except BaseException:
-                _discard_staging(staging)
-                raise
-        return {"destination": str(dest), "entries": len(infos)}
+        with write_reservation(dest):  # PM-S1-08-R4: staging (beside or inside dest) and publication
+            existed = os.path.lexists(dest)
+            if existed and (is_link(dest) or not dest.is_dir()):
+                raise ValueError("DESTINATION_EXISTS")
+            if existed and any(dest.iterdir()):
+                raise ValueError("DESTINATION_NOT_EMPTY")
+            with zipfile.ZipFile(src) as zf:
+                infos = zf.infolist()
+                if len(infos) > MAX_ARCHIVE_ENTRIES or sum(i.file_size for i in infos) > MAX_ARCHIVE_BYTES:
+                    raise ValueError("ARCHIVE_TOO_LARGE")
+                plan = _zip_plan(infos, dest)
+                # A new destination is staged beside it (published by one directory rename); an existing empty
+                # destination gets the staging folder inside it (its parent may lie outside the owner's scope).
+                staging = _make_staging(dest if existed else dest.parent)
+                try:
+                    for i, (info, parts) in enumerate(plan):
+                        if i % 200 == 0:
+                            checkpoint()
+                        _zip_write(zf, info, parts, staging)
+                    checkpoint()
+                    if existed:
+                        _publish_entries(staging, dest)
+                    else:
+                        rename_new(staging, dest)
+                except BaseException:
+                    _discard_staging(staging)
+                    raise
+            return {"destination": str(dest), "entries": len(infos)}
 
 
 def _zip_plan(infos: list[zipfile.ZipInfo], final_root: Path) -> list[tuple[zipfile.ZipInfo, tuple[str, ...]]]:
@@ -522,11 +530,13 @@ def fs_delete(path: str, approval_id: str | None = None) -> dict[str, Any]:
         refusal = _recycle_available(p)
         if refusal:  # never a permanent delete
             raise ValueError(refusal)
-        _pre_publish(p)
-        _recycle(p)
-        if p.exists():
-            return {"status": "FAILED", "path": str(p), "code": "RECYCLE_DID_NOT_REMOVE_PATH", "exists_after": True}
-        return {"path": str(p), "deleted_to": "recycle_bin", "exists_after": False}
+        with write_reservation(p):  # PM-S1-08-R4: held through the actual removal
+            _pre_publish(p)
+            _recycle(p)
+            if p.exists():
+                return {"status": "FAILED", "path": str(p), "code": "RECYCLE_DID_NOT_REMOVE_PATH",
+                        "exists_after": True}
+            return {"path": str(p), "deleted_to": "recycle_bin", "exists_after": False}
 
 
 # ---------------------------------------------------------------- binary transfer (reused)
@@ -552,13 +562,45 @@ def binary_upload_status(upload_id: str) -> dict[str, Any]:
 @gated({"filesystem"})
 def binary_upload_finish(upload_id: str) -> dict[str, Any]:
     """Verify the SHA-256 and publish the uploaded file. The destination is checked again against the
-    owner's current scope (it may have been narrowed since begin); publication never overwrites."""
+    owner's current scope (it may have been narrowed since begin); publication never overwrites.
+    PM-S1-06-R4: the legacy finish (long copy + hash) writes a PRIVATE temp name beside the destination; the
+    verified temp is then published with ``publish_new`` (checkpoint + scope + busy re-check under the write
+    reservation), so the final rename always follows a fresh extension check."""
     dest = bt.binary_upload_status(upload_id)["path"]
-    fs_path(dest, write=True)
+    final = fs_path(dest, write=True)
     if is_link(dest):
         raise ValueError("DESTINATION_IS_LINK")
+    if os.path.lexists(final):
+        raise FileExistsError("TARGET_EXISTS_NO_OVERWRITE")
     checkpoint()
-    return bt.binary_upload_finish(upload_id)
+    # The legacy finish takes the destination from the upload metadata and allows only listed extensions, so
+    # the temp name keeps the real extension last: ``.<stem>.<hex>.pdc-bin<ext>``.
+    tmp = final.with_name(f".{final.stem}.{secrets.token_hex(6)}.pdc-bin{final.suffix}")
+    fs_path(str(tmp), write=True)
+    meta, _part = bt._paths(upload_id)
+    with bt._LOCK:  # same lock the legacy finish takes: the metadata swap cannot interleave with a chunk/abort
+        data = bt._load_meta(meta)
+        if data.get("published") or data["dest"] != dest:
+            raise ValueError("UPLOAD_STATE_CHANGED")
+        bt.atomic_write_json(meta, {**data, "dest": str(tmp)})
+        try:
+            res = bt.binary_upload_finish(upload_id)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            with contextlib.suppress(OSError, ValueError):  # keep the upload resumable towards the real name
+                if meta.is_file():
+                    bt.atomic_write_json(meta, {**bt._load_meta(meta), "dest": dest})
+            raise
+        if meta.is_file():  # legacy cleanup failed: never leave metadata that points at the temp name
+            bt._cleanup(meta, _part)
+    try:
+        publish_new(tmp, final)  # re-checks checkpoint/scope/busy under the write reservation; unlinks tmp
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    return {**res, "path": str(final)}
 
 
 @gated({"filesystem"})

@@ -800,7 +800,9 @@ def test_r4_4_send_race_with_close_is_refused(owner_store, workdir, monkeypatch)
 
 # ---- R4.5 a background job whose exit code was lost is UNKNOWN, never OK
 def _managed(state: str, exit_code):
-    return SimpleNamespace(meta={"id": "job-" + uuid.uuid4().hex[:8], "state": state, "exit_code": exit_code})
+    # PM-S1-17-R4: _tree_problem validates the record schema first, so the fake carries a complete (dead) identity
+    return SimpleNamespace(meta={"id": "prc-" + uuid.uuid4().hex[:12], "state": state, "exit_code": exit_code,
+                                 "pid": 999950, "created": 5, "job_name": None, "orphans": []})
 
 
 def test_r4_5_exited_unknown_is_unknown():

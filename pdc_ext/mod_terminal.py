@@ -6,6 +6,7 @@ adds module classification, the unmediated-path rule and interactive sessions.
 from __future__ import annotations
 
 import contextlib
+import os
 import subprocess
 import threading
 import time
@@ -108,7 +109,81 @@ def _stop_verified(managed: Any, reason: str) -> dict[str, Any]:
         return res
     if managed.meta.get("state") not in TERMINAL:
         return {**res, "status": "STOP_INCOMPLETE", "stop_incomplete": "STILL_RUNNING"}
+    # PM-S1-18-R4: stop_managed on a terminal record may leave the original root (or recorded orphans) alive.
+    # Terminate them by verified identity, then verify the re-read record again; only a clean tree is a success.
+    if _tree_problem(managed.meta) is not None:
+        _terminate_recorded(managed.meta)
+    problem = _tree_problem(_reread_meta(managed))
+    if problem is not None:
+        return {**res, "status": "STOP_INCOMPLETE", "stop_incomplete": problem}
     return {**res, "status": "ALREADY_EXITED" if res.get("already_ended") else "STOPPED"}
+
+
+def _reread_meta(managed: Any) -> dict[str, Any]:
+    """The durable metadata of a managed record (falls back to the in-memory one when the file is unreadable)."""
+    from dc_v2.winops.common import read_json, state_subdir
+
+    try:
+        data = read_json(state_subdir("procs") / str(managed.meta.get("id")) / "meta.json", None)
+    except Exception:
+        return managed.meta
+    return data if isinstance(data, dict) else managed.meta
+
+
+def _terminate_recorded(meta: dict[str, Any]) -> None:
+    """Terminate the recorded root and orphans, each only if (pid, creation time) still match; the root also
+    only if its image path (when readable) is the recorded executable. Waits briefly for the exits."""
+    import os
+
+    targets: list[tuple[Any, Any, bool]] = []
+    for item in meta.get("orphans") or []:
+        if isinstance(item, dict):
+            targets.append((item.get("pid"), item.get("created"), False))
+    targets.append((meta.get("pid"), meta.get("created"), True))  # root last: orphans first
+    for pid, created, is_root in targets:
+        if not isinstance(pid, int) or not isinstance(created, int) or isinstance(pid, bool):
+            continue
+        try:
+            if not procs.is_alive(pid, created):
+                continue
+            if is_root and meta.get("exe"):
+                image = procs.image_path(pid)
+                if image and os.path.normcase(os.path.abspath(image)) != os.path.normcase(os.path.abspath(str(meta["exe"]))):
+                    continue  # identity doubt: fail closed, leave it to the final verification
+            procs.terminate_exact(pid, created)
+        except Exception:
+            continue
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if not any(isinstance(p, int) and isinstance(c, int) and procs.is_alive(p, c) for p, c, _ in targets):
+            break
+        time.sleep(0.05)
+
+
+def _record_problem(meta: Any) -> str | None:
+    """PM-S1-17-R4: the required schema of a process record (what process_tools writes); names only, no values."""
+    def ident(pid: Any, created: Any) -> bool:
+        return all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in (pid, created))
+
+    if not isinstance(meta, dict):
+        return "NOT_A_RECORD"
+    if not isinstance(meta.get("id"), str) or not meta.get("id") or not isinstance(meta.get("state"), str):
+        return "MISSING_KEYS:id/state"
+    pid, created = meta.get("pid"), meta.get("created")
+    if pid is None and created is None:
+        if meta["state"] in TERMINAL and meta["state"] != "failed_to_start":
+            return "IDENTITY_MISSING:pid/created"
+    elif not ident(pid, created):
+        return "IDENTITY_INVALID:pid/created"
+    elif "job_name" not in meta and not meta.get("job_clean"):
+        return "MISSING_KEYS:job_name"
+    elif meta.get("job_name") is not None and not isinstance(meta.get("job_name"), str):
+        return "IDENTITY_INVALID:job_name"
+    orphans = meta.get("orphans", [])
+    if not isinstance(orphans, list) or not all(isinstance(o, dict) and ident(o.get("pid"), o.get("created"))
+                                                for o in orphans):
+        return "IDENTITY_INVALID:orphans"
+    return None
 
 
 def _cwd(raw: str) -> str:
@@ -188,6 +263,9 @@ def _tree_problem(meta: dict[str, Any]) -> str | None:
     the named Job (members; unreachable without a clean marker counts as unverifiable)."""
     from dc_v2.winops import process_tools as pt
 
+    bad = _record_problem(meta)
+    if bad:
+        return f"RECORD_INVALID:{bad}"
     if meta.get("stop_incomplete"):
         return f"STOP_INCOMPLETE:{meta.get('stop_incomplete')}"
     pid, created = meta.get("pid"), meta.get("created")
@@ -423,21 +501,24 @@ def reconcile_orphans() -> dict[str, Any]:
     except Exception as exc:
         GATE._audit_safe("reconcile", "FAILED", error=f"{type(exc).__name__}: {exc}"[:300])
         return {"stopped": stopped, "failed": [{"error": f"{type(exc).__name__}: {exc}"[:300]}]}
+    verified_ids: set[Any] = set()  # PM-S1-17-R4: skipped by the store walk only after a clean re-verification
     for managed in survivors:
         pid_id = managed.meta.get("id")
         try:
             res = _stop_verified(managed, "pdc_ext_restart_authorization_unverifiable")
+            ok = res.get("status") in ("STOPPED", "ALREADY_EXITED") and _tree_problem(_reread_meta(managed)) is None
             row = {"id": pid_id, "pid": managed.meta.get("pid"), "state": managed.meta.get("state"),
-                   "status": res.get("status")}
-            (stopped if res.get("status") in ("STOPPED", "ALREADY_EXITED") else failed).append(row)
+                   "status": res.get("status") if ok else "STOP_INCOMPLETE"}
+            if ok:
+                verified_ids.add(pid_id)
+            (stopped if ok else failed).append(row)
         except Exception as exc:
             failed.append({"id": pid_id, "error": f"{type(exc).__name__}: {exc}"[:300]})
     # PM-S1-17-R3: inventory EVERY record of the managed store, not only the re-adopted running ones: a root
     # that exited before the restart (exited_unknown) may have left surviving Job members, and a corrupt
     # record cannot be proven clean. Anything unverifiable is reported in ``failed`` (startup is refused).
-    done_ids = {m.meta.get("id") for m in survivors}
     try:
-        _reconcile_store(done_ids, stopped, failed)
+        _reconcile_store(verified_ids, stopped, failed)
     except Exception as exc:
         failed.append({"error": f"INVENTORY_FAILED:{type(exc).__name__}: {exc}"[:300]})
     GATE._audit_safe("reconcile", "FAILED" if failed else "OK", stopped=stopped, failed=failed)
@@ -454,17 +535,26 @@ def _reconcile_store(skip_ids: set[Any], stopped: list[dict[str, Any]], failed: 
         if not directory.is_dir() or not valid_id(directory.name) or directory.name in skip_ids:
             continue
         meta_file = directory / "meta.json"
+        record = f"{directory.name}/{meta_file.name}"
         try:
+            if not os.path.lexists(meta_file):
+                # ABSENT metadata: only an entirely empty directory is provably "nothing was ever recorded"
+                if any(directory.iterdir()):
+                    failed.append({"record": record, "status": "UNVERIFIABLE", "error": "METADATA_ABSENT_WITH_FILES"})
+                continue
+            if not meta_file.is_file():
+                failed.append({"record": record, "status": "UNVERIFIABLE", "error": "NOT_A_FILE"})
+                continue
             meta = read_json(meta_file, None)
         except (PolicyError, OSError) as exc:
-            failed.append({"record": f"{directory.name}/{meta_file.name}", "status": "UNVERIFIABLE",
-                           "error": type(exc).__name__})
+            failed.append({"record": record, "status": "UNVERIFIABLE", "error": type(exc).__name__})
             continue
-        if meta is None:
-            continue  # no metadata was ever written: nothing was recorded that could be terminated
-        if not isinstance(meta, dict):
-            failed.append({"record": f"{directory.name}/{meta_file.name}", "status": "UNVERIFIABLE",
-                           "error": "NOT_A_RECORD"})
+        # INVALID existing metadata (JSON null, non-dict, missing/invalid identity keys) is never skipped
+        bad = _record_problem(meta)
+        if bad is None and meta.get("id") != directory.name:
+            bad = "ID_MISMATCH"
+        if bad is not None:
+            failed.append({"record": record, "status": "UNVERIFIABLE", "error": "INVALID_RECORD:" + bad})
             continue
         try:
             problem = _tree_problem(meta) if meta.get("state") in TERMINAL else "NOT_TERMINAL:" + str(meta.get("state"))

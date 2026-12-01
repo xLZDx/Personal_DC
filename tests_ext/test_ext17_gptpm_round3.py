@@ -191,8 +191,8 @@ def test_r3_25_foreign_append_with_broken_link_refused(private_audit):
 
 # ======================================================================== 18-R3 background op: tree must be gone
 def _meta(**kw) -> dict:
-    base = {"id": "prc-" + uuid.uuid4().hex[:12], "state": "exited", "exit_code": 0, "pid": 0, "created": 0,
-            "orphans": []}
+    base = {"id": "prc-" + uuid.uuid4().hex[:12], "state": "exited", "exit_code": 0, "pid": 999950, "created": 5,
+            "job_name": None, "orphans": []}  # PM-S1-17-R4: a full record (dead identity, no Job)
     base.update(kw)
     return base
 

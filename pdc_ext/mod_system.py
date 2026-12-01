@@ -43,8 +43,13 @@ def process_inspect(pid: int) -> dict[str, Any]:
 # empty result, any other failure makes the whole inventory unavailable.
 _INVENTORY_PS = r"""
 $ErrorActionPreference = 'Stop'
-$p = @(Get-CimInstance Win32_Process -ErrorAction Stop |
-  Select-Object ProcessId, ParentProcessId, Name, ExecutablePath, CommandLine)
+$p = @(Get-CimInstance Win32_Process -ErrorAction Stop | ForEach-Object {
+  $c = $_.CommandLine
+  [pscustomobject]@{
+    ProcessId = $_.ProcessId; ParentProcessId = $_.ParentProcessId; Name = $_.Name; ExecutablePath = $_.ExecutablePath
+    CommandLine = $(if ($c) { $c.Substring(0, [Math]::Min(200, $c.Length)) } else { $null })
+    CmdMark = [bool]($c -and ($c -match %MARKERS%))
+  } })
 $lok = $false; $lerr = ''; $l = @()
 try {
   $l = @(Get-NetTCPConnection -State Listen -ErrorAction Stop |
@@ -70,7 +75,9 @@ def protected_pids() -> set[int]:
     contains ``personal_dc.server``; a python image whose command line is unreadable counts as one). Raises
     ValueError("PROTECTED_INVENTORY_UNAVAILABLE") when it cannot be built completely: the listener enumeration
     failed (``listeners_ok`` not true), a row is malformed, or an ancestor walk does not terminate."""
-    script = _INVENTORY_PS.replace("%PORTS%", f"{int(PRODUCTION_PORT)},{int(DEFAULT_PORT)}")
+    markers = "'" + "|".join(m.replace(".", r"\.") for m in PROTECTED_CMDLINE_MARKERS) + "'"
+    script = (_INVENTORY_PS.replace("%PORTS%", f"{int(PRODUCTION_PORT)},{int(DEFAULT_PORT)}")
+              .replace("%MARKERS%", markers))
     try:
         inv = ps_json(script, timeout=60) or {}
         if not isinstance(inv, dict) or inv.get("listeners_ok") is not True:
@@ -98,6 +105,7 @@ def protected_pids() -> set[int]:
             raw_cmd = row.get("CommandLine")
             cmd = str(raw_cmd or "").casefold()
             if (any(m in image or m in name for m in PROTECTED_IMAGE_MARKERS)
+                    or row.get("CmdMark") is True
                     or any(m in cmd for m in PROTECTED_CMDLINE_MARKERS)
                     or (name in SUPERVISOR_HOST_IMAGES and not cmd.strip())):
                 seeds.add(pid)
@@ -164,22 +172,63 @@ def process_kill(pid: int, approval_id: str | None = None) -> dict[str, Any]:
     terminated: list[int] = []
     gone_or_reused: list[int] = []
 
-    def _kill(tpid: int, tcreated: int, timage: str) -> None:
+    outcomes: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+
+    def _kill(tpid: int, tcreated: int, timage: str) -> str:
         now_image = procs.image_path(tpid) or ""
-        if now_image.casefold() != timage.casefold() or not procs.terminate_exact(tpid, tcreated):
-            gone_or_reused.append(tpid)  # terminate_exact re-checks the creation time on its own handle
-        else:
+        image_ok = now_image.casefold() == timage.casefold()
+        if image_ok and procs.terminate_exact(tpid, tcreated):
+            outcome = "terminated"
             terminated.append(tpid)
+        else:
+            # PM-S1-27-R4: False from terminate_exact means gone, reused, denied or failed; classify it by a
+            # verified probe instead of assuming the process is gone. Only exited/identity_changed are safe.
+            outcome = _probe_outcome(tpid, tcreated)
+            if outcome in ("exited", "identity_changed"):
+                gone_or_reused.append(tpid)
+            else:
+                failed.append({"pid": tpid, "image": timage, "outcome": outcome})
+        outcomes.append({"pid": tpid, "outcome": outcome})
+        return outcome
 
     for tpid, tcreated, timage in reversed(targets):
         _kill(tpid, tcreated, timage)
     # Anything alive under the root that was not in the verified set is reported, never killed.
     unverified = [{"pid": d, "image": procs.image_path(d) or ""}
                   for d, _ in procs.descendants(pid, created) if d not in verified]
-    _kill(pid, created, image)
+    root_outcome = _kill(pid, created, image)
+    ok = not failed and not unverified and root_outcome in ("terminated", "exited", "identity_changed")
     return {"pid": pid, "created": created, "image": image, "terminated": terminated,
             "gone_or_reused": gone_or_reused, "unverified_descendants": unverified,
-            "status": "PARTIAL" if unverified else "OK"}
+            "outcomes": outcomes, "failed_targets": failed, "root_outcome": root_outcome,
+            "status": "OK" if ok else "PARTIAL"}
+
+
+def _probe_outcome(pid: int, created: int) -> str:
+    """Verified classification of a target after a failed terminate_exact: exited | identity_changed |
+    termination_failed (alive, same identity) | access_denied (cannot verify; treated as alive)."""
+    import ctypes
+    from ctypes import wintypes
+    k = procs.k32()
+    handle = k.OpenProcess(procs.PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        err = ctypes.get_last_error()
+        if err == 87:  # ERROR_INVALID_PARAMETER: no such process
+            return "exited"
+        return "access_denied"  # ERROR_ACCESS_DENIED or anything else: unverified, never "gone"
+    try:
+        c, e, kt, ut = procs._FILETIME(), procs._FILETIME(), procs._FILETIME(), procs._FILETIME()
+        if not k.GetProcessTimes(handle, c, e, kt, ut):
+            return "access_denied"
+        if c.value() != created:
+            return "identity_changed"
+        code = wintypes.DWORD(0)
+        if not k.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return "access_denied"
+        return "termination_failed" if code.value == procs.STILL_ACTIVE else "exited"
+    finally:
+        k.CloseHandle(handle)
 
 
 @gated({"system"})

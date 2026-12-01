@@ -79,6 +79,11 @@ _CLASSIFYING: contextvars.ContextVar["frozenset[str] | None"] = contextvars.Cont
 _CLASSIFY_EXTRA: contextvars.ContextVar["set[str] | None"] = contextvars.ContextVar("pdc_ext_classify_extra",
                                                                                    default=None)
 
+# PM-S1-14-R4: (seq, epoch, scopes digest) captured before the classifier runs; an inspection started by that
+# classifier is bound to the epoch and the owner scopes it was classified under.
+_CLASSIFY_GEN: contextvars.ContextVar["tuple[int, int, str] | None"] = contextvars.ContextVar(
+    "pdc_ext_classify_gen", default=None)
+
 
 def inspect_modules(*modules: str) -> None:
     """Declare (inside a classifier) modules an inspection subprocess depends on beyond the tool's static set."""
@@ -284,6 +289,8 @@ class Inspection:
     attempts: int = 0
     confirmed: bool = False
     busy: bool = False  # a termination attempt is in flight (a hung one is never started twice)
+    epoch: int | None = None  # PM-S1-14-R4: control epoch the classification ran under
+    digest: str | None = None  # PM-S1-14-R4: owner scopes digest the classification ran under
     _event: threading.Event = field(default_factory=threading.Event)
 
     @property
@@ -576,7 +583,10 @@ class Gate:
             if insp.modules is not None:
                 s, refusal = self._read_state()
                 if refusal is None:
-                    refusal = self._evaluate(s, insp.modules, "routine")
+                    gen = _CLASSIFY_GEN.get()  # fall back to the current state when no classify context
+                    insp.epoch = gen[1] if gen else s["epoch"]
+                    insp.digest = gen[2] if gen else scopes_digest(s.get("scopes"))
+                    refusal = self._evaluate(s, insp.modules, "routine") or self.inspection_scope_refusal(insp, s)
         kind = "inspection" if insp.modules is not None else "unbound"
         if insp.modules is None:  # a cleanup run inside a cancel callback: a stop action is never blocked
             self._audit_safe("inspection", "START", id=insp.id, kind=kind, argv0=argv0, modules=None)
@@ -592,6 +602,26 @@ class Gate:
         if refusal is not None:
             self.cancel_inspection(insp, refusal["code"])
         return insp
+
+    @staticmethod
+    def inspection_scope_refusal(insp: Inspection, s: dict[str, Any]) -> dict[str, Any] | None:
+        """PM-S1-14-R4: a bound inspection dies when the epoch or the owner scopes changed since its
+        classification (unrelated seq bumps do not cancel it)."""
+        if insp.epoch is not None and s["epoch"] != insp.epoch:
+            return {"code": "SCOPE_CHANGED"}
+        if insp.digest is not None and scopes_digest(s.get("scopes")) != insp.digest:
+            return {"code": "SCOPE_CHANGED"}
+        return None
+
+    def inspection_still_valid(self, insp: Inspection) -> str | None:
+        """Re-read the state now; return the refusal code when a bound inspection may no longer run."""
+        if insp.modules is None:
+            return None
+        with self.lock:
+            s, refusal = self._read_state()
+            if refusal is None:
+                refusal = self._evaluate(s, insp.modules, "routine") or self.inspection_scope_refusal(insp, s)
+        return refusal["code"] if refusal else None
 
     def cancel_inspection(self, insp: Inspection, reason: str) -> bool:
         """Set the inspection's latch and terminate its process tree (one verified attempt)."""
@@ -666,7 +696,8 @@ class Gate:
                         if insp.attempts < CANCEL_MAX_ATTEMPTS:
                             to_kill_insp.append((insp, insp.reason))
                         continue
-                    code = refusal or self._evaluate(s, insp.modules, "routine")
+                    code = refusal or self._evaluate(s, insp.modules, "routine") \
+                        or self.inspection_scope_refusal(insp, s)
                     if code:
                         to_kill_insp.append((insp, code["code"]))
             for op in list(self.ops.values()):
@@ -864,6 +895,7 @@ def gated(modules: set[str] | frozenset[str], risk: str = "routine", *, grant: s
                 if classify is not None:
                     token = _CLASSIFYING.set(static)
                     extra_token = _CLASSIFY_EXTRA.set(set())
+                    gen_token = _CLASSIFY_GEN.set((s["seq"], s["epoch"], scopes_digest(s.get("scopes"))))
                     try:
                         extra, eff_risk = classify(params)
                     except Exception as exc:
@@ -872,6 +904,7 @@ def gated(modules: set[str] | frozenset[str], risk: str = "routine", *, grant: s
                         GATE._audit_safe("refuse", code, tool=tool, modules=sorted(modules), stage="classify")
                         return {"status": "REFUSED", "code": code}
                     finally:
+                        _CLASSIFY_GEN.reset(gen_token)
                         _CLASSIFY_EXTRA.reset(extra_token)
                         _CLASSIFYING.reset(token)
                 admitted = GATE.admit(tool, set(modules) | set(extra), eff_risk, params,

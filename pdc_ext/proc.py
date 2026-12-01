@@ -109,6 +109,12 @@ def run(argv: list[str], *, timeout: float = 60, cwd: str | None = None, env: di
             if insp.cancelled:  # the state already refuses the classifying tool's modules: never resumed
                 insp_status = "CANCELLED"
                 raise Cancelled(f"INSPECTION_CANCELLED:{insp.reason}")
+            # PM-S1-14-R4: re-read the state right before resuming; a changed scope/epoch/module never resumes.
+            stale = GATE.inspection_still_valid(insp)
+            if stale is not None:
+                GATE.cancel_inspection(insp, "SCOPE_CHANGED" if stale == "SCOPE_CHANGED" else stale)
+                insp_status = "CANCELLED"
+                raise Cancelled(f"INSPECTION_CANCELLED:{insp.reason}")
         procs.resume_process(int(proc._handle))
         if stdin_bytes is not None and proc.stdin:
             try:

@@ -59,8 +59,12 @@ def _tool_roots() -> list[str]:
     return [*TOOL_DIRS, FLUTTER_ROOT, ANDROID_SDK]
 
 
-# PM-S1-08-R3: roots of projects that run an execution right now; writes inside them are refused.
-_BUSY: dict[str, list[int]] = {}  # normalized realpath -> [owner thread id, re-entry depth]
+# PM-S1-08-R4: ONE reservation mechanism (one Condition). Lock order: NAMESPACE_LOCK first, then a reservation;
+# every wait on the Condition is bounded (PROJECT_BUSY), so no ordering can block forever.
+#   _BUSY    : active executions, normalized realpath root -> [owner thread id, re-entry depth]
+#   _WRITERS : active writers, [owner thread id, normalized realpath path, re-entry depth]
+_BUSY: dict[str, list[int]] = {}
+_WRITERS: list[list[Any]] = []
 _BUSY_CV = threading.Condition()
 
 
@@ -68,21 +72,28 @@ def _busy_norm(p: Path | str) -> str:
     return os.path.normcase(os.path.realpath(os.fspath(p))).rstrip(chr(92) + "/")
 
 
+def _overlap(a: str, b: str) -> bool:
+    """Equal, ancestor or descendant."""
+    return a == b or a.startswith(b + os.sep) or b.startswith(a + os.sep)
+
+
 @contextlib.contextmanager
 def exec_guard(project: Path | str, *, timeout: float = 5.0):
-    """Mark ``project`` busy for the duration of an execution. Re-entrant for the same thread; another thread
-    waits at most ``timeout`` seconds, then PROJECT_BUSY. While active, :func:`fs_path` (write) and every
-    publication helper refuse destinations inside the project (PROJECT_BUSY)."""
+    """Mark ``project`` busy for the duration of an execution. Re-entrant for the same thread. Before it
+    registers it waits (at most ``timeout`` seconds, then PROJECT_BUSY) until no OTHER execution overlaps
+    (equal, parent or child project) and no writer holds a reservation overlapping the project; once registered,
+    new writers wait/are refused, so none can start after the caller's manifest verification."""
     key, me = _busy_norm(project), threading.get_ident()
     deadline = time.monotonic() + timeout
     with _BUSY_CV:
         while True:
             ent = _BUSY.get(key)
-            if ent is None:
-                _BUSY[key] = [me, 1]
-                break
-            if ent[0] == me:
+            if ent is not None and ent[0] == me:
                 ent[1] += 1
+                break
+            if (not any(o[0] != me and _overlap(k, key) for k, o in _BUSY.items())
+                    and not any(_overlap(w[1], key) for w in _WRITERS)):
+                _BUSY[key] = [me, 1]
                 break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -96,18 +107,55 @@ def exec_guard(project: Path | str, *, timeout: float = 5.0):
             ent[1] -= 1
             if ent[1] <= 0:
                 del _BUSY[key]
-                _BUSY_CV.notify_all()
+            _BUSY_CV.notify_all()
+
+
+@contextlib.contextmanager
+def write_reservation(*paths: Path | str, timeout: float = 5.0):
+    """Hold a write reservation on ``paths`` from before the pre-publication checks through the ACTUAL mutation
+    (final link/rename/replace/delete/move). Waits (bounded, then PROJECT_BUSY) until no active execution root
+    overlaps any path; while held, :func:`exec_guard` cannot register over them. Re-entrant per thread."""
+    me = threading.get_ident()
+    keys = list(dict.fromkeys(_busy_norm(p) for p in paths))
+    deadline = time.monotonic() + timeout
+    mine: list[list[Any]] = []
+    with _BUSY_CV:
+        while True:
+            held = {w[1] for w in _WRITERS if w[0] == me}
+            if not any(_overlap(k, r) for k in keys if k not in held for r in _BUSY):
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise PermissionError("PROJECT_BUSY")
+            _BUSY_CV.wait(remaining)
+        for k in keys:
+            ent = next((w for w in _WRITERS if w[0] == me and w[1] == k), None)
+            if ent is None:
+                ent = [me, k, 0]
+                _WRITERS.append(ent)
+            ent[2] += 1
+            mine.append(ent)
+    try:
+        yield
+    finally:
+        with _BUSY_CV:
+            for ent in mine:
+                ent[2] -= 1
+                if ent[2] <= 0 and ent in _WRITERS:
+                    _WRITERS.remove(ent)
+            _BUSY_CV.notify_all()
 
 
 def _busy_check(path: Path | str) -> None:
-    """Refuse (PROJECT_BUSY) a path inside a busy project root, or an ancestor of one (move/delete of it)."""
+    """Early refusal (PROJECT_BUSY) of a path inside a busy project root, or an ancestor of one. Only the fast
+    path: the authoritative exclusion is :func:`write_reservation`."""
     with _BUSY_CV:
         roots = list(_BUSY)
     if not roots:
         return
     p = _busy_norm(path)
     for r in roots:
-        if p == r or p.startswith(r + os.sep) or r.startswith(p + os.sep):
+        if _overlap(p, r):
             raise PermissionError("PROJECT_BUSY")
 
 
@@ -238,15 +286,16 @@ def _pre_publish(*paths: Path | str) -> None:
 def rename_new(src: Path | str, dest: Path | str, *, recheck: bool = True) -> None:
     """No-replace rename (file or directory): Windows ``os.rename`` is MoveFileEx without
     MOVEFILE_REPLACE_EXISTING and fails when ``dest`` exists -> ``DESTINATION_EXISTS``. Refused on other
-    platforms, where ``os.rename`` silently replaces (fail closed)."""
+    platforms, where ``os.rename`` silently replaces (fail closed). The reservation covers check -> rename."""
     if os.name != "nt":
         raise OSError("NO_REPLACE_RENAME_UNAVAILABLE")
-    if recheck:
-        _pre_publish(dest)
-    try:
-        os.rename(src, dest)
-    except FileExistsError:
-        raise ValueError("DESTINATION_EXISTS") from None
+    with write_reservation(dest):
+        if recheck:
+            _pre_publish(dest)
+        try:
+            os.rename(src, dest)
+        except FileExistsError:
+            raise ValueError("DESTINATION_EXISTS") from None
 
 
 def publish_new(tmp: Path, dest: Path) -> None:
@@ -254,13 +303,14 @@ def publish_new(tmp: Path, dest: Path) -> None:
     overwrite). ``os.link`` fails if the name exists; without hard links (PM-S1-10-R2) a no-replace rename
     publishes it, which also fails if the name exists. ``tmp`` is gone afterwards in every outcome."""
     try:
-        _pre_publish(dest)
-        try:
-            os.link(tmp, dest)
-        except FileExistsError:
-            raise ValueError("DESTINATION_EXISTS") from None
-        except OSError:
-            rename_new(tmp, dest, recheck=False)
+        with write_reservation(dest):
+            _pre_publish(dest)
+            try:
+                os.link(tmp, dest)
+            except FileExistsError:
+                raise ValueError("DESTINATION_EXISTS") from None
+            except OSError:
+                rename_new(tmp, dest, recheck=False)
     finally:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
@@ -270,8 +320,9 @@ def publish(tmp: Path, dest: Path, *, replace: bool) -> None:
     """``replace=True`` only on the approved destructive path (atomic replacement); otherwise no overwrite."""
     if replace:
         try:
-            _pre_publish(dest)
-            os.replace(tmp, dest)
+            with write_reservation(dest):
+                _pre_publish(dest)
+                os.replace(tmp, dest)
         except BaseException:  # PM-S1-06-R3: scope/state/busy refusals (not only OSError) must not leave the temp file
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
@@ -281,16 +332,17 @@ def publish(tmp: Path, dest: Path, *, replace: bool) -> None:
 
 
 def write_bytes_new(dest: Path, data: bytes, *, replace: bool = False) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp, fh = temp_beside(dest)
-    try:
-        with fh:
-            fh.write(data)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
-    publish(tmp, dest, replace=replace)
+    with write_reservation(dest):  # covers the parent creation, the temp file and the publication
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp, fh = temp_beside(dest)
+        try:
+            with fh:
+                fh.write(data)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+        publish(tmp, dest, replace=replace)
 
 
 def _is_plain_file(st: os.stat_result) -> bool:
@@ -326,25 +378,26 @@ def copy_file_new(src: Path, dest: Path, *, replace: bool = False, checkpoint: A
     """Copy ``src`` to ``dest`` via a temp file in the destination folder; never overwrites unless
     ``replace`` (approved destructive path). With ``src_identity`` the source is opened by
     :func:`open_verified` (same file as validated, else CHANGED_DURING_OPERATION)."""
-    inp = open_verified(src, src_identity) if src_identity is not None else open(src, "rb")
-    try:
-        tmp, fh = temp_beside(dest)
-    except BaseException:
-        inp.close()
-        raise
-    try:
-        with fh, inp:
-            for i, block in enumerate(iter(lambda: inp.read(1 << 20), b"")):
-                if checkpoint is not None and i % 64 == 0:
-                    checkpoint()
-                fh.write(block)
-        with contextlib.suppress(OSError):
-            shutil.copystat(src, tmp)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
-    publish(tmp, dest, replace=replace)
+    with write_reservation(dest):  # temp file and publication under one reservation
+        inp = open_verified(src, src_identity) if src_identity is not None else open(src, "rb")
+        try:
+            tmp, fh = temp_beside(dest)
+        except BaseException:
+            inp.close()
+            raise
+        try:
+            with fh, inp:
+                for i, block in enumerate(iter(lambda: inp.read(1 << 20), b"")):
+                    if checkpoint is not None and i % 64 == 0:
+                        checkpoint()
+                    fh.write(block)
+            with contextlib.suppress(OSError):
+                shutil.copystat(src, tmp)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+        publish(tmp, dest, replace=replace)
 
 
 def unique_name(prefix: str, suffix: str) -> str:
