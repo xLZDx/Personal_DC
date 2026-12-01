@@ -249,3 +249,6 @@ Durable decisions and evidence only. Newest entries at the bottom. Full per-comm
 
 ## 2026-12-01 -- Traceability for EXT-07
 * **Decision:** the code of EXT-07 was committed under other story IDs of sprint S1; a traceability row in docs/v2_2_ext/03_SPRINT_PLAN.md links its commits, tests and live evidence so the ledger records the story against real evidence.
+
+## 2026-12-01 -- Traceability for EXT-08
+* **Decision:** the code of EXT-08 was committed under other story IDs of sprint S1; a traceability row in docs/v2_2_ext/03_SPRINT_PLAN.md links its commits, tests and live evidence so the ledger records the story against real evidence.
