@@ -46,7 +46,7 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Rule for next time:** when several apps/tunnels exist, confirm which one is in use before building anything for the others.
 
 ## 2026-12-01 -- Backup restore check: wrong end-of-line setting and a leftover temp folder
-- **Kind:** SHORTCOMING
-- **Facts:** the first `backup_and_verify.py verify` forced `core.autocrlf=false` for the restore checkout, so 150 files differed only in CRLF/LF, and `shutil.rmtree(ignore_errors=True)` silently left the restore folder because git pack files are read-only on Windows.
-- **Root cause:** I assumed the repository used LF checkouts without reading `git config core.autocrlf` (true, system level), and I hid the delete error. Layer that caught it: author, from the verify report fields.
-- **Rule for next time:** a restore check reproduces the original checkout settings (read them from the source repo) and never swallows cleanup errors; make the check fail on a tampered copy before trusting a PASS.
+- **Kind**: SHORTCOMING
+- **Facts**: the first `backup_and_verify.py verify` forced `core.autocrlf=false` for the restore checkout, so 150 files differed only in CRLF/LF, and `shutil.rmtree(ignore_errors=True)` silently left the restore folder because git pack files are read-only on Windows.
+- **Root cause**: I assumed the repository used LF checkouts without reading `git config core.autocrlf` (true, system level), and I hid the delete error. Layer that caught it: author, from the verify report fields.
+- **Rule next time**: a restore check reproduces the original checkout settings (read them from the source repo) and never swallows cleanup errors; make the check fail on a tampered copy before trusting a PASS.
