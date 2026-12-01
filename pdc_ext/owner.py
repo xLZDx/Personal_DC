@@ -90,8 +90,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"REFUSED: {type(exc).__name__}: {exc}"[:300])
         return 1
     print(json.dumps(out, indent=1))
-    if isinstance(out, dict) and (out.get("audit_error") or out.get("approvals_deny_failed")):
-        return 3  # the change is in effect but its record or the approval denial is incomplete
+    if isinstance(out, dict) and (out.get("audit_error") or out.get("approvals_deny_failed")
+                                  or out.get("last_good_error")):
+        return 3  # the change is in effect but its record, backup copy or approval denial is incomplete
     return 0
 
 

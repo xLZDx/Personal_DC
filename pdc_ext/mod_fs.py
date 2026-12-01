@@ -271,8 +271,8 @@ def _recycle_available(path: Path) -> str | None:
         cap = 0  # no per-volume settings: Windows defaults (recycle on, capacity unknown)
     if cap and _tree_size(path, cap) > cap:
         return "RECYCLE_BIN_UNAVAILABLE:LARGER_THAN_BIN"
-    if not cap and path.is_dir() and _tree_size(path, UNKNOWN_BIN_TREE_CAP) > UNKNOWN_BIN_TREE_CAP:
-        # capacity unknown: a large tree might not fit and would then be deleted permanently
+    if not cap and _tree_size(path, UNKNOWN_BIN_TREE_CAP) > UNKNOWN_BIN_TREE_CAP:
+        # capacity unknown: a large file or tree might not fit and would then be deleted permanently
         return "RECYCLE_BIN_UNAVAILABLE:TREE_TOO_LARGE_FOR_UNKNOWN_BIN"
     return None
 

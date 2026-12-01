@@ -94,6 +94,13 @@ Unmediated actions (scripts, interpreters, sessions) are refused outright while 
   front before an event, the call stops with `FOREGROUND_CHANGED`. Always refused, even with an approval:
   Windows-key chords, `ctrl+shift+esc`, `ctrl+alt+del`, the Control Center, UAC/credential windows, console
   and terminal windows, the Run dialog, Explorer/desktop/taskbar, Start, Search and Task Manager.
+  Listing an app trusts everything that app can do: an app with a File > Open dialog can start a program from
+  that dialog, so list only apps you would let an agent use freely. After granting a desktop approval at the
+  console, the client must bring the approved window to the front (`desktop_window_activate`) before repeating
+  the call, because the console itself is a refused window.
+- Interpreter version checks (`python --version`, `node --version`, `java -version`) are not catalog commands
+  (interpreters have no fixed tool folder) and need an approval; use `dev_toolchain_versions` instead, which
+  reports them without a prompt.
 - Catalog commands (routine, no prompt) count only when the program is a real `.exe` in its own folder
   (System32, Git `cmd`, Android SDK `platform-tools`, Docker `resources\bin`, Flutter `bin`, OpenSSH); a renamed
   script, a copy elsewhere or a program in another tool's folder needs an approval.

@@ -100,11 +100,25 @@ def _run_cancel_callback(op: "Op", cb: Callable[[], None]) -> None:
         except Exception as exc:
             op.cancel_errors.append(f"{type(exc).__name__}: {exc}"[:300])
 
-    t = threading.Thread(target=target, name=f"pdc-ext-cancel-{op.id}", daemon=True)
-    t.start()
+    t = _start_cancel_callback(op, cb, target)
     t.join(CANCEL_CALLBACK_JOIN_S)
     if t.is_alive():
         op.cancel_errors.append(f"CANCEL_CALLBACK_TIMEOUT: still running after {CANCEL_CALLBACK_JOIN_S}s")
+
+
+def _start_cancel_callback(op: "Op", cb: Callable[[], None],
+                           target: Callable[[], None] | None = None) -> threading.Thread:
+    """Start one cancel callback in its own daemon thread; errors are recorded on the op."""
+    if target is None:
+        def target() -> None:
+            try:
+                cb()
+            except Exception as exc:
+                op.cancel_errors.append(f"{type(exc).__name__}: {exc}"[:300])
+
+    t = threading.Thread(target=target, name=f"pdc-ext-cancel-{op.id}", daemon=True)
+    t.start()
+    return t
 
 
 def _done_status(value: Any) -> str | None:
@@ -134,7 +148,7 @@ def _result_status(result: Any) -> str:
         if isinstance(code, int) and not isinstance(code, bool) and code != 0:
             return "FAILED"
         st = result.get("status")
-        if isinstance(st, str) and st.upper() in ("FAILED", "TIMEOUT", "REFUSED", "ERROR"):
+        if isinstance(st, str) and st.upper() in ("FAILED", "TIMEOUT", "REFUSED", "ERROR", "UNKNOWN"):
             return st.upper()
     return "OK"
 
@@ -289,8 +303,12 @@ class Gate:
             if not op.cancellable:
                 op.state = "completing"
             callbacks = list(op._callbacks)
-        for cb in callbacks:
-            _run_cancel_callback(op, cb)
+        threads = [_start_cancel_callback(op, cb) for cb in callbacks]
+        deadline = time.monotonic() + CANCEL_CALLBACK_JOIN_S
+        for t in threads:
+            t.join(max(0.0, deadline - time.monotonic()))
+            if t.is_alive():
+                op.cancel_errors.append(f"CANCEL_CALLBACK_TIMEOUT: still running after {CANCEL_CALLBACK_JOIN_S}s")
         self._audit_safe("cancel", reason, tool=op.tool, op=op.id,
                          callback_errors=list(op.cancel_errors) or None)
 
@@ -338,8 +356,15 @@ class Gate:
             # A broken done_check must not leave a job running unobserved: stop it, then record FAILED.
             self.cancel(op, "DONE_CHECK_FAILED")
             self.finish(op, "FAILED", keep_status=True, error=err)
-        for op, code in to_cancel:
-            self.cancel(op, code)
+        # Cancel all affected operations at the same time: a slow callback of one op must not delay the others
+        # (Emergency Stop has to reach every job within CANCEL_CALLBACK_JOIN_S, not N times that).
+        workers = [threading.Thread(target=self.cancel, args=(op, code), name=f"pdc-ext-sweep-{op.id}",
+                                    daemon=True) for op, code in to_cancel]
+        for w in workers:
+            w.start()
+        deadline = time.monotonic() + CANCEL_CALLBACK_JOIN_S + 0.5
+        for w in workers:
+            w.join(max(0.0, deadline - time.monotonic()))
         return len(to_cancel)
 
     def snapshot(self) -> dict[str, Any]:

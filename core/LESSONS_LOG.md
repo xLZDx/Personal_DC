@@ -86,3 +86,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the round-2 fix trusted any .exe inside "trusted" tool folders, but those folders are inside the default writable file scope, so an agent could plant `git.exe` there; desktop input refused only consoles, the Run dialog and win+r, leaving Task Manager "Run new task" and Start search. Round 3 write-protects the tool folders, ties each command to its folder, and makes desktop input routine only for owner-listed programs.
 - **Root cause**: I checked "where the binary lives" without checking "who can write there", and answered an unmediated capability with a block list. Layer that caught it: security-reviewer fix check (round 3), confirmed by code-reviewer for the desktop path.
 - Rule next time: a trust decision based on a path is only valid when that path is outside every writable scope; for a capability that can launch arbitrary programs, use an owner allowlist or per-call approval, never a block list.
+
+## 2026-12-01 -- A per-callback timeout made Emergency Stop slower than its criterion
+- **Kind**: SHORTCOMING
+- **Facts**: round 3 bounded each cancel callback at 2 s but still ran callbacks and ops one after another; the G5 test then measured 4.06 s from Emergency Stop to the cancelled job (criterion 2 s). Fixed by cancelling all ops in parallel with one shared deadline; two regression runs 250/250.
+- **Root cause**: a fix for "a hung callback stalls the watcher" was written per item instead of per batch, so timeouts added up. Layer that caught it: the existing functional test G5 in a full named-file run.
+- Rule next time: any timeout inside a loop over N items is a budget for the whole loop, not per item; run items in parallel against one deadline when a safety stop depends on them.

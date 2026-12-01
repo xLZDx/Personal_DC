@@ -691,3 +691,125 @@ def test_r12_unknown_capacity_small_tree_allowed(fake_registry, workdir):
     d.mkdir()
     (d / "a.bin").write_bytes(b"x")
     assert mod_fs._recycle_available(d) is None
+
+
+# ================================================================ round 4
+# Expected values come from the round-4 rules 1-5 (codes and statuses named there).
+from types import SimpleNamespace  # noqa: E402
+
+from pdc_ext.gate import _result_status  # noqa: E402
+
+
+# ---- R4.1 a single large FILE is refused when the bin capacity is unknown
+def test_r4_1_unknown_capacity_large_single_file_refused(fake_registry, workdir, monkeypatch):
+    # fake_registry holds no BitBucket key: cap == 0 (capacity unknown)
+    monkeypatch.setattr(mod_fs, "UNKNOWN_BIN_TREE_CAP", 10)
+    f = workdir / "big.bin"
+    f.write_bytes(b"x" * 100)
+    assert mod_fs._recycle_available(f) == "RECYCLE_BIN_UNAVAILABLE:TREE_TOO_LARGE_FOR_UNKNOWN_BIN"
+
+
+def test_r4_1_unknown_capacity_small_single_file_allowed(fake_registry, workdir, monkeypatch):
+    monkeypatch.setattr(mod_fs, "UNKNOWN_BIN_TREE_CAP", 10)
+    f = workdir / "small.bin"
+    f.write_bytes(b"x" * 5)
+    assert mod_fs._recycle_available(f) != "RECYCLE_BIN_UNAVAILABLE:TREE_TOO_LARGE_FOR_UNKNOWN_BIN"
+    assert mod_fs._recycle_available(f) is None
+
+
+# ---- R4.2 owner CLI exit 3 when the last-good backup copy failed
+def test_r4_2_owner_cli_exit_3_on_last_good_error_stubbed(owner_store, monkeypatch, capsys):
+    monkeypatch.setattr(owner_cli, "require_local_owner_console", lambda: None)
+    monkeypatch.setattr(owner_store, "emergency_stop",
+                        lambda *_a, **_k: {"ok": True, "last_good_error": "PermissionError: locked"})
+    assert owner_cli.main(["estop"]) == 3
+    assert "last_good_error" in capsys.readouterr().out
+
+
+def test_r4_2_owner_cli_exit_0_without_last_good_error_stubbed(owner_store, monkeypatch):
+    monkeypatch.setattr(owner_cli, "require_local_owner_console", lambda: None)
+    monkeypatch.setattr(owner_store, "emergency_stop", lambda *_a, **_k: {"ok": True})
+    assert owner_cli.main(["estop"]) == 0
+
+
+def test_r4_2_owner_cli_exit_3_real_last_good_failure(owner_store, monkeypatch, capsys):
+    # real store path: the primary write succeeds, the last-good copy fails (same seam as R6)
+    real = ControlStore._replace_retry
+
+    def replace(src, dst):
+        if Path(dst) == owner_store.last_good:
+            raise PermissionError("last-good locked")
+        return real(src, dst)
+
+    monkeypatch.setattr(owner_store, "_replace_retry", replace)
+    monkeypatch.setattr(owner_cli, "require_local_owner_console", lambda: None)
+    assert owner_cli.main(["module", "docker", "off"]) == 3
+    assert "last_good_error" in capsys.readouterr().out
+
+
+# ---- R4.3 terminal_session_close reports CLOSE_PENDING while the process is alive
+def test_r4_3_close_pending_when_process_still_alive(owner_store, workdir, monkeypatch):
+    s = _session(workdir, "import time; time.sleep(60)")
+    try:
+        monkeypatch.setattr(s.proc, "poll", lambda: None)
+        res = mod_terminal.terminal_session_close(s.id)
+        assert res["status"] == "CLOSE_PENDING", res
+        assert res["exit_code"] is None
+    finally:
+        monkeypatch.undo()
+        s.close()
+
+
+def test_r4_3_close_reports_closed_when_process_ended(owner_store, workdir):
+    s = _session(workdir, "import time; time.sleep(60)")
+    try:
+        res = mod_terminal.terminal_session_close(s.id)
+        assert res["status"] == "CLOSED", res
+        assert s.proc.poll() is not None
+    finally:
+        s.close()
+
+
+# ---- R4.4 send racing with close returns REFUSED/SESSION_CLOSED, not an error
+def test_r4_4_send_race_with_close_is_refused(owner_store, workdir, monkeypatch):
+    s = _session(workdir, "import time; time.sleep(60)")
+    try:
+        assert s.closed is False and not s.done()
+
+        def racing_send(*_a, **_k):
+            raise RuntimeError("SESSION_CLOSED")
+
+        monkeypatch.setattr(s, "send", racing_send)
+        res = mod_terminal.terminal_session_send(s.id, "echo hi")
+        assert isinstance(res, dict), res
+        assert res.get("status") == "REFUSED", res
+        assert res.get("code") == "SESSION_CLOSED", res
+    finally:
+        monkeypatch.undo()
+        s.close()
+
+
+# ---- R4.5 a background job whose exit code was lost is UNKNOWN, never OK
+def _managed(state: str, exit_code):
+    return SimpleNamespace(meta={"id": "job-" + uuid.uuid4().hex[:8], "state": state, "exit_code": exit_code})
+
+
+def test_r4_5_exited_unknown_is_unknown():
+    done, result = mod_terminal._background_done(_managed("exited_unknown", None))
+    assert done is True
+    assert result["status"] == "UNKNOWN", result
+    assert _result_status(result) == "UNKNOWN"
+
+
+def test_r4_5_exited_zero_stays_ok():
+    done, result = mod_terminal._background_done(_managed("exited", 0))
+    assert done is True
+    assert result.get("status") != "UNKNOWN"
+    assert _result_status(result) == "OK"
+
+
+def test_r4_5_timed_out_without_exit_code_is_timeout_not_unknown():
+    done, result = mod_terminal._background_done(_managed("timed_out", None))
+    assert done is True
+    assert result.get("status") != "UNKNOWN"
+    assert _result_status(result) == "TIMEOUT"

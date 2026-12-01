@@ -174,6 +174,8 @@ def _background_done(managed: Any) -> Any:
     result: dict[str, Any] = {"exit_code": managed.meta.get("exit_code"), "timed_out": state == "timed_out"}
     if state in ("failed_to_start", "output_limit"):
         result["status"] = "FAILED"
+    elif result["exit_code"] is None and not result["timed_out"]:
+        result["status"] = "UNKNOWN"  # exit code lost (exited_unknown): never reported as OK
     return True, result
 
 
@@ -348,7 +350,13 @@ def terminal_session_send(session_id: str, text: str, newline: bool = True) -> d
         return {"status": "ENDED", "exit_code": s.proc.returncode}
     if len(text) > 20000:
         raise ValueError("INPUT_TOO_LARGE")
-    if not s.send((text + ("\r\n" if newline else "")).encode("utf-8")):
+    try:
+        sent = s.send((text + ("\r\n" if newline else "")).encode("utf-8"))
+    except RuntimeError as exc:  # closed between the check above and the write
+        if "SESSION_CLOSED" not in str(exc):
+            raise
+        return {"status": "REFUSED", "code": "SESSION_CLOSED", "exit_code": s.proc.returncode}
+    if not sent:
         return {"status": "TIMEOUT", "code": "SESSION_STDIN_BLOCKED", "timed_out": True}
     return {"status": "SENT", "bytes": len(text)}
 
@@ -379,6 +387,8 @@ def terminal_session_close(session_id: str) -> dict[str, Any]:
     """Terminate the session's process tree. Its final output stays readable for 10 minutes."""
     s = _session(session_id)
     s.close()
+    if s.proc.poll() is None:  # the tree did not end within the close timeout
+        return {"status": "CLOSE_PENDING", "exit_code": None}
     return {"status": "CLOSED", "exit_code": s.proc.returncode}
 
 
