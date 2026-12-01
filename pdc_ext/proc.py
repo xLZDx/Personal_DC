@@ -35,7 +35,7 @@ def child_env(extra: dict[str, str] | None = None) -> dict[str, str]:
 
 def which(name: str, extra_dirs: list[str] | None = None) -> str | None:
     for d in extra_dirs or []:
-        for ext in ("", ".exe", ".bat", ".cmd"):
+        for ext in (".exe", ".bat", ".cmd", ""):  # extension-less files are often POSIX scripts
             p = Path(d) / (name + ext)
             if p.is_file():
                 return str(p)

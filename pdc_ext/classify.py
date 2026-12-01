@@ -51,7 +51,11 @@ def classify_argv(argv: list[str]) -> tuple[set[str], str, str]:
         raise ValueError("INVALID_ARGV")
     if any("\x00" in a or len(a) > 8000 for a in argv):
         raise ValueError("INVALID_ARGV")
-    path = resolve(argv[0])
+    bare = _base(argv[0])
+    if not os.path.isabs(argv[0]) and bare in SYS32_NET | SYS32_SYS and (_sys32() / f"{bare}.exe").is_file():
+        path: str | None = str(_sys32() / f"{bare}.exe")  # bare system names never resolve to look-alikes
+    else:
+        path = resolve(argv[0])
     if not path:
         raise ValueError(f"EXECUTABLE_NOT_FOUND:{Path(argv[0]).name}")
     base = _base(path)

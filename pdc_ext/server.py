@@ -112,14 +112,28 @@ def _load_modules() -> None:
                 raise
             continue
         groups.append((mod.TOOLS, getattr(mod, "ANNOTATIONS", {})))
-    read_names = {"command_status", "command_output", "command_history", "terminal_session_read",
-                  "adb_devices", "adb_device_info", "adb_metrics", "adb_logcat", "adb_perf_sample"}
-    destructive = {"adb_uninstall", "adb_shell", "command_execute", "command_start", "terminal_session_start"}
+    read_names = {
+        "command_status", "command_output", "command_history", "terminal_session_read",
+        "adb_devices", "adb_device_info", "adb_metrics", "adb_logcat", "adb_perf_sample",
+        "list_directory", "read_text_file", "fs_stat", "fs_checksum", "fs_search", "binary_upload_status",
+        "binary_download_chunk", "desktop_windows", "desktop_ui_tree", "clipboard_read", "process_list",
+        "process_inspect", "service_list", "service_inspect", "registry_read", "scheduled_tasks_list",
+        "startup_items", "hardware_inventory", "system_diagnostics", "software_inspect", "installer_verify",
+        "deployment_status", "net_diagnostics", "ssh_hosts_list", "dev_toolchain_versions",
+        "project_git_status", "project_git_diff", "project_git_log", "docker_ps", "docker_images",
+        "docker_logs", "docker_compose_ps", "wsl_list", "flutter_doctor", "flutter_devices"}
+    destructive = {"adb_uninstall", "adb_shell", "command_execute", "command_start", "terminal_session_start",
+                   "fs_delete", "fs_move", "fs_copy", "process_kill", "service_start", "service_stop",
+                   "service_restart", "deployment_apply", "docker_compose_up", "docker_compose_down", "wsl_exec",
+                   "desktop_app_launch", "flutter_test", "flutter_integration_test", "flutter_build_apk",
+                   "write_text_file", "replace_text"}
+    open_world = {"ssh_run", "ssh_upload", "ssh_download", "git_push"}
     for tools, ann in groups:
         for fn in tools:
             a = ann.get(fn.__name__)
             if a is None:
-                a = RO if fn.__name__ in read_names else DESTRUCTIVE if fn.__name__ in destructive else WRITE
+                a = (RO if fn.__name__ in read_names else OPEN if fn.__name__ in open_world
+                     else DESTRUCTIVE if fn.__name__ in destructive else WRITE)
             _register(fn, a)
 
 

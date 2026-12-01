@@ -56,3 +56,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: live test: android was switched OFF 42 ms after `adb_screenrecord` was admitted; the watcher cancelled the operation 114 ms later and killed the child, but the call returned `ADB_FAILED:devices` instead of `CANCELLED`.
 - **Root cause**: `proc.run` left its wait loop when the killed child exited and never looked at the cancel flag afterwards; the gate wrapper turned the resulting error into a tool error. Layer that caught it: live acceptance run through the MCP client (audit timestamps showed the order).
 - Rule next time: after any wait on a cancellable child, check the cancel flag before interpreting the exit code, and map any error of an already-cancelled operation to CANCELLED.
+
+## 2026-12-01 -- Tool resolution and catalog classification defects found by the live smoke run
+- **Kind**: SHORTCOMING
+- **Facts**: first live smoke run 24/30: bare `whoami` resolved to Git's `usr\bin\whoami.EXE` (so it was treated as unknown and needed an approval), git read commands needed an approval because the repo has `core.hooksPath`, `flutter`/`docker` resolved to extension-less POSIX scripts (WinError 193), and `desktop_windows` failed because the EnumWindows callback returned False to stop early.
+- **Root cause**: I wrote the resolver and catalog without running them against this workstation's PATH and git config; the pywin32 EnumWindows contract (False = error) was not checked. Layer that caught it: live smoke run (scripts_v2/ext_smoke.py) through the MCP client.
+- Rule next time: resolve bare system tool names to System32 explicitly, prefer .exe/.bat/.cmd over extension-less files, and run every new tool once through the real client before writing it up.

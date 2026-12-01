@@ -1,0 +1,339 @@
+"""Desktop Control module.
+
+Input safety: before every single mouse or keyboard event the foreground window (and, for clicks, the window
+under the cursor) is checked; input is refused for the Personal DC Control Center, UAC/credential/logon
+windows and windows whose title looks like a password prompt. The clipboard is not read when the owner's
+password manager marked it private, and secret-looking text is redacted.
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import re
+import time
+from ctypes import wintypes
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from . import state_root
+from .classify import classify_argv
+from .gate import checkpoint, gated
+from .scope import ensure_dir, fs_path
+
+from dc_v2.winops.common import redact_text
+from dc_v2.winops.sysrun import ps_json
+
+user32 = ctypes.windll.user32
+PROTECTED_PROCESSES = {"consent.exe", "credentialuibroker.exe", "logonui.exe", "lockapp.exe",
+                       "keepass.exe", "keepassxc.exe", "1password.exe", "bitwarden.exe"}
+PROTECTED_TITLE = re.compile(r"(?i)personal dc control center|user account control|windows security|"
+                             r"credential|password|passphrase|sign in|log ?in|контроль учетных|пароль")
+DEFAULT_DIR = r"D:\Temp\pdc_ext\captures"
+SAFE_APPS = {"notepad": "notepad.exe", "calc": "calc.exe", "mspaint": "mspaint.exe", "charmap": "charmap.exe",
+             "snippingtool": "SnippingTool.exe"}
+
+
+def _tray_pid() -> int | None:
+    try:
+        return int((state_root() / "run" / "tray.pid").read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _proc_name(pid: int) -> str:
+    from dc_v2.winops import procs
+
+    path = procs.image_path(pid) or ""
+    return Path(path).name.casefold()
+
+
+def _describe(hwnd: int) -> dict[str, Any]:
+    import win32gui
+    import win32process
+
+    _, pid = win32process.GetWindowThreadProcessId(hwnd)
+    title = win32gui.GetWindowText(hwnd)
+    try:
+        rect = win32gui.GetWindowRect(hwnd)
+    except Exception:
+        rect = None
+    return {"hwnd": hwnd, "title": title, "pid": pid, "process": _proc_name(pid), "rect": rect,
+            "class": win32gui.GetClassName(hwnd)}
+
+
+def _protected(info: dict[str, Any]) -> str | None:
+    if info["pid"] and info["pid"] == _tray_pid():
+        return "CONTROL_CENTER_WINDOW"
+    if info["process"] in PROTECTED_PROCESSES:
+        return "PROTECTED_PROCESS_WINDOW"
+    if PROTECTED_TITLE.search(info["title"] or ""):
+        return "PROTECTED_TITLE_WINDOW"
+    return None
+
+
+def _guard_foreground(point: tuple[int, int] | None = None) -> None:
+    import win32gui
+
+    checkpoint()
+    fg = win32gui.GetForegroundWindow()
+    if fg:
+        reason = _protected(_describe(fg))
+        if reason:
+            raise PermissionError(f"INPUT_REFUSED:{reason}")
+    if point is not None:
+        hwnd = win32gui.WindowFromPoint(point)
+        if hwnd:
+            root = win32gui.GetAncestor(hwnd, 2)  # GA_ROOT
+            reason = _protected(_describe(root or hwnd))
+            if reason:
+                raise PermissionError(f"INPUT_REFUSED:{reason}")
+
+
+@gated({"desktop", "filesystem"})
+def desktop_screenshot(monitor: int = -1, local_path: str = "") -> dict[str, Any]:
+    """PNG screenshot of all monitors (monitor=-1) or one monitor (0-based, see desktop_windows['monitors'])."""
+    from PIL import ImageGrab
+    import win32api
+
+    monitors = [m[2] for m in win32api.EnumDisplayMonitors()]
+    if monitor == -1:
+        img = ImageGrab.grab(all_screens=True)
+    else:
+        if not 0 <= monitor < len(monitors):
+            raise ValueError("MONITOR_OUT_OF_RANGE")
+        img = ImageGrab.grab(bbox=monitors[monitor], all_screens=True)
+    if local_path:
+        target = fs_path(local_path, write=True)
+    else:
+        target = ensure_dir(fs_path(DEFAULT_DIR, write=True)) / f"desktop_{datetime.now():%Y%m%d-%H%M%S}.png"
+    img.save(target, "PNG")
+    return {"path": str(target), "size": list(img.size), "monitors": monitors}
+
+
+@gated({"desktop"})
+def desktop_windows(include_untitled: bool = False, limit: int = 200) -> dict[str, Any]:
+    """Visible top-level windows (hwnd, title, process, rectangle) and the monitor rectangles."""
+    import win32api
+    import win32gui
+
+    rows: list[dict[str, Any]] = []
+
+    def cb(hwnd: int, _: Any) -> bool:
+        if win32gui.IsWindowVisible(hwnd) and (include_untitled or win32gui.GetWindowText(hwnd)):
+            info = _describe(hwnd)
+            info["protected"] = bool(_protected(info))
+            rows.append(info)
+        return True  # pywin32 raises if the callback stops the enumeration
+
+    win32gui.EnumWindows(cb, None)
+    cap = max(1, min(int(limit), 1000))
+    return {"foreground": win32gui.GetForegroundWindow(), "windows": rows[:cap], "total": len(rows),
+            "monitors": [m[2] for m in win32api.EnumDisplayMonitors()]}
+
+
+@gated({"desktop"})
+def desktop_window_activate(hwnd: int) -> dict[str, Any]:
+    """Bring a window to the foreground (refused for protected windows)."""
+    import win32con
+    import win32gui
+
+    info = _describe(int(hwnd))
+    reason = _protected(info)
+    if reason:
+        raise PermissionError(f"ACTIVATE_REFUSED:{reason}")
+    if win32gui.IsIconic(hwnd):
+        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+    user32.AllowSetForegroundWindow(-1)
+    try:
+        win32gui.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+    return {"hwnd": hwnd, "foreground_now": win32gui.GetForegroundWindow() == hwnd, "title": info["title"]}
+
+
+@gated({"desktop"})
+def desktop_mouse(action: str, x: int = 0, y: int = 0, amount: int = 0) -> dict[str, Any]:
+    """Mouse: action move|click|double_click|right_click|scroll at screen coordinates (x, y).
+    ``amount`` is wheel notches for scroll (positive = up)."""
+    import win32api
+    import win32con
+
+    if action not in ("move", "click", "double_click", "right_click", "scroll"):
+        raise ValueError("UNKNOWN_ACTION")
+    _guard_foreground((int(x), int(y)))
+    win32api.SetCursorPos((int(x), int(y)))
+    events = {"click": [(win32con.MOUSEEVENTF_LEFTDOWN, win32con.MOUSEEVENTF_LEFTUP)],
+              "double_click": [(win32con.MOUSEEVENTF_LEFTDOWN, win32con.MOUSEEVENTF_LEFTUP)] * 2,
+              "right_click": [(win32con.MOUSEEVENTF_RIGHTDOWN, win32con.MOUSEEVENTF_RIGHTUP)]}.get(action, [])
+    for down, up in events:
+        _guard_foreground((int(x), int(y)))
+        win32api.mouse_event(down, 0, 0, 0, 0)
+        win32api.mouse_event(up, 0, 0, 0, 0)
+        time.sleep(0.03)
+    if action == "scroll":
+        _guard_foreground((int(x), int(y)))
+        win32api.mouse_event(win32con.MOUSEEVENTF_WHEEL, 0, 0, int(amount) * 120, 0)
+    return {"action": action, "x": x, "y": y}
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD), ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+
+class _INPUT(ctypes.Structure):
+    class _U(ctypes.Union):
+        _fields_ = [("ki", _KEYBDINPUT), ("pad", ctypes.c_byte * 32)]
+    _anonymous_ = ("u",)
+    _fields_ = [("type", wintypes.DWORD), ("u", _U)]
+
+
+def _send_unicode(ch: str) -> None:
+    for flags in (0x0004, 0x0004 | 0x0002):  # KEYEVENTF_UNICODE, + KEYUP
+        inp = _INPUT(type=1, ki=_KEYBDINPUT(0, ord(ch), flags, 0, 0))
+        user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
+
+
+VK = {"enter": 0x0D, "tab": 0x09, "esc": 0x1B, "backspace": 0x08, "delete": 0x2E, "up": 0x26, "down": 0x28,
+      "left": 0x25, "right": 0x27, "home": 0x24, "end": 0x23, "pageup": 0x21, "pagedown": 0x22,
+      "ctrl": 0x11, "shift": 0x10, "alt": 0x12, "win": 0x5B, "space": 0x20,
+      **{f"f{i}": 0x6F + i for i in range(1, 13)}}
+
+
+@gated({"desktop"})
+def desktop_keyboard(text: str = "", keys: str = "") -> dict[str, Any]:
+    """Type ``text`` (Unicode) and/or press a key chord like ``ctrl+s`` or ``alt+tab`` into the foreground
+    window. Max 2000 characters. Refused while a protected window is in front (checked before each event)."""
+    import win32api
+    import win32con
+
+    if len(text) > 2000:
+        raise ValueError("TEXT_TOO_LONG")
+    for ch in text:
+        _guard_foreground()
+        _send_unicode(ch)
+    if keys:
+        parts = [k.strip().casefold() for k in keys.split("+")]
+        codes = []
+        for k in parts:
+            if k in VK:
+                codes.append(VK[k])
+            elif len(k) == 1 and k.isalnum():
+                codes.append(ord(k.upper()))
+            else:
+                raise ValueError(f"UNKNOWN_KEY:{k}")
+        _guard_foreground()
+        for c in codes:
+            win32api.keybd_event(c, 0, 0, 0)
+        for c in reversed(codes):
+            win32api.keybd_event(c, 0, win32con.KEYEVENTF_KEYUP, 0)
+    return {"typed_chars": len(text), "keys": keys}
+
+
+_UIA_SCRIPT = r"""
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$h = [IntPtr][int64]$env:PDC_ARG_HWND
+$depth = [int]$env:PDC_ARG_DEPTH; $max = [int]$env:PDC_ARG_MAX
+$root = [System.Windows.Automation.AutomationElement]::FromHandle($h)
+$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+$script:n = 0
+function Node($e, $d) {
+  if ($script:n -ge $max) { return $null }
+  $script:n++
+  $c = $e.Current
+  $o = [ordered]@{ type = $c.ControlType.ProgrammaticName -replace 'ControlType\.', ''; name = $c.Name;
+       id = $c.AutomationId; cls = $c.ClassName; enabled = $c.IsEnabled; password = $c.IsPassword;
+       rect = @($c.BoundingRectangle.X, $c.BoundingRectangle.Y, $c.BoundingRectangle.Width, $c.BoundingRectangle.Height) }
+  if ($c.IsPassword) { $o.name = '***' }
+  if ($d -lt $depth) {
+    $kids = @(); $ch = $walker.GetFirstChild($e)
+    while ($ch -ne $null -and $script:n -lt $max) { $k = Node $ch ($d + 1); if ($k) { $kids += $k }; $ch = $walker.GetNextSibling($ch) }
+    $o.children = $kids
+  }
+  return $o
+}
+Node $root 0 | ConvertTo-Json -Depth 30 -Compress
+"""
+
+
+@gated({"desktop"})
+def desktop_ui_tree(hwnd: int, depth: int = 3, max_nodes: int = 200) -> dict[str, Any]:
+    """UI Automation tree of a window (control type, name, automation id, rectangle); password fields are
+    masked; the Control Center and protected windows are refused."""
+    info = _describe(int(hwnd))
+    reason = _protected(info)
+    if reason:
+        raise PermissionError(f"UI_TREE_REFUSED:{reason}")
+    tree = ps_json(_UIA_SCRIPT, {"hwnd": str(int(hwnd)), "depth": str(max(0, min(int(depth), 6))),
+                                 "max": str(max(1, min(int(max_nodes), 500)))}, timeout=45)
+    return {"window": info, "tree": tree}
+
+
+def _app_classify(params: dict[str, Any]) -> tuple[set[str], str]:
+    app = (params.get("app") or "").strip()
+    if app.casefold() in SAFE_APPS and not params.get("args"):
+        return set(), "routine"
+    classify_argv([app] + list(params.get("args") or []))  # validates the path; result is unmediated anyway
+    return {"terminal"}, "unmediated"
+
+
+@gated({"desktop"}, classify=_app_classify)
+def desktop_app_launch(app: str, args: list[str] | None = None, approval_id: str | None = None) -> dict[str, Any]:
+    """Start a desktop application. notepad, calc, mspaint, charmap, snippingtool start directly; any other
+    executable is unmediated and needs an operator approval (refused while any module is OFF)."""
+    import subprocess
+
+    exe = SAFE_APPS.get(app.casefold()) or classify_argv([app])[2]
+    proc = subprocess.Popen([exe] + list(args or []), close_fds=True)
+    return {"app": app, "pid": proc.pid}
+
+
+def _clipboard_private() -> bool:
+    """Password managers set this format on secrets they copy (documented Windows clipboard convention)."""
+    import win32clipboard
+
+    fmt = win32clipboard.RegisterClipboardFormat("ExcludeClipboardContentFromMonitorProcessing")
+    return bool(win32clipboard.IsClipboardFormatAvailable(fmt))
+
+
+@gated({"desktop"})
+def clipboard_read(max_chars: int = 20000) -> dict[str, Any]:
+    """Read clipboard text. Content a password manager marked private is not returned; secret-looking text
+    (tokens, passwords in key=value form, bearer headers) is redacted."""
+    import win32clipboard
+    import win32con
+
+    win32clipboard.OpenClipboard()
+    try:
+        if _clipboard_private():
+            return {"protected": True, "text": None}
+        if not win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
+            return {"protected": False, "text": None, "note": "no text on the clipboard"}
+        text = win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
+    finally:
+        win32clipboard.CloseClipboard()
+    clean = redact_text(text)
+    cap = max(100, min(int(max_chars), 100000))
+    return {"protected": False, "text": clean[:cap], "truncated": len(clean) > cap, "redacted": clean != text}
+
+
+@gated({"desktop"})
+def clipboard_write(text: str) -> dict[str, Any]:
+    """Put text on the clipboard (max 100 000 characters)."""
+    import win32clipboard
+    import win32con
+
+    if len(text) > 100000:
+        raise ValueError("TEXT_TOO_LONG")
+    win32clipboard.OpenClipboard()
+    try:
+        win32clipboard.EmptyClipboard()
+        win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, text)
+    finally:
+        win32clipboard.CloseClipboard()
+    return {"chars": len(text)}
+
+
+TOOLS = [desktop_screenshot, desktop_windows, desktop_window_activate, desktop_mouse, desktop_keyboard,
+         desktop_ui_tree, desktop_app_launch, clipboard_read, clipboard_write]

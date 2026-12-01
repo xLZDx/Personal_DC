@@ -19,7 +19,7 @@ from .proc import child_env
 
 from dc_v2.winops import command_tools, procs
 from dc_v2.winops.common import WORKSPACE_WRITE, limit
-from dc_v2.winops.process_tools import get_managed, git_config_risk, read_output, stop_managed, wait_done, TERMINAL
+from dc_v2.winops.process_tools import get_managed, read_output, stop_managed, wait_done, TERMINAL
 
 SESSION_MAX_S = 1800
 SESSION_BUFFER = 1_000_000
@@ -34,13 +34,34 @@ def _classify(params: dict[str, Any]) -> tuple[set[str], str]:
         mods, risk, _ = classify_argv(argv)
         if "git" in mods and risk == "routine":
             cwd = Path(_cwd(params.get("cwd", "")))
-            if git_config_risk(cwd):
+            if git_read_risk(cwd):
                 risk = "unmediated"  # repository config can launch programs from a read command
         return mods, risk
     text = params.get("command") or ""
     if mentions_protected_state(text):
         raise ValueError("SCRIPT_TOUCHES_PROTECTED_CONTROL_STATE")
     return classify_shell(shell)
+
+
+def git_read_risk(cwd: Path) -> str | None:
+    """dc_v2's git config/containment check, except that hooks are ignored: read subcommands
+    (status, log, diff, show...) never run hooks, while fsmonitor, pagers, diff drivers and textconv still count."""
+    import subprocess as sp
+    from dc_v2.winops.process_tools import (_git_containment_risk, build_env, config_risk_from_listing,
+                                            resolve_exe, trusted_config_origins)
+    env = build_env(None)
+    try:
+        exe = resolve_exe("git.exe", env)
+        done = sp.run([str(exe), "config", "--list", "--show-scope", "--show-origin"], cwd=str(cwd), env=env,
+                      stdin=sp.DEVNULL, capture_output=True, timeout=10, check=False,
+                      creationflags=sp.CREATE_NO_WINDOW)
+    except Exception:
+        return "GIT_CONFIG_UNAVAILABLE"
+    if done.returncode != 0:
+        return "GIT_CONFIG_UNREADABLE"
+    listing = "\n".join(line for line in done.stdout.decode("utf-8", errors="replace").splitlines()
+                         if "core.hookspath=" not in line.casefold())
+    return config_risk_from_listing(listing, trusted_config_origins(env, exe)) or _git_containment_risk(exe, cwd, env)
 
 
 def _cwd(raw: str) -> str:

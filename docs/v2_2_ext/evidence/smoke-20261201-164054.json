@@ -1,0 +1,1048 @@
+{
+ "terminal_catalog": {
+  "tool": "command_execute",
+  "args": {
+   "argv": [
+    "whoami"
+   ]
+  },
+  "expect": "ok",
+  "got": "approval",
+  "pass": false,
+  "seconds": 0.31,
+  "result": {
+   "status": "APPROVAL_REQUIRED",
+   "approval_id": "req-ca108257945d8fa5",
+   "action": "ext.command_execute",
+   "mode": "elevated",
+   "digest": "addde0a6e80893ddbdd3712ec9c0e1561fddce57bc75741664e98b21ef922268",
+   "how": "Operator runs on the workstation: python -m pdc_ext.approve show req-ca108257945d8fa5 ; then python -m pdc_ext.approve grant req-ca108257945d8fa5 ; then repeat this call with approval_id set.",
+   "summary": "ext.command_execute {\"epoch\":1,\"params\":{\"argv\":[\"whoami\"],\"command\":\"\",\"cwd\":\"\",\"max_chars\":30000,\"shell\":\"exec\",\"timeout_s\":60},\"risk\":\"unmediated\"}",
+   "reason": "risk=unmediated"
+  }
+ },
+ "terminal_git_read": {
+  "tool": "command_execute",
+  "args": {
+   "argv": [
+    "git",
+    "log",
+    "-1",
+    "--oneline"
+   ],
+   "cwd": "D:/Repo/Personal_DC"
+  },
+  "expect": "ok",
+  "got": "approval",
+  "pass": false,
+  "seconds": 0.96,
+  "result": {
+   "status": "APPROVAL_REQUIRED",
+   "approval_id": "req-0d1b1e2e1842011f",
+   "action": "ext.command_execute",
+   "mode": "elevated",
+   "digest": "363ea5071f13c0244b3239d83b0ebac9cdb4d980d39bb15dc90086da4f70a810",
+   "how": "Operator runs on the workstation: python -m pdc_ext.approve show req-0d1b1e2e1842011f ; then python -m pdc_ext.approve grant req-0d1b1e2e1842011f ; then repeat this call with approval_id set.",
+   "summary": "ext.command_execute {\"epoch\":1,\"params\":{\"argv\":[\"git\",\"log\",\"-1\",\"--oneline\"],\"command\":\"\",\"cwd\":\"D:/Repo/Personal_DC\",\"max_chars\":30000,\"shell\":\"exec\",\"timeout_s\":60},\"risk\":\"unmediated\"}",
+   "reason": "risk=unmediated"
+  }
+ },
+ "terminal_powershell_needs_approval": {
+  "tool": "command_execute",
+  "args": {
+   "shell": "powershell",
+   "command": "Get-Date"
+  },
+  "expect": "approval",
+  "got": "approval",
+  "pass": true,
+  "seconds": 0.14,
+  "result": {
+   "status": "APPROVAL_REQUIRED",
+   "approval_id": "req-739aa7454b284427",
+   "action": "ext.command_execute",
+   "mode": "elevated",
+   "digest": "e5177cd063199c8066b2e0156a928cc722723aab64f74a468428b95a4cf7ea1d",
+   "how": "Operator runs on the workstation: python -m pdc_ext.approve show req-739aa7454b284427 ; then python -m pdc_ext.approve grant req-739aa7454b284427 ; then repeat this call with approval_id set.",
+   "summary": "ext.command_execute {\"epoch\":1,\"params\":{\"argv\":null,\"command\":\"Get-Date\",\"cwd\":\"\",\"max_chars\":30000,\"shell\":\"powershell\",\"timeout_s\":60},\"risk\":\"unmediated\"}",
+   "reason": "risk=unmediated"
+  }
+ },
+ "terminal_adb_reboot_needs_approval": {
+  "tool": "command_execute",
+  "args": {
+   "argv": [
+    "adb",
+    "shell",
+    "reboot"
+   ]
+  },
+  "expect": "approval",
+  "got": "approval",
+  "pass": true,
+  "seconds": 0.09,
+  "result": {
+   "status": "APPROVAL_REQUIRED",
+   "approval_id": "req-aaa44aae3388ade3",
+   "action": "ext.command_execute",
+   "mode": "elevated",
+   "digest": "29203b3cacc953e75c4e758abb3f8f47e2e74301f4594a2d80f7b0dcb1549b18",
+   "how": "Operator runs on the workstation: python -m pdc_ext.approve show req-aaa44aae3388ade3 ; then python -m pdc_ext.approve grant req-aaa44aae3388ade3 ; then repeat this call with approval_id set.",
+   "summary": "ext.command_execute {\"epoch\":1,\"params\":{\"argv\":[\"adb\",\"shell\",\"reboot\"],\"command\":\"\",\"cwd\":\"\",\"max_chars\":30000,\"shell\":\"exec\",\"timeout_s\":60},\"risk\":\"unmediated\"}",
+   "reason": "risk=unmediated"
+  }
+ },
+ "terminal_python_needs_approval": {
+  "tool": "command_execute",
+  "args": {
+   "argv": [
+    "python",
+    "-c",
+    "print(1)"
+   ]
+  },
+  "expect": "approval",
+  "got": "approval",
+  "pass": true,
+  "seconds": 0.1,
+  "result": {
+   "status": "APPROVAL_REQUIRED",
+   "approval_id": "req-4afc01bb860af67f",
+   "action": "ext.command_execute",
+   "mode": "elevated",
+   "digest": "30cf708ea65ef9148b8446252a7b993c2544864731cfecdc66f40a24a552ef10",
+   "how": "Operator runs on the workstation: python -m pdc_ext.approve show req-4afc01bb860af67f ; then python -m pdc_ext.approve grant req-4afc01bb860af67f ; then repeat this call with approval_id set.",
+   "summary": "ext.command_execute {\"epoch\":1,\"params\":{\"argv\":[\"python\",\"-c\",\"print(1)\"],\"command\":\"\",\"cwd\":\"\",\"max_chars\":30000,\"shell\":\"exec\",\"timeout_s\":60},\"risk\":\"unmediated\"}",
+   "reason": "risk=unmediated"
+  }
+ },
+ "fs_stat": {
+  "tool": "fs_stat",
+  "args": {
+   "path": "D:/Repo/Personal_DC/README.md"
+  },
+  "expect": "ok",
+  "got": "ok",
+  "pass": true,
+  "seconds": 0.09,
+  "result": {
+   "path": "D:\\Repo\\Personal_DC\\README.md",
+   "type": "file",
+   "size": 2633,
+   "modified": "2026-10-18T10:27:56+00:00",
+   "created": "2026-10-07T08:15:04+00:00",
+   "accessed": "2026-12-01T13:52:02+00:00",
+   "read_only": false,
+   "attributes": 32
+  }
+ },
+ "fs_search": {
+  "tool": "fs_search",
+  "args": {
+   "root": "D:/Repo/Personal_DC/pdc_ext",
+   "name_pattern": "mod_*.py"
+  },
+  "expect": "ok",
+  "got": "ok",
+  "pass": true,
+  "seconds": 0.09,
+  "result": {
+   "root": "D:\\Repo\\Personal_DC\\pdc_ext",
+   "results": [
+    "D:\\Repo\\Personal_DC\\pdc_ext\\mod_android.py",
+    "D:\\Repo\\Personal_DC\\pdc_ext\\mod_desktop.py",
+    "D:\\Repo\\Personal_DC\\pdc_ext\\mod_dev.py",
+    "D:\\Repo\\Personal_DC\\pdc_ext\\mod_fs.py",
+    "D:\\Repo\\Personal_DC\\pdc_ext\\mod_net.py",
+    "D:\\Repo\\Personal_DC\\pdc_ext\\mod_system.py",
+    "D:\\Repo\\Personal_DC\\pdc_ext\\mod_terminal.py"
+   ],
+   "truncated": false,
+   "scanned": 19
+  }
+ },
+ "fs_checksum": {
+  "tool": "fs_checksum",
+  "args": {
+   "path": "D:/Repo/Personal_DC/README.md"
+  },
+  "expect": "ok",
+  "got": "ok",
+  "pass": true,
+  "seconds": 0.1,
+  "result": {
+   "path": "D:\\Repo\\Personal_DC\\README.md",
+   "algorithm": "sha256",
+   "digest": "3166b1ea3f72e2b10e38e032ec0eae36712f16fd7ccaa3682805d6a71616c67b",
+   "size": 2633
+  }
+ },
+ "fs_outside_scope": {
+  "tool": "read_text_file",
+  "args": {
+   "path": "C:/Windows/win.ini"
+  },
+  "expect": "error",
+  "got": "error",
+  "pass": true,
+  "seconds": 0.08,
+  "result": [
+   "Error executing tool read_text_file: PATH_OUTSIDE_OWNER_SCOPE"
+  ]
+ },
+ "fs_control_state_protected": {
+  "tool": "read_text_file",
+  "args": {
+   "path": "D:/tmp/pdc_ext_live/control/state.json"
+  },
+  "expect": "error",
+  "got": "error",
+  "pass": true,
+  "seconds": 0.07,
+  "result": [
+   "Error executing tool read_text_file: PATH_IN_PROTECTED_CONTROL_STATE"
+  ]
+ },
+ "desktop_windows": {
+  "tool": "desktop_windows",
+  "args": {
+   "limit": 5
+  },
+  "expect": "ok",
+  "got": "error",
+  "pass": false,
+  "seconds": 0.12,
+  "result": [
+   "Error executing tool desktop_windows: (2, 'EnumWindows', 'The system cannot find the file specified.')"
+  ]
+ },
+ "desktop_screenshot": {
+  "tool": "desktop_screenshot",
+  "args": {},
+  "expect": "ok",
+  "got": "ok",
+  "pass": true,
+  "seconds": 2.23,
+  "result": {
+   "path": "D:\\Temp\\pdc_ext\\captures\\desktop_20261201-164024.png",
+   "size": [
+    6400,
+    2160
+   ],
+   "monitors": [
+    [
+     0,
+     0,
+     2048,
+     1152
+    ],
+    [
+     -3072,
+     0,
+     -878,
+     1234
+    ]
+   ]
+  }
+ },
+ "clipboard_read": {
+  "tool": "clipboard_read",
+  "args": {
+   "max_chars": 200
+  },
+  "expect": "ok",
+  "got": "ok",
+  "pass": true,
+  "seconds": 0.09,
+  "result": {
+   "protected": false,
+   "text": null,
+   "note": "no text on the clipboard"
+  }
+ },
+ "hardware_inventory": {
+  "tool": "hardware_inventory",
+  "args": {},
+  "expect": "ok",
+  "got": "ok",
+  "pass": true,
+  "seconds": 5.86,
+  "result": {
+   "manufacturer": "Razer",
+   "model": "Blade 15 (2022) - RZ09-0421",
+   "ram_bytes": 68387500032,
+   "os": "Microsoft Windows 11 Pro",
+   "os_version": "10.0.26300",
+   "os_build": "26300",
+   "last_boot": "/Date(1795799921500)/",
+   "cpu": {
+    "Name": "12th Gen Intel(R) Core(TM) i7-12800H",
+    "NumberOfCores": 14,
+    "NumberOfLogicalProcessors": 20,
+    "MaxClockSpeed": 2400
+   },
+   "disks": [
+    {
+     "Model": "SAMSUNG MZVL21T0HCLR-00B00",
+     "Size": 1024203640320,
+     "MediaType": "Fixed hard disk media",
+     "InterfaceType": "SCSI"
+    },
+    {
+     "Model": "Samsung SSD 990 PRO 1TB",
+     "Size": 1000202273280,
+     "MediaType": "Fixed hard disk media",
+     "InterfaceType": "SCSI"
+    }
+   ],
+   "volumes": [
+    {
+     "DeviceID": "C:",
+     "Size": 1003428507648,
+     "FreeSpace": 244478226432,
+     "FileSystem": "NTFS"
+    },
+    {
+     "DeviceID": "D:",
+     "Size": 1000186310656,
+     "FreeSpace": 152551686144,
+     "FileSystem": "NTFS"
+    },
+    {
+     "DeviceID": "G:",
+     "Size": 1003428507648,
+     "FreeSpace": 232254312448,
+     "FileSystem": "FAT32"
+    }
+   ],
+   "gpu": [
+    {
+     "Name": "NVIDIA GeForce RTX 3080 Ti Laptop GPU",
+     "DriverVersion": "32.0.16.2140",
+     "AdapterRAM": 4293918720
+    },
+    {
+     "Name": "Intel(R) Iris(R) Xe Graphics",
+     "DriverVersion": "31.0.101.4255",
+     "AdapterRAM": 1073741824
+    }
+   ],
+   "bios": {
+    "Manufacturer": "Razer",
+    "SMBIOSBIOSVersion": "2.02",
+    "ReleaseDate": "/Date(1673308800000)/"
+   }
+  }
+ },
+ "registry_read": {
+  "tool": "registry_read",
+  "args": {
+   "key": "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+   "value": "ProductName"
+  },
+  "expect": "ok",
+  "got": "ok",
+  "pass": true,
+  "seconds": 0.08,
+  "result": {
+   "key": "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+   "value": "ProductName",
+   "type": 1,
+   "data": "Windows 10 Pro"
+  }
+ },
+ "registry_sam_refused": {
+  "tool": "registry_read",
+  "args": {
+   "key": "HKLM\\SAM\\SAM"
+  },
+  "expect": "error",
+  "got": "error",
+  "pass": true,
+  "seconds": 0.06,
+  "result": [
+   "Error executing tool registry_read: PROTECTED_REGISTRY_KEY"
+  ]
+ },
+ "scheduled_tasks": {
+  "tool": "scheduled_tasks_list",
+  "args": {
+   "name_contains": "Personal_DC"
+  },
+  "expect": "ok",
+  "got": "ok",
+  "pass": true,
+  "seconds": 17.39,
+  "result": {
+   "tasks": [
+    {
+     "TaskName": "\\Personal_DC_Tunnel",
+     "Status": "Disabled",
+     "Next Run Time": "N/A",
+     "Last Run Time": "10/7/2026 12:46:22 PM",
+     "Last Result": "-1073741510",
+     "Author": "N/A",
+     "Task To Run": "powershell.exe -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File D:\\Repo\\Personal_DC\\scripts\\start-autostart.ps1\"\"",
+     "Run As User": "koros"
+    },
+    {
+     "TaskName": "\\Personal_DC_V2_Tunnel",
+     "Status": "Running",
+     "Next Run Time": "N/A",
+     "Last Run Time": "11/27/2026 7:20:09 PM",
+     "Last Result": "267009",
+     "Author": "N/A",
+     "Task To Run": "C:\\WINDOWS\\System32\\conhost.exe --headless C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"D:\\Repo\\Personal_DC\\scripts\\start-autostart.ps1\"\"",
+     "Run As User": "koros"
+    },
+    {
+     "TaskName": "\\Personal_DC_V2_Tunnel_Recovery",
+     "Status": "Ready",
+     "Next Run Time": "12/1/2026 4:40:34 PM",
+     "Last Run Time": "12/1/2026 4:39:35 PM",
+     "Last Result": "0",
+     "Author": "N/A",
+     "Task To Run": "C:\\WINDOWS\\System32\\conhost.exe --headless C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"D:\\Repo\\Personal_DC\\scripts\\recover-autostart.ps1\"\"",
+     "Run As User": "koros"
+    }
+   ],
+   "count": 3,
+   "output_truncated": false
+  }
+ },
+ "startup_items": {
+  "tool": "startup_items",
+  "args": {},
+  "expect": "ok",
+  "got": "ok",
+  "pass": true,
+  "seconds": 0.09,
+  "result": {
+   "items": [
+    {
+     "source": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+     "name": "OneDrive",
+     "command": "\"C:\\Program Files (x86)\\Microsoft OneDrive\\OneDrive.exe\" /background"
+    },
+    {
+     "source": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+     "name": "Steam",
+     "command": "\"C:\\Program Files (x86)\\Steam\\steam.exe\" -silent"
+    },
+    {
+     "source": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+     "name": "GameCenter",
+     "command": "\"C:\\Users\\koros\\AppData\\Local\\GameCenter\\GameCenter.exe\" -autostart"
+    },
+    {
+     "source": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+     "name": "EpicGamesLauncher",
+     "command": "\"C:\\Program Files (x86)\\Epic Games\\Launcher\\Portal\\Binaries\\Win64\\EpicGamesLauncher.exe\" -silent -launchcontext=boot"
+    },
+    {
+     "source": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+     "name": "CyberGhost",
+     "command": "\"C:\\Program Files\\CyberGhost 8\\Dashboard.exe\" /autostart /min"
+    },
+    {
+     "source": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+     "name": "Grass",
+     "command": "C:\\Program Files\\Grass\\grass.exe --flag1 --flag2"
+    },
+    {
+     "source": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+     "name": "Teams",
+     "command": "\"C:\\Users\\koros\\AppData\\Local\\Microsoft\\WindowsApps\\MSTeams_8wekyb3d8bbwe\\ms-teams.exe\" msteams:system-initiated"
+    },
+    {
+     "source": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+     "name": "GoogleChromeAutoLaunch_F5FFBCB137CDC1FC6179766EDD5C1ED9",
+     "command": "\"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe\" --no-startup-window /prefetch:5"
+    },
+    {
+     "source": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+     "name": "Viber",
+     "command": "\"C:\\Users\\koros\\AppData\\Local\\Viber\\Viber.exe\" AutoStart"
+    },
+    {
+     "source": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+     "name": "AgenticFrameworkAutostart",
+     "command": "\"C:\\Python314\\pythonw.exe\" \"D:\\Repo\\Agentic_Framework\\tools\\af_autostart.py\" run"
+    },
+    {
+     "source": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+     "name": "GoogleDriveFS",
+     "command": "\"C:\\Program Files\\Google\\Drive File Stream\\134.0.1.0\\GoogleDriveFS.exe\" --startup_mode"
+    },
+    {
+     "source": "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+     "name": "SecurityHealth",
+     "command": "%windir%\\system32\\SecurityHealthSystray.exe"
+    },
+    {
+     "source": "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+     "name": "RtkAudUService",
+     "command": "\"C:\\WINDOWS\\System32\\DriverStore\\FileRepository\\realtekservice.inf_amd64_e659f38fc3bca111\\RtkAudUService64.exe\" -background"
+    },
+    {
+     "source": "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+     "name": "NortonUI.exe",
+     "command": "\"C:\\Program Files\\Norton\\Suite\\AvLaunch.exe\" /gui"
+    },
+    {
+     "source": "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+     "name": "Norton Utilities UI",
+     "command": "\"C:\\Program Files\\Norton\\Utilities\\NortonUtilitiesUI.exe\" /nogui"
+    },
+    {
+     "source": "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+     "name": "Norton Driver Updater UI",
+     "command": "\"C:\\Program Files\\Norton\\Driver Updater\\NortonDriverUpdUI.exe\" /nogui"
+    },
+    {
+     "source": "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+     "name": "InstallHelper",
+     "command": "\"C:\\Program Files\\Citrix\\Citrix Workspace 26.10.0.31\\InstallHelper.exe\""
+    },
+    {
+     "source": "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+     "name": "Logi Download Assistant",
+     "command": "\"C:\\Program Files\\LogiDownloadAssistant\\bin\\logi_download_assistant.exe\" -system-restarted"
+    },
+    {
+     "source": "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+     "name": "AnalyticsSrv",
+     "command": "\"C:\\Program Files\\Citrix\\ICA Client\\Receiver\\AnalyticsSrv.exe\" /Startup"
+    },
+    {
+     "source": "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+     "name": "ConnectionCenter",
+     "command": "\"C:\\Program Files\\Citrix\\ICA Client\\concentr.exe\" /startup"
+    },
+    {
+     "source": "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+     "name": "Redirector",
+     "command": "\"C:\\Program Files\\Citrix\\ICA Client\\redirector.exe\" /startup"
+    },
+    {
+     "source": "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+     "name": "CtxsDPS",
+     "command": "C:\\Program Files\\Citrix\\Secure Access Endpoint Analysis\\CtxsDPS.exe --clean-user-installs"
+    },
+    {
+     "source": "C:\\Users\\koros\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup",
+     "name": "Ollama.lnk",
+     "command": "C:\\Users\\koros\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\Ollama.lnk"
+    },
+    {
+     "source": "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\StartUp",
+     "name": "desktop.ini",
+     "command": "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\StartUp\\desktop.ini"
+    },
+    {
+     "source": "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\StartUp",
+     "name": "Tailscale.lnk",
+     "command": "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\StartUp\\Tailscale.lnk"
+    }
+   ],
+   "count": 25
+  }
+ },
+ "process_kill_needs_approval": {
+  "tool": "process_kill",
+  "args": {
+   "pid": 999999
+  },
+  "expect": "approval",
+  "got": "approval",
+  "pass": true,
+  "seconds": 0.1,
+  "result": {
+   "status": "APPROVAL_REQUIRED",
+   "approval_id": "req-e705cfe10609a5d5",
+   "action": "ext.process_kill",
+   "mode": "elevated",
+   "digest": "db9357c9ce3dc196890b19e1956b8716fdc848d5d9b2e2ad3a1f23f462c2efbf",
+   "how": "Operator runs on the workstation: python -m pdc_ext.approve show req-e705cfe10609a5d5 ; then python -m pdc_ext.approve grant req-e705cfe10609a5d5 ; then repeat this call with approval_id set.",
+   "summary": "ext.process_kill {\"epoch\":1,\"params\":{\"pid\":999999},\"risk\":\"destructive\"}",
+   "reason": "risk=destructive"
+  }
+ },
+ "net_tcp": {
+  "tool": "net_diagnostics",
+  "args": {
+   "kind": "tcp",
+   "target": "127.0.0.1",
+   "port": 18790
+  },
+  "expect": "ok",
+  "got": "ok",
+  "pass": true,
+  "seconds": 0.08,
+  "result": {
+   "target": "127.0.0.1",
+   "port": 18790,
+   "open": true,
+   "error": null,
+   "ms": 4.7
+  }
+ },
+ "net_dns": {
+  "tool": "net_diagnostics",
+  "args": {
+   "kind": "dns",
+   "target": "localhost"
+  },
+  "expect": "ok",
+  "got": "ok",
+  "pass": true,
+  "seconds": 0.09,
+  "result": {
+   "target": "localhost",
+   "addresses": [
+    "127.0.0.1",
+    "::1"
+   ],
+   "ms": 22.9
+  }
+ },
+ "ssh_hosts": {
+  "tool": "ssh_hosts_list",
+  "args": {},
+  "expect": "ok",
+  "got": "ok",
+  "pass": true,
+  "seconds": 0.11,
+  "result": {
+   "hosts": [
+    {
+     "alias": "vmi3310527",
+     "host": "5.104.81.27",
+     "user": "root",
+     "port": 22
+    },
+    {
+     "alias": "vmi3515346",
+     "host": "169.58.193.106",
+     "user": "root",
+     "port": 22
+    },
+    {
+     "alias": "vmi3591507",
+     "host": "167.86.75.163",
+     "user": "root",
+     "port": 22
+    }
+   ]
+  }
+ },
+ "toolchain": {
+  "tool": "dev_toolchain_versions",
+  "args": {},
+  "expect": "ok",
+  "got": "error",
+  "pass": false,
+  "seconds": 2.81,
+  "result": [
+   "Error executing tool dev_toolchain_versions: [WinError 193] %1 is not a valid Win32 application"
+  ]
+ },
+ "git_log": {
+  "tool": "project_git_log",
+  "args": {
+   "project": "D:/Repo/Personal_DC",
+   "limit": 2
+  },
+  "expect": "ok",
+  "got": "ok",
+  "pass": true,
+  "seconds": 0.68,
+  "result": {
+   "exit_code": 0,
+   "stdout": "da60685\t2026-12-01 16:33:34 +0200\txLZDx\tAdd the extension core (sealed control state, owner, admission gate, watcher), Terminal and ADB modules and the authenticated experimental MCP server on 18790. Verified live with both phones; production is untouched.\n922a405\t2026-12-01 16:12:09 +0200\txLZDx\tApply design review round 1: unmediated paths need per-call approval, change direction comes from the state diff, emergency stop invalidates grants and approvals. Production integrity is checked by hash instead of a second tree.",
+   "stderr": "",
+   "duration_s": 0.558
+  }
+ },
+ "git_push_needs_approval": {
+  "tool": "git_push",
+  "args": {
+   "project": "D:/Repo/Personal_DC"
+  },
+  "expect": "approval",
+  "got": "approval",
+  "pass": true,
+  "seconds": 0.1,
+  "result": {
+   "status": "APPROVAL_REQUIRED",
+   "approval_id": "req-6844874f178027e1",
+   "action": "ext.git_push",
+   "mode": "elevated",
+   "digest": "f657e68b1745d065aa17fa48690938a50dedd73f31ab6d94e4464d0e6b438cbd",
+   "how": "Operator runs on the workstation: python -m pdc_ext.approve show req-6844874f178027e1 ; then python -m pdc_ext.approve grant req-6844874f178027e1 ; then repeat this call with approval_id set.",
+   "summary": "ext.git_push {\"epoch\":1,\"params\":{\"branch\":\"HEAD\",\"project\":\"D:/Repo/Personal_DC\",\"remote\":\"origin\"},\"risk\":\"elevated\"}",
+   "reason": "risk=elevated"
+  }
+ },
+ "docker_ps": {
+  "tool": "docker_ps",
+  "args": {},
+  "expect": "ok",
+  "got": "error",
+  "pass": false,
+  "seconds": 0.08,
+  "result": [
+   "Error executing tool docker_ps: [WinError 193] %1 is not a valid Win32 application"
+  ]
+ },
+ "wsl_list": {
+  "tool": "wsl_list",
+  "args": {},
+  "expect": "ok",
+  "got": "ok",
+  "pass": true,
+  "seconds": 1.08,
+  "result": {
+   "text": "NAME              STATE           VERSION\r\n* Ubuntu-24.04      Stopped         2\r\n  docker-desktop    Running         2",
+   "exit_code": 0
+  }
+ },
+ "wsl_exec_needs_approval": {
+  "tool": "wsl_exec",
+  "args": {
+   "argv": [
+    "uname",
+    "-a"
+   ]
+  },
+  "expect": "approval",
+  "got": "approval",
+  "pass": true,
+  "seconds": 0.08,
+  "result": {
+   "status": "APPROVAL_REQUIRED",
+   "approval_id": "req-56e5e8406b9832c0",
+   "action": "ext.wsl_exec",
+   "mode": "elevated",
+   "digest": "3c75df56408e31cdd1877d9e2cd769b8b23ac3af657fbf6452c9c9bac5c74c01",
+   "how": "Operator runs on the workstation: python -m pdc_ext.approve show req-56e5e8406b9832c0 ; then python -m pdc_ext.approve grant req-56e5e8406b9832c0 ; then repeat this call with approval_id set.",
+   "summary": "ext.wsl_exec {\"epoch\":1,\"params\":{\"argv\":[\"uname\",\"-a\"],\"distro\":\"\",\"timeout_s\":120},\"risk\":\"unmediated\"}",
+   "reason": "risk=unmediated"
+  }
+ },
+ "flutter_devices": {
+  "tool": "flutter_devices",
+  "args": {},
+  "expect": "ok",
+  "got": "error",
+  "pass": false,
+  "seconds": 0.06,
+  "result": [
+   "Error executing tool flutter_devices: [WinError 193] %1 is not a valid Win32 application"
+  ]
+ },
+ "control_status": {
+  "tool": "control_status",
+  "args": {},
+  "expect": "ok",
+  "got": "ok",
+  "pass": true,
+  "seconds": 0.06,
+  "result": {
+   "result": {
+    "product": "Personal DC",
+    "version": "2.2",
+    "profile": "personal-dc-ext (experimental)",
+    "port": 18790,
+    "control": {
+     "state": "OK",
+     "seq": 3,
+     "epoch": 1,
+     "emergency_stop": false,
+     "modules": {
+      "android": true,
+      "desktop": true,
+      "devtools": true,
+      "docker": true,
+      "file_deletion": true,
+      "filesystem": true,
+      "flutter": true,
+      "git": true,
+      "network": true,
+      "software_install": true,
+      "ssh": true,
+      "system": true,
+      "terminal": true,
+      "wsl": true
+     },
+     "grants": {
+      "adb_routine": true,
+      "dev_build_test": true,
+      "network_diag": true,
+      "terminal_catalog": true
+     },
+     "scopes": {
+      "android_device_dirs": [
+       "/sdcard/Download/pdc_test",
+       "/data/local/tmp/pdc"
+      ],
+      "android_test_packages": [
+       "dev.personaldc."
+      ],
+      "apk_dirs": [
+       "D:\\tmp\\pdc_ext_live\\apk",
+       "D:\\Repo\\Personal_DC\\tests_ext\\fixtures"
+      ],
+      "fs_roots": [
+       "C:\\Users\\koros",
+       "D:\\"
+      ],
+      "trusted_projects": []
+     },
+     "updated_at": "2026-12-01T14:32:11+00:00",
+     "updated_by": "test-harness"
+    },
+    "running": [],
+    "recent": [
+     {
+      "id": "op-909398391149",
+      "tool": "flutter_devices",
+      "modules": [
+       "devtools",
+       "flutter"
+      ],
+      "risk": "routine",
+      "state": "running",
+      "running_s": 0.0,
+      "cancellable": false,
+      "result": "ERROR",
+      "ended": "2026-12-01T14:40:54+00:00"
+     },
+     {
+      "id": "op-cf1739a379a6",
+      "tool": "wsl_list",
+      "modules": [
+       "devtools",
+       "wsl"
+      ],
+      "risk": "routine",
+      "state": "running",
+      "running_s": 1.0,
+      "cancellable": false,
+      "result": "OK",
+      "ended": "2026-12-01T14:40:54+00:00"
+     },
+     {
+      "id": "op-2a704adcd17e",
+      "tool": "docker_ps",
+      "modules": [
+       "devtools",
+       "docker"
+      ],
+      "risk": "routine",
+      "state": "running",
+      "running_s": 0.0,
+      "cancellable": false,
+      "result": "ERROR",
+      "ended": "2026-12-01T14:40:52+00:00"
+     },
+     {
+      "id": "op-0dc6162e9fb6",
+      "tool": "project_git_log",
+      "modules": [
+       "devtools",
+       "git"
+      ],
+      "risk": "routine",
+      "state": "running",
+      "running_s": 0.6,
+      "cancellable": false,
+      "result": "OK",
+      "ended": "2026-12-01T14:40:52+00:00"
+     },
+     {
+      "id": "op-cc0418e2dc92",
+      "tool": "dev_toolchain_versions",
+      "modules": [
+       "devtools"
+      ],
+      "risk": "routine",
+      "state": "running",
+      "running_s": 2.8,
+      "cancellable": false,
+      "result": "ERROR",
+      "ended": "2026-12-01T14:40:52+00:00"
+     },
+     {
+      "id": "op-0f65a474e11a",
+      "tool": "ssh_hosts_list",
+      "modules": [
+       "network",
+       "ssh"
+      ],
+      "risk": "routine",
+      "state": "running",
+      "running_s": 0.0,
+      "cancellable": false,
+      "result": "OK",
+      "ended": "2026-12-01T14:40:49+00:00"
+     },
+     {
+      "id": "op-801477fc8cfb",
+      "tool": "net_diagnostics",
+      "modules": [
+       "network"
+      ],
+      "risk": "routine",
+      "state": "running",
+      "running_s": 0.0,
+      "cancellable": false,
+      "result": "OK",
+      "ended": "2026-12-01T14:40:49+00:00"
+     },
+     {
+      "id": "op-5cd7f8edb9db",
+      "tool": "net_diagnostics",
+      "modules": [
+       "network"
+      ],
+      "risk": "routine",
+      "state": "running",
+      "running_s": 0.0,
+      "cancellable": false,
+      "result": "OK",
+      "ended": "2026-12-01T14:40:49+00:00"
+     },
+     {
+      "id": "op-051bd5359dbf",
+      "tool": "startup_items",
+      "modules": [
+       "system"
+      ],
+      "risk": "routine",
+      "state": "running",
+      "running_s": 0.0,
+      "cancellable": false,
+      "result": "OK",
+      "ended": "2026-12-01T14:40:48+00:00"
+     },
+     {
+      "id": "op-549cf81e4bbc",
+      "tool": "scheduled_tasks_list",
+      "modules": [
+       "system"
+      ],
+      "risk": "routine",
+      "state": "running",
+      "running_s": 17.3,
+      "cancellable": false,
+      "result": "OK",
+      "ended": "2026-12-01T14:40:48+00:00"
+     }
+    ],
+    "modules": [
+     {
+      "key": "terminal",
+      "name": "Windows Terminal",
+      "parent": null,
+      "description": "PowerShell, CMD, Python, Bash/WSL and executables: catalog commands, async jobs, interactive sessions. Free-form scripts always need an operator approval."
+     },
+     {
+      "key": "filesystem",
+      "name": "File System",
+      "parent": null,
+      "description": "Read, write, search, copy, move, archives, checksums and binary transfer inside owner scopes."
+     },
+     {
+      "key": "android",
+      "name": "Android / ADB",
+      "parent": null,
+      "description": "Device discovery, info, metrics, screenshots, recording, logcat, test APKs, file transfer."
+     },
+     {
+      "key": "desktop",
+      "name": "Desktop Control",
+      "parent": null,
+      "description": "Screenshots, windows, mouse and keyboard, UI Automation tree, app launch, clipboard."
+     },
+     {
+      "key": "system",
+      "name": "System Management",
+      "parent": null,
+      "description": "Processes, services, registry (read), scheduled tasks, startup items, hardware inventory."
+     },
+     {
+      "key": "devtools",
+      "name": "Development Tools",
+      "parent": null,
+      "description": "Toolchain versions and the parent switch for Git, Docker, WSL and Flutter."
+     },
+     {
+      "key": "network",
+      "name": "Network Management",
+      "parent": null,
+      "description": "Network, DNS and port diagnostics; parent switch for SSH."
+     },
+     {
+      "key": "software_install",
+      "name": "Software Installation",
+      "parent": "system",
+      "description": "Installer verification and deployment plans; every install needs an operator approval."
+     },
+     {
+      "key": "file_deletion",
+      "name": "File Deletion",
+      "parent": "filesystem",
+      "description": "Deleting files and folders inside scopes; every deletion needs an operator approval."
+     },
+     {
+      "key": "ssh",
+      "name": "SSH",
+      "parent": "network",
+      "description": "Commands and file copy to allowlisted SSH hosts only."
+     },
+     {
+      "key": "git",
+      "name": "Git",
+      "parent": "devtools",
+      "description": "Status, diff, log, branch, stage, commit; push needs an approval."
+     },
+     {
+      "key": "docker",
+      "name": "Docker",
+      "parent": "devtools",
+      "description": "Containers, images, logs; compose up/down need an approval."
+     },
+     {
+      "key": "wsl",
+      "name": "WSL",
+      "parent": "devtools",
+      "description": "Distribution list; commands inside WSL need an operator approval."
+     },
+     {
+      "key": "flutter",
+      "name": "Flutter",
+      "parent": "devtools",
+      "description": "Doctor, devices, tests, integration tests and APK builds."
+     }
+    ],
+    "not_mediated": {
+     "paths": [
+      "command_execute/command_start with shell=powershell|cmd",
+      "exec of interpreters (python, node, pwsh, cmd, wscript...) or of any executable outside the catalog",
+      "terminal_session_*",
+      "wsl_exec",
+      "desktop_app_launch of an arbitrary path"
+     ],
+     "rule": "each call needs an operator approval and is refused while any module is OFF"
+    },
+    "not_haltable": [
+     "remote ssh commands already sent",
+     "containers left running by docker_compose_up",
+     "work inside WSL after the wsl.exe client is killed"
+    ],
+    "trust_boundary": "same Windows user as the owner; tampering is detected (HMAC, fail closed) but this is not OS-level isolation"
+   }
+  }
+ }
+}
