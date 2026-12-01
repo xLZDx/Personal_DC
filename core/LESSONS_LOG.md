@@ -98,3 +98,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: round-4 parallel cancellation ran GATE.cancel in bare threads; an exception there no longer reached the watcher's error counter and the op stayed marked cancelled with no callbacks run. silent-failure-hunter found it on the fix check; now each worker catches, counts, audits CANCEL_FAILED and re-arms the op (6 new tests, 256 pass).
 - **Root cause**: I parallelised the call without carrying over the error handling the serial path got from its caller. Layer that caught it: silent-failure-hunter (fix-check review).
 - Rule next time: when a call moves into a thread, give the thread target its own try/except that reports to the same counters and audit as the old caller, and restore any state set before the failure.
+
+## 2026-12-01 -- EXT-04 code committed under another story ID
+- **Kind**: SHORTCOMING
+- **Facts**: the ledger had EXT-04 as todo at sprint end although its code and tests existed, because the module was committed together with another story.
+- **Root cause**: I grouped several stories per commit and used one `Task:` trailer. Layer that caught it: ledger status at sprint close.
+- Rule next time: one story per commit, or commit each module with its own `Task:` trailer as soon as it is done.

@@ -28,3 +28,11 @@ is installed, launched or changed; ADB install/launch acceptance uses the Person
   A1-A10 on both phones, D1, D2, V1-V5, M4, M5, P1-P2.
 - Not runnable here, recorded as NOT_RUN with reason: SSH smoke if no allowlisted host answers; Docker if the
   daemon is stopped.
+
+## Traceability (story -> commits, tests, live evidence)
+
+The code of these stories landed in commits that named another story of the sprint; this table links them.
+
+| ID | Code commits | Tests | Live evidence |
+|---|---|---|---|
+| EXT-04 | da60685 (mod_terminal, proc, classify), 8c459d6, 205ad09, dea931f, 336fa92, f6bb0e3 | tests_ext/test_ext04_terminal.py (33), test_ext13/test_ext14 terminal and classify sections | smoke terminal_* cases 30/30; bypass attempts in 07_TEST_EVIDENCE.md §5 |
