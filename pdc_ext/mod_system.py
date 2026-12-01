@@ -152,14 +152,34 @@ def process_kill(pid: int, approval_id: str | None = None) -> dict[str, Any]:
     # PM-S1-27-R2: the descendants are listed BEFORE the protected inventory is taken, so every one of them is
     # classified by it; none may be protected, and the tree must not have grown by the time of the kill
     # (a descendant that the inventory never saw is unverified -> refused).
-    before = {d for d, _ in procs.descendants(pid, created)}
+    # PM-S1-27-R3: the tree is enumerated ONCE; only these verified identities (pid, creation time, image) are
+    # ever terminated, one by one (children first) with an identity re-check right before each kill. The tree is
+    # never enumerated again for killing (terminate_tree is not used).
+    targets = [(d, c, procs.image_path(d) or "") for d, c in procs.descendants(pid, created)]
     protected = protected_pids()  # re-checked: a protected process may have appeared in the tree meanwhile
-    if pid in protected or before & protected:
+    if pid in protected or {t[0] for t in targets} & protected:
         raise ValueError("PROTECTED_PROCESS")
     checkpoint()
-    if {d for d, _ in procs.descendants(pid, created)} - before:
-        raise ValueError("PROTECTED_DESCENDANT_UNVERIFIED")
-    return {"pid": pid, "created": created, "image": image, "terminated": procs.terminate_tree(pid, created)}
+    verified = {t[0] for t in targets} | {pid}
+    terminated: list[int] = []
+    gone_or_reused: list[int] = []
+
+    def _kill(tpid: int, tcreated: int, timage: str) -> None:
+        now_image = procs.image_path(tpid) or ""
+        if now_image.casefold() != timage.casefold() or not procs.terminate_exact(tpid, tcreated):
+            gone_or_reused.append(tpid)  # terminate_exact re-checks the creation time on its own handle
+        else:
+            terminated.append(tpid)
+
+    for tpid, tcreated, timage in reversed(targets):
+        _kill(tpid, tcreated, timage)
+    # Anything alive under the root that was not in the verified set is reported, never killed.
+    unverified = [{"pid": d, "image": procs.image_path(d) or ""}
+                  for d, _ in procs.descendants(pid, created) if d not in verified]
+    _kill(pid, created, image)
+    return {"pid": pid, "created": created, "image": image, "terminated": terminated,
+            "gone_or_reused": gone_or_reused, "unverified_descendants": unverified,
+            "status": "PARTIAL" if unverified else "OK"}
 
 
 @gated({"system"})

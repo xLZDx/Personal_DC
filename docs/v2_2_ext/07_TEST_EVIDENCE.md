@@ -108,3 +108,9 @@ Not covered by unit tests (need a device or too slow), covered live in §4/§5 o
 | `adb_install` of a non-test package | Not allowed on the owner's phones during testing; approval path shown with `adb_app_start com.android.settings` |
 | Full test suites, lint, typecheck, CI | Prohibited by the operator |
 | GPT-PM review | External AI reviewer not authorized for this project brief |
+
+## GPT-PM round 3 fixes (11 findings)
+
+- functional-test-reviewer, named files only: `python -m pytest tests_ext/test_ext02_control_state.py tests_ext/test_ext03_gate.py tests_ext/test_ext04_terminal.py tests_ext/test_ext06_filesystem.py tests_ext/test_ext13_review_regressions.py tests_ext/test_ext14_round3_regressions.py tests_ext/test_ext15_gptpm_round1.py tests_ext/test_ext16_gptpm_round2.py tests_ext/test_ext17_gptpm_round3.py -q -p no:cacheprovider -W ignore -o addopts=""` -> `581 passed in 239.97s (0:03:59)`. The first run had `4 failed, 577 passed`: one product bug (`scope.publish(replace=True)` left its temp file when the pre-publication check raised a non-OSError); fixed, re-run green. New: tests_ext/test_ext17_gptpm_round3.py (126 tests, at least one per finding).
+- Live (experimental server restarted, orphans stopped 0 failed 0): `scripts_v2/ext_smoke.py` 31/31 (evidence/smoke-20261201-220509.json, redacted; the terminal git case now expects an approval); both phones: push into the canonical directory and byte-identical pull; production 18765 PID 34940 and 18080 PID 53740 unchanged.
+- Not covered: real Flutter/Gradle, real SSH hosts and a real Docker volume collision (faked or skipped in tests); audit tamper detection relies on file size and mtime, so a tamper that restores both is not detected.

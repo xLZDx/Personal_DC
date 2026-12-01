@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .classify import classify_argv, classify_shell, trusted_tool
-from .gate import GATE, Cancelled, current_op, file_sha256, gated
+from .gate import GATE, Cancelled, TreeUnverified, current_op, file_sha256, gated
 from .scope import fs_path, mentions_protected_state
 from .proc import child_env
 
@@ -61,10 +61,11 @@ def _classify(params: dict[str, Any]) -> tuple[set[str], str]:
     if shell == "exec":
         argv = params.get("argv") or []
         mods, risk, exe = classify_argv(argv)
-        if "git" in mods and risk == "routine":
-            cwd = Path(_cwd(params.get("cwd", "")))
-            if git_read_risk(cwd):
-                risk = "unmediated"  # repository config can launch programs from a read command
+        if "git" in mods:
+            # PM-S1-02-R3: git run through the terminal catalog has neither the hardened environment
+            # (GIT_CONFIG_GLOBAL/NOSYSTEM, pinned git) nor a config check that trusts nothing: never routine.
+            # The dedicated project_git_status / project_git_log / project_git_diff tools (mod_dev) are the routine path.
+            risk = "unmediated"
         if risk != "routine":  # the approval digest covers the exact executable and script content
             params["bound_files_sha256"] = _bound_files(argv, exe, _cwd(params.get("cwd", "")))
         return mods, risk
@@ -135,8 +136,9 @@ def command_execute(shell: str = "exec", argv: list[str] | None = None, command:
     """Run a command to completion with bounded output and its exit code.
 
     shell: exec (argument vector in ``argv``, no shell), powershell or cmd (free text in ``command``).
-    Catalog commands (System32 diagnostics, git read subcommands, adb devices, docker/compose read,
-    flutter/wsl info, tool --version) run under the owner's standing grant. Any other executable, any
+    Catalog commands (System32 diagnostics, adb devices, docker/compose read, flutter/wsl info,
+    tool --version) run under the owner's standing grant. git is NOT in the routine catalog: use the project_git_status,
+    project_git_log and project_git_diff tools. Any other executable, any git command,
     PowerShell/CMD text and any interpreter is *unmediated*: it needs a one-time operator approval
     (returned as APPROVAL_REQUIRED with approval_id) and is refused while any module is OFF.
     Disabled modules and Emergency Stop cancel the process tree.
@@ -180,11 +182,44 @@ def command_start(shell: str = "exec", argv: list[str] | None = None, command: s
     return {"status": "STARTED", **command_tools.public_meta(managed.meta)}
 
 
+def _tree_problem(meta: dict[str, Any]) -> str | None:
+    """PM-S1-18-R3 / PM-S1-17-R3: why the process tree of a TERMINAL record is not verifiably gone, or None.
+    Checked: an unfinished stop, the root and every recorded descendant by (pid, creation time) identity, and
+    the named Job (members; unreachable without a clean marker counts as unverifiable)."""
+    from dc_v2.winops import process_tools as pt
+
+    if meta.get("stop_incomplete"):
+        return f"STOP_INCOMPLETE:{meta.get('stop_incomplete')}"
+    pid, created = meta.get("pid"), meta.get("created")
+    if pid and created and procs.is_alive(pid, created):
+        return "ROOT_STILL_ALIVE"
+    for item in meta.get("orphans") or []:
+        if not isinstance(item, dict) or procs.is_alive(item.get("pid"), item.get("created")):
+            return "ORPHAN_STILL_ALIVE"
+    if meta.get("job_name") and not pt._holder_clean(meta):
+        job = pt._open_owned_job(meta)
+        if job is None:
+            return "JOB_UNREACHABLE"
+        try:
+            if [p for p in job.pids() if not pt._is_root(meta, p)] or not job.query_ok:
+                return "JOB_MEMBERS_ALIVE"
+        finally:
+            job.close()
+    return None
+
+
 def _background_done(managed: Any) -> Any:
-    """Watcher done_check of command_start: (done, result) so a non-zero exit is finished FAILED."""
+    """Watcher done_check of command_start: (done, result) so a non-zero exit is finished FAILED.
+
+    PM-S1-18-R3: a terminal state counts as done only when the process tree is verifiably gone; otherwise
+    TreeUnverified makes the watcher cancel the op (the stop is retried up to CANCEL_MAX_ATTEMPTS) and keep it
+    registered until that cancellation is settled."""
     state = managed.meta["state"]
     if state not in TERMINAL:
         return False
+    problem = _tree_problem(managed.meta)
+    if problem:
+        raise TreeUnverified(f"TERMINATION_UNVERIFIED:{problem}")
     if state == "stopped":  # command_cancel or a stop by the owner
         return True, "STOPPED"
     result: dict[str, Any] = {"exit_code": managed.meta.get("exit_code"), "timed_out": state == "timed_out"}
@@ -397,8 +432,61 @@ def reconcile_orphans() -> dict[str, Any]:
             (stopped if res.get("status") in ("STOPPED", "ALREADY_EXITED") else failed).append(row)
         except Exception as exc:
             failed.append({"id": pid_id, "error": f"{type(exc).__name__}: {exc}"[:300]})
+    # PM-S1-17-R3: inventory EVERY record of the managed store, not only the re-adopted running ones: a root
+    # that exited before the restart (exited_unknown) may have left surviving Job members, and a corrupt
+    # record cannot be proven clean. Anything unverifiable is reported in ``failed`` (startup is refused).
+    done_ids = {m.meta.get("id") for m in survivors}
+    try:
+        _reconcile_store(done_ids, stopped, failed)
+    except Exception as exc:
+        failed.append({"error": f"INVENTORY_FAILED:{type(exc).__name__}: {exc}"[:300]})
     GATE._audit_safe("reconcile", "FAILED" if failed else "OK", stopped=stopped, failed=failed)
     return {"stopped": stopped, "failed": failed}
+
+
+def _reconcile_store(skip_ids: set[Any], stopped: list[dict[str, Any]], failed: list[dict[str, Any]]) -> None:
+    """Walk the managed-process store directly (production helpers): terminate and verify every record whose
+    tree is not verifiably gone; a corrupt/unreadable record is unverifiable (listed by file name only)."""
+    from dc_v2.winops import process_tools as pt
+    from dc_v2.winops.common import PolicyError, read_json, state_subdir, valid_id
+
+    for directory in sorted(state_subdir("procs").iterdir()):
+        if not directory.is_dir() or not valid_id(directory.name) or directory.name in skip_ids:
+            continue
+        meta_file = directory / "meta.json"
+        try:
+            meta = read_json(meta_file, None)
+        except (PolicyError, OSError) as exc:
+            failed.append({"record": f"{directory.name}/{meta_file.name}", "status": "UNVERIFIABLE",
+                           "error": type(exc).__name__})
+            continue
+        if meta is None:
+            continue  # no metadata was ever written: nothing was recorded that could be terminated
+        if not isinstance(meta, dict):
+            failed.append({"record": f"{directory.name}/{meta_file.name}", "status": "UNVERIFIABLE",
+                           "error": "NOT_A_RECORD"})
+            continue
+        try:
+            problem = _tree_problem(meta) if meta.get("state") in TERMINAL else "NOT_TERMINAL:" + str(meta.get("state"))
+            if problem is None:
+                continue
+            managed = pt.get_managed(directory.name)  # registry entry, or the historical record from disk
+            if managed.meta.get("state") not in TERMINAL:
+                row = {"id": directory.name, "state": managed.meta.get("state"), "status": "STOP_INCOMPLETE",
+                       "problem": problem}
+                failed.append(row)
+                continue
+            res = _stop_verified(managed, "pdc_ext_restart_authorization_unverifiable")
+            after = _tree_problem(managed.meta)
+            row = {"id": directory.name, "pid": managed.meta.get("pid"), "state": managed.meta.get("state"),
+                   "status": res.get("status") if after is None else "STOP_INCOMPLETE", "problem": problem}
+            if after is None and res.get("status") in ("STOPPED", "ALREADY_EXITED"):
+                stopped.append(row)
+            else:
+                row["after"] = after
+                failed.append(row)
+        except Exception as exc:
+            failed.append({"id": directory.name, "error": f"{type(exc).__name__}: {exc}"[:300]})
 
 
 def _purge_closed() -> None:

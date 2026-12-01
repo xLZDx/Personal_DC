@@ -21,7 +21,7 @@ from typing import Any
 
 from .gate import checkpoint, current_op, gated
 from .scope import (NAMESPACE_LOCK, copy_file_new, entry_ok, existing_dest_classify, fs_path, is_link,
-                    lstat_identity, open_verified, publish, rename_new, scoped_walk, temp_beside,
+                    lstat_identity, open_verified, _pre_publish, publish, rename_new, scoped_walk, temp_beside,
                     write_bytes_new)
 
 import personal_dc.server as v1
@@ -235,9 +235,11 @@ def fs_move(source: str, destination: str, overwrite: bool = False, approval_id:
                 raise ValueError("DESTINATION_EXISTS")
             if is_link(dst) or not dst.is_file() or src.is_dir():
                 raise ValueError("REPLACE_ONLY_FILE_WITH_FILE")
+            _pre_publish(src, dst)
             os.replace(src, dst)  # approved replacement
             return {"source": str(src), "destination": str(dst)}
         try:
+            _pre_publish(src, dst)
             os.rename(src, dst)  # Windows: fails when the destination exists, so never overwrites
         except FileExistsError:
             raise ValueError("DESTINATION_EXISTS") from None
@@ -328,23 +330,15 @@ def fs_archive_extract(zip_path: str, destination: str) -> dict[str, Any]:
             infos = zf.infolist()
             if len(infos) > MAX_ARCHIVE_ENTRIES or sum(i.file_size for i in infos) > MAX_ARCHIVE_BYTES:
                 raise ValueError("ARCHIVE_TOO_LARGE")
-            root = os.path.normcase(os.path.abspath(dest))
-            for info in infos:
-                name = info.filename
-                target = os.path.normcase(os.path.abspath(os.path.join(dest, name)))
-                if name.startswith(("/", "\\")) or ":" in name or not (target == root or target.startswith(root + os.sep)):
-                    raise ValueError(f"ZIP_SLIP_REFUSED:{name[:120]}")
-                if target != root and not entry_ok(os.path.join(dest, name), write=True):
-                    # protected names (.env, keys, .ssh ...), protected code or state: refused before any write
-                    raise ValueError(f"ARCHIVE_ENTRY_REFUSED:{name[:120]}")
+            plan = _zip_plan(infos, dest)
             # A new destination is staged beside it (published by one directory rename); an existing empty
             # destination gets the staging folder inside it (its parent may lie outside the owner's scope).
             staging = _make_staging(dest if existed else dest.parent)
             try:
-                for i, info in enumerate(infos):
+                for i, (info, parts) in enumerate(plan):
                     if i % 200 == 0:
                         checkpoint()
-                    zf.extract(info, staging)
+                    _zip_write(zf, info, parts, staging)
                 checkpoint()
                 if existed:
                     _publish_entries(staging, dest)
@@ -354,6 +348,50 @@ def fs_archive_extract(zip_path: str, destination: str) -> dict[str, Any]:
                 _discard_staging(staging)
                 raise
         return {"destination": str(dest), "entries": len(infos)}
+
+
+def _zip_plan(infos: list[zipfile.ZipInfo], final_root: Path) -> list[tuple[zipfile.ZipInfo, tuple[str, ...]]]:
+    """PM-S1-03-R3: validate every member name ourselves (``ZipFile.extract`` sanitizes names on its own, so
+    the validated and the written path could differ). Returns (info, components); any bad member refuses the
+    whole archive."""
+    seen: set[tuple[str, ...]] = set()
+    plan: list[tuple[zipfile.ZipInfo, tuple[str, ...]]] = []
+    for info in infos:
+        name = info.filename
+        bad = (not name or "\\" in name or "\x00" in name or ":" in name or name.startswith("/"))
+        parts = tuple(name[:-1].split("/") if name.endswith("/") else name.split("/")) if not bad else ()
+        if bad or not parts or any(c in ("", ".", "..") or c != c.rstrip(" .") for c in parts):
+            raise ValueError(f"ZIP_SLIP_REFUSED:{name[:120]}")
+        if stat.S_ISLNK((info.external_attr >> 16) & 0xFFFF):
+            raise ValueError(f"ARCHIVE_ENTRY_REFUSED:{name[:120]}")
+        key = tuple(c.casefold() for c in parts)
+        if key in seen:
+            raise ValueError(f"ARCHIVE_DUPLICATE_ENTRY:{name[:120]}")
+        seen.add(key)
+        if not entry_ok(final_root.joinpath(*parts), write=True):
+            # protected names (.env, keys, .ssh ...), protected code or state: refused before any write
+            raise ValueError(f"ARCHIVE_ENTRY_REFUSED:{name[:120]}")
+        plan.append((info, parts))
+    return plan
+
+
+def _zip_write(zf: zipfile.ZipFile, info: zipfile.ZipInfo, parts: tuple[str, ...], staging: Path) -> None:
+    """Write one validated member into the staging folder: exclusive create, streamed, size-bounded."""
+    target = staging.joinpath(*parts)
+    root = os.path.normcase(os.path.abspath(staging))
+    if not os.path.normcase(os.path.abspath(target)).startswith(root + os.sep):
+        raise ValueError(f"ZIP_SLIP_REFUSED:{info.filename[:120]}")
+    if info.is_dir():
+        os.makedirs(target, exist_ok=True)
+        return
+    os.makedirs(target.parent, exist_ok=True)
+    written = 0
+    with zf.open(info) as src, open(target, "xb") as out:
+        for block in iter(lambda: src.read(1 << 20), b""):
+            written += len(block)
+            if written > info.file_size:
+                raise ValueError("ARCHIVE_TOO_LARGE")
+            out.write(block)
 
 
 def _make_staging(parent: Path) -> Path:
@@ -382,7 +420,7 @@ def _publish_entries(staging: Path, dest: Path) -> None:
     except BaseException:
         for name in reversed(done):
             with contextlib.suppress(OSError, ValueError):
-                rename_new(dest / name, staging / name)
+                rename_new(dest / name, staging / name, recheck=False)
         raise
 
 
@@ -484,7 +522,7 @@ def fs_delete(path: str, approval_id: str | None = None) -> dict[str, Any]:
         refusal = _recycle_available(p)
         if refusal:  # never a permanent delete
             raise ValueError(refusal)
-        checkpoint()
+        _pre_publish(p)
         _recycle(p)
         if p.exists():
             return {"status": "FAILED", "path": str(p), "code": "RECYCLE_DID_NOT_REMOVE_PATH", "exists_after": True}

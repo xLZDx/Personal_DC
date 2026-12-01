@@ -67,14 +67,14 @@ def _plain_tool(name: str, called: list):
 @pytest.mark.parametrize("change,code", [
     ("estop", "EMERGENCY_STOP"),
     ("module_off", "MODULE_DISABLED:terminal"),
-    ("unrelated_restriction", "ADMISSION_STALE"),
+    ("owner_scope_change", "SCOPE_CHANGED"),  # PM-S1-06-R3: a scope change is its own refusal code
 ])
 def test_pm06_state_change_between_admit_and_call_tool_never_runs(owner_store, monkeypatch, change, code):
     name, called = _uniq("stale"), []
     actions = {
         "estop": lambda: owner_store.emergency_stop(actor="tray"),
         "module_off": lambda: owner_store.set_module("terminal", False, actor="tray"),
-        "unrelated_restriction": lambda: owner_store.set_scope("android_test_packages", [], actor="tray"),
+        "owner_scope_change": lambda: owner_store.set_scope("android_test_packages", [], actor="tray"),
     }
     fired = _hook_after_admit(monkeypatch, name, actions[change])
     res = _plain_tool(name, called)()
@@ -713,7 +713,7 @@ def test_pm11_capture_default_names_unique():
     assert len(names) == 500
 
 
-def test_pm11_publish_new_never_overwrites(workdir):
+def test_pm11_publish_new_never_overwrites(owner_store, workdir):
     from pdc_ext.scope import write_bytes_new
 
     dest = workdir / "cap.png"
@@ -999,7 +999,8 @@ def kill_env(monkeypatch):
     monkeypatch.setattr(mod_system, "protected_pids", lambda: set())
     monkeypatch.setattr(mod_system.procs, "creation_time", creation_time)
     monkeypatch.setattr(mod_system.procs, "image_path", lambda pid: r"C:\apps\worker.exe")
-    monkeypatch.setattr(mod_system.procs, "terminate_tree", lambda pid, created: st["terminated"].append(
+    # PM-S1-27-R3: only verified identities are killed, one by one (terminate_tree is never used)
+    monkeypatch.setattr(mod_system.procs, "terminate_exact", lambda pid, created: st["terminated"].append(
         (pid, created)) or True)
     return st
 

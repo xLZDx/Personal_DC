@@ -10,6 +10,7 @@ import site
 import stat
 import sys
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -58,6 +59,58 @@ def _tool_roots() -> list[str]:
     return [*TOOL_DIRS, FLUTTER_ROOT, ANDROID_SDK]
 
 
+# PM-S1-08-R3: roots of projects that run an execution right now; writes inside them are refused.
+_BUSY: dict[str, list[int]] = {}  # normalized realpath -> [owner thread id, re-entry depth]
+_BUSY_CV = threading.Condition()
+
+
+def _busy_norm(p: Path | str) -> str:
+    return os.path.normcase(os.path.realpath(os.fspath(p))).rstrip(chr(92) + "/")
+
+
+@contextlib.contextmanager
+def exec_guard(project: Path | str, *, timeout: float = 5.0):
+    """Mark ``project`` busy for the duration of an execution. Re-entrant for the same thread; another thread
+    waits at most ``timeout`` seconds, then PROJECT_BUSY. While active, :func:`fs_path` (write) and every
+    publication helper refuse destinations inside the project (PROJECT_BUSY)."""
+    key, me = _busy_norm(project), threading.get_ident()
+    deadline = time.monotonic() + timeout
+    with _BUSY_CV:
+        while True:
+            ent = _BUSY.get(key)
+            if ent is None:
+                _BUSY[key] = [me, 1]
+                break
+            if ent[0] == me:
+                ent[1] += 1
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise PermissionError("PROJECT_BUSY")
+            _BUSY_CV.wait(remaining)
+    try:
+        yield
+    finally:
+        with _BUSY_CV:
+            ent = _BUSY[key]
+            ent[1] -= 1
+            if ent[1] <= 0:
+                del _BUSY[key]
+                _BUSY_CV.notify_all()
+
+
+def _busy_check(path: Path | str) -> None:
+    """Refuse (PROJECT_BUSY) a path inside a busy project root, or an ancestor of one (move/delete of it)."""
+    with _BUSY_CV:
+        roots = list(_BUSY)
+    if not roots:
+        return
+    p = _busy_norm(path)
+    for r in roots:
+        if p == r or p.startswith(r + os.sep) or r.startswith(p + os.sep):
+            raise PermissionError("PROJECT_BUSY")
+
+
 def fs_path(raw: str, *, write: bool = False) -> Path:
     """Resolve ``raw`` safely; refuse anything outside the owner's roots or inside extension state.
 
@@ -73,6 +126,8 @@ def fs_path(raw: str, *, write: bool = False) -> Path:
         raise ValueError("PATH_IN_PROTECTED_CONTROL_STATE")
     if write and (write_protected(path) or _under(str(state_root()), [str(path)])):
         raise ValueError("PATH_IN_PROTECTED_CODE")
+    if write:
+        _busy_check(path)
     return path
 
 
@@ -168,12 +223,26 @@ def temp_beside(dest: Path) -> tuple[Path, Any]:
     raise OSError("TEMP_NAME_COLLISION")
 
 
-def rename_new(src: Path | str, dest: Path | str) -> None:
+def _pre_publish(*paths: Path | str) -> None:
+    """PM-S1-06-R3: right before the final publication step: busy project, the operation is still allowed
+    (checkpoint is a no-op outside an operation) and the destination is still in scope (``fs_path`` write)."""
+    from .gate import checkpoint
+
+    for p in paths:
+        _busy_check(p)
+    checkpoint()
+    for p in paths:
+        fs_path(str(p), write=True)
+
+
+def rename_new(src: Path | str, dest: Path | str, *, recheck: bool = True) -> None:
     """No-replace rename (file or directory): Windows ``os.rename`` is MoveFileEx without
     MOVEFILE_REPLACE_EXISTING and fails when ``dest`` exists -> ``DESTINATION_EXISTS``. Refused on other
     platforms, where ``os.rename`` silently replaces (fail closed)."""
     if os.name != "nt":
         raise OSError("NO_REPLACE_RENAME_UNAVAILABLE")
+    if recheck:
+        _pre_publish(dest)
     try:
         os.rename(src, dest)
     except FileExistsError:
@@ -185,12 +254,13 @@ def publish_new(tmp: Path, dest: Path) -> None:
     overwrite). ``os.link`` fails if the name exists; without hard links (PM-S1-10-R2) a no-replace rename
     publishes it, which also fails if the name exists. ``tmp`` is gone afterwards in every outcome."""
     try:
+        _pre_publish(dest)
         try:
             os.link(tmp, dest)
         except FileExistsError:
             raise ValueError("DESTINATION_EXISTS") from None
         except OSError:
-            rename_new(tmp, dest)
+            rename_new(tmp, dest, recheck=False)
     finally:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
@@ -200,8 +270,9 @@ def publish(tmp: Path, dest: Path, *, replace: bool) -> None:
     """``replace=True`` only on the approved destructive path (atomic replacement); otherwise no overwrite."""
     if replace:
         try:
+            _pre_publish(dest)
             os.replace(tmp, dest)
-        except OSError:
+        except BaseException:  # PM-S1-06-R3: scope/state/busy refusals (not only OSError) must not leave the temp file
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
             raise

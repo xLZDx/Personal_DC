@@ -119,6 +119,14 @@ the pinned Git installation.
 - Catalog commands (routine, no prompt) count only when the program is a real `.exe` in its own folder
   (System32, Git `cmd`, Android SDK `platform-tools`, Docker `resources\bin`, Flutter `bin`, OpenSSH); a renamed
   script, a copy elsewhere or a program in another tool's folder needs an approval.
+- `git` is not a routine terminal command: the terminal runs the production command runner, which does not use the hardened Git
+  environment, so every `git ...` typed in the terminal needs an approval. Use the dedicated `project_git_status`, `project_git_log`, `project_git_diff` tools for routine work.
+- Docker Compose: named volumes, custom networks, external resources and `build:` are not supported (a named volume could silently reuse an
+  existing Docker volume bound outside your scope); bind mounts inside the scope and anonymous volumes are.
+- While a Flutter test or build of a project runs, other extension tools cannot write into that project (`PROJECT_BUSY`); programs you approved
+  in the terminal are not covered by that exclusion.
+- `process_kill` of a tree terminates only the processes verified before the kill (PID plus creation time). A child that appeared later is
+  never killed unverified; the result then says `PARTIAL` and lists it in `unverified_descendants`.
 - A closed terminal session stays readable (final output, `closed: true`) for 10 minutes.
 - The owner console exits with code 3 when a change took effect but its audit record or the approval
   denial failed (`audit_error`, `approvals_deny_failed` in the output).

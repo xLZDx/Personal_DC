@@ -580,13 +580,13 @@ def test_r2_07_external_volume_refused(owner_store):
     cfg = {**_svc(volumes=[{"type": "volume", "source": "data", "target": "/d"}]),
            "volumes": {"data": {"external": True, "name": "data"}}}
     bad = mod_dev.compose_config_problems(cfg)
-    assert any("external" in b and "data" in b for b in bad), bad
+    assert any("NAMED_VOLUME" in b and "data" in b for b in bad), bad  # PM-S1-07-R3: every named volume
 
 
 def test_r2_07_external_network_refused(owner_store):
     cfg = {**_svc(), "networks": {"outer": {"external": True, "name": "outer"}}}
     bad = mod_dev.compose_config_problems(cfg)
-    assert any("external" in b and "outer" in b for b in bad), bad
+    assert any("NAMED_NETWORK" in b and "outer" in b for b in bad), bad  # PM-S1-07-R3
 
 
 def test_r2_07_build_refused_for_up(owner_store, workdir):
@@ -632,7 +632,7 @@ def test_r2_07_plain_image_with_in_scope_bind_accepted(owner_store, workdir):
     (src / "sub").mkdir(parents=True)
     (src / "sub" / "a.txt").write_text("a", encoding="utf-8")
     cfg = {**_svc(volumes=[{"type": "bind", "source": str(src), "target": "/w", "read_only": True}]),
-           "volumes": {"cache": {}}, "networks": {"default": {"driver": "bridge"}}}
+           "networks": {"default": {"driver": "bridge"}}}  # no top-level named volume (PM-S1-07-R3)
     assert mod_dev.compose_config_problems(cfg) == []
 
 
@@ -767,7 +767,9 @@ def test_r2_05_ssh_upload_uses_pinned_ssh_and_scp(owner_store, ssh_env, workdir)
     exes = [a[0] for a in ssh_env["argv"]]
     assert exes == [str(ssh_env["tools"]["ssh"]), str(ssh_env["tools"]["scp"])], ssh_env["argv"]
     scp = ssh_env["argv"][1]
-    assert str(f.resolve()) in scp and any(a.endswith(":/srv/up.txt") for a in scp), scp
+    # PM-S1-26-R3: scp gets the private staged copy, never the original path
+    assert str(f.resolve()) not in scp and any(a.endswith(":/srv/up.txt") for a in scp), scp
+    assert any(Path(a).name.startswith("upload-") and a.endswith(".stage") for a in scp), scp
 
 
 def test_r2_05_ssh_download_uses_pinned_scp(owner_store, ssh_env, workdir):
@@ -850,7 +852,7 @@ from pdc_ext import scope as scope_mod  # noqa: E402
 from pdc_ext import mod_fs  # noqa: E402
 
 
-def test_r2_10_rename_new_never_replaces(workdir):
+def test_r2_10_rename_new_never_replaces(owner_store, workdir):
     src, dst = workdir / "s.txt", workdir / "d.txt"
     src.write_text("NEW", encoding="utf-8")
     dst.write_text("OLD", encoding="utf-8")
@@ -868,7 +870,7 @@ def _no_hardlinks(monkeypatch):
     monkeypatch.setattr(scope_mod.os, "link", nolink)
 
 
-def test_r2_10_publish_fallback_never_replaces(workdir, monkeypatch):
+def test_r2_10_publish_fallback_never_replaces(owner_store, workdir, monkeypatch):
     _no_hardlinks(monkeypatch)
     dest = workdir / "pub.txt"
     dest.write_bytes(b"OLD")
@@ -878,7 +880,7 @@ def test_r2_10_publish_fallback_never_replaces(workdir, monkeypatch):
     assert sorted(p.name for p in workdir.iterdir()) == ["pub.txt"], list(workdir.iterdir())
 
 
-def test_r2_10_publish_fallback_new_destination_written(workdir, monkeypatch):
+def test_r2_10_publish_fallback_new_destination_written(owner_store, workdir, monkeypatch):
     _no_hardlinks(monkeypatch)
     dest = workdir / "pub2.txt"
     scope_mod.write_bytes_new(dest, b"NEW")
@@ -903,10 +905,10 @@ def test_r2_10_extract_into_existing_dest_race_never_overwrites_and_rolls_back(o
     dest.mkdir()
     real = mod_fs.rename_new
 
-    def racing(src, dst):
+    def racing(src, dst, **kw):
         if Path(dst).name == "b.txt":
             Path(dst).write_bytes(b"B-OTHER")  # appears at the destination during publication
-        return real(src, dst)
+        return real(src, dst, **kw)
 
     monkeypatch.setattr(mod_fs, "rename_new", racing)
     with pytest.raises(ValueError, match="DESTINATION_EXISTS"):

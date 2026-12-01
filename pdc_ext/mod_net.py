@@ -7,7 +7,9 @@ import contextlib
 import ipaddress
 import os
 import re
+import hashlib
 import socket
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -15,7 +17,9 @@ from typing import Any
 from . import proc
 from .classify import trusted_tool
 from .gate import checkpoint, current_op, file_sha256, gated, verify_bound_hash
-from .scope import existing_dest_classify, fs_path, is_link, publish, temp_beside
+from . import state_root
+from .scope import (existing_dest_classify, fs_path, is_link, lstat_identity, open_verified, publish,
+                    temp_beside)
 
 import personal_dc.server as v1
 from personal_dc.audit import record as v1_record
@@ -189,13 +193,45 @@ def ssh_upload(host: str, local_path: str, remote_path: str, overwrite: bool = F
     if not local.is_file():
         raise ValueError("LOCAL_FILE_NOT_FOUND")
     check_remote_path(remote_path)
-    verify_bound_hash("local_sha256", local)
-    checkpoint()
-    if not overwrite:
-        probe = _run_ssh(host, f"test ! -e {remote_path}", 30)
-        if probe.get("exit_code") != 0:
-            raise ValueError("Remote path already exists or cannot be checked; pass overwrite=true to replace it.")
-    return _run_scp(host, local, remote_path, upload=True, timeout=timeout)
+    # PM-S1-26-R3: the bytes that are hashed are the bytes that are sent: copy the validated source into a
+    # private staging file, hash THAT file against the approved digest and hand only it to scp.
+    staged = _stage_upload_source(local)
+    try:
+        checkpoint()
+        if not overwrite:
+            probe = _run_ssh(host, f"test ! -e {remote_path}", 30)
+            if probe.get("exit_code") != 0:
+                raise ValueError("Remote path already exists or cannot be checked; pass overwrite=true to replace it.")
+        return _run_scp(host, staged, remote_path, upload=True, timeout=timeout)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(staged)
+
+
+def _stage_upload_source(local: Path) -> Path:
+    """Copy ``local`` (same file as validated) into a private file under the extension's run/tmp folder and
+    verify the staged content against the approved ``local_sha256`` (CONTENT_CHANGED_SINCE_APPROVAL)."""
+    ident = lstat_identity(local)
+    fs_path(str(local))  # validated after the identity snapshot
+    work = state_root() / "run" / "tmp"
+    work.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix="upload-", suffix=".stage", dir=str(work))  # exclusive, owner-only
+    staged = Path(name)
+    try:
+        h = hashlib.sha256()
+        with os.fdopen(fd, "wb") as out, open_verified(local, ident) as inp:
+            for block in iter(lambda: inp.read(1 << 20), b""):
+                h.update(block)
+                out.write(block)
+        op = current_op()
+        expected = op.params.get("local_sha256") if op is not None else None
+        if expected is not None and expected != h.hexdigest():
+            raise PermissionError("CONTENT_CHANGED_SINCE_APPROVAL:local_sha256")
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(staged)
+        raise
+    return staged
 
 
 _download_dest_classify = existing_dest_classify("local_path")
@@ -235,6 +271,7 @@ def ssh_download(host: str, remote_path: str, local_path: str, overwrite: bool =
             raise _DownloadFailed(res)
         if is_link(tmp) or not tmp.is_file():
             raise ValueError("CHANGED_DURING_OPERATION")
+        checkpoint()
     except _DownloadFailed as failed:
         with contextlib.suppress(OSError):
             os.unlink(tmp)

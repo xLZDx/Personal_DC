@@ -10,8 +10,8 @@ operator approval and every module ON (PM-S1-08-R2: there is no approval-free pr
 not). The approval binds the content manifest of ALL project files (ignored, untracked and build output
 included; only ``.git`` skipped), the validated test target and, for integration tests, the concrete device;
 the manifest is re-checked right before the process starts. Docker compose up/down are unmediated: approval +
-every module ON; the effective configuration is validated (no privileged/host access, no external volumes or
-networks, binds inside scope with no protected path below them, no ``build:`` for up) and the exact approved
+every module ON; the effective configuration is validated (no privileged/host access, no named volumes and no
+networks other than the implicit default one, binds inside scope with no protected path below them, no ``build:`` for up) and the exact approved
 configuration is what runs.
 """
 from __future__ import annotations
@@ -22,7 +22,9 @@ import os
 import platform
 import re
 import sys
+import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -300,6 +302,12 @@ def compose_config_problems(cfg: dict[str, Any], *, allow_build: bool = False) -
             val = str(svc.get(key) or "")
             if val == "host" or val.startswith("container:"):
                 bad.append(f"{name}:{key}={val}")
+        snets = svc.get("networks")
+        if snets:
+            snames = list(snets) if isinstance(snets, (dict, list)) else ["?"]
+            for sn in snames:
+                if sn != "default":
+                    bad.append(f"{name}:network:{sn}:NAMED_NETWORK")
         for vol in svc.get("volumes") or []:
             if not isinstance(vol, dict):
                 bad.append(f"{name}:volume:UNPARSED")
@@ -310,9 +318,8 @@ def compose_config_problems(cfg: dict[str, Any], *, allow_build: bool = False) -
                 if why:
                     bad.append(f"{name}:bind:{vol.get('source')}:{why}")
             elif kind == "volume":
-                src = vol.get("source")
-                if src and src not in named_volumes:
-                    bad.append(f"{name}:volume:{src}:UNDECLARED")
+                if vol.get("source"):  # anonymous volumes (no source) stay allowed
+                    bad.append(f"{name}:volume:{vol.get('source')}:NAMED_VOLUME")
             elif kind != "tmpfs":
                 bad.append(f"{name}:volume_type:{kind}")
         build = svc.get("build")
@@ -333,20 +340,31 @@ def compose_config_problems(cfg: dict[str, Any], *, allow_build: bool = False) -
                 df = build.get("dockerfile")
                 if isinstance(df, str) and (os.path.isabs(df) or _WIN_ABS.match(df)) and _scoped(df, write=False):
                     bad.append(f"{name}:build:dockerfile_outside_scope")
-    for vname, vol in named_volumes.items():
-        if vol is not None and not isinstance(vol, dict):
-            bad.append(f"volume:{vname}:UNPARSED")
-        elif isinstance(vol, dict) and vol.get("external"):
-            bad.append(f"volume:{vname}:external")  # its real configuration is not inspected
-        elif isinstance(vol, dict) and ((vol.get("driver") not in (None, "", "local")) or vol.get("driver_opts")):
-            bad.append(f"volume:{vname}:driver")
-    for nname, net in (cfg.get("networks") or {}).items():
-        if net is not None and not isinstance(net, dict):
-            bad.append(f"network:{nname}:UNPARSED")
-        elif isinstance(net, dict) and net.get("external"):
-            bad.append(f"network:{nname}:external")
-        elif isinstance(net, dict) and net.get("driver") not in (None, "", "bridge"):
-            bad.append(f"network:{nname}:driver={net.get('driver')}")
+    # PM-S1-07-R3 (temporary prohibition): a named volume that matches an existing Docker volume is reused
+    # unchecked, so ANY top-level volume is refused. Anonymous volumes stay allowed.
+    for vname in (named_volumes if isinstance(named_volumes, dict) else {"?": None}):
+        bad.append(f"volume:{vname}:NAMED_VOLUME")
+    # Only the implicit project default network is accepted (its shape is checked exactly).
+    nets = cfg.get("networks") or {}
+    if not isinstance(nets, dict):
+        bad.append("network:UNPARSED")
+        nets = {}
+    for nname, net in nets.items():
+        if nname != "default":
+            bad.append(f"network:{nname}:NAMED_NETWORK")
+            continue
+        if net is None:
+            continue
+        if not isinstance(net, dict):
+            bad.append("network:default:UNPARSED")
+            continue
+        ipam = net.get("ipam")
+        if (set(net) - {"name", "driver", "ipam"}
+                or net.get("name") not in (None, "", f"{cfg.get('name')}_default")
+                or net.get("driver") not in (None, "", "bridge")
+                or (ipam is not None and (not isinstance(ipam, dict)
+                                          or set(ipam) - {"driver"} or ipam.get("driver") not in (None, "", "default")))):
+            bad.append("network:default:NOT_IMPLICIT_DEFAULT")
     for section in ("configs", "secrets"):
         for cname, item in (cfg.get(section) or {}).items():
             if isinstance(item, dict) and item.get("file") is not None:
@@ -419,15 +437,17 @@ def _compose_run(project_dir: str, action: list[str], timeout: float) -> dict[st
 def docker_compose_up(project_dir: str, approval_id: str | None = None) -> dict[str, Any]:
     """docker compose up -d --no-build. Unmediated: operator approval bound to the SHA-256 of the validated
     effective configuration, every module ON; exactly that configuration runs. Privileged/host-namespace
-    services, devices, added capabilities, external volumes/networks, services with ``build:`` (images only),
-    binds outside scope and binds with a protected path below them are refused. Containers keep running after
-    an Emergency Stop until docker_compose_down."""
+    services, devices, added capabilities, services with ``build:`` (images only), binds outside scope and
+    binds with a protected path below them are refused. Named volumes and custom/external networks are NOT
+    supported (refused: NAMED_VOLUME / NAMED_NETWORK); bind mounts inside scope, anonymous volumes and the
+    implicit default network are. Containers keep running after an Emergency Stop until docker_compose_down."""
     return _compose_run(project_dir, ["up", "-d", "--no-build"], 900)
 
 
 @gated({"devtools", "docker"}, classify=_compose_classifier(allow_build=True))
 def docker_compose_down(project_dir: str, approval_id: str | None = None) -> dict[str, Any]:
-    """docker compose down for a project folder (same approval rule as up; volumes are kept)."""
+    """docker compose down for a project folder (same approval rule as up; the same configuration limits apply: no named volumes, no custom networks;
+    anonymous volumes are kept)."""
     return _compose_run(project_dir, ["down"], 600)
 
 
@@ -537,6 +557,30 @@ def _verify_manifest(p: Path) -> None:
     checkpoint()
 
 
+_EXEC_LOCKS: dict[str, threading.Lock] = {}
+_EXEC_LOCKS_GUARD = threading.Lock()
+EXEC_WAIT_S = 5.0
+
+
+@contextmanager
+def _project_exec(p: Path):
+    """PM-S1-08-R3: execution-lifetime write exclusion. One project-code run per project at a time (waits up
+    to EXEC_WAIT_S, then PROJECT_BUSY); while it runs, other extension writes into the project are refused
+    (``scope.exec_guard``). Use as guard first, manifest verification second, run third."""
+    from .scope import exec_guard
+
+    key = os.path.normcase(str(p))
+    with _EXEC_LOCKS_GUARD:
+        lock = _EXEC_LOCKS.setdefault(key, threading.Lock())
+    if not lock.acquire(timeout=EXEC_WAIT_S):
+        raise PermissionError("PROJECT_BUSY")
+    try:
+        with exec_guard(p):
+            yield
+    finally:
+        lock.release()
+
+
 def _bound_param(key: str) -> Any:
     """A value the classifier validated and bound into the approval digest (never the raw call argument)."""
     op = current_op()
@@ -633,12 +677,14 @@ def _project_code_classify(params: dict[str, Any], extra: frozenset[str] = froze
 def flutter_test(project: str, target: str = "", timeout_s: int = 900, approval_id: str | None = None) -> dict[str, Any]:
     """flutter test in a project folder. Project code runs: every call needs an operator approval (every module
     ON) bound to the content manifest of all project files and to ``target`` (empty, or a test file inside the
-    project)."""
+    project). While it runs, other extension writes into the project are refused (PROJECT_BUSY); approved
+    terminal programs are not covered (unmediated, approved by the owner)."""
     p = fs_path(project)
     bound_target = _bound_param("target")
     args = ["test", "--reporter", "expanded"] + ([bound_target] if bound_target else [])
-    _verify_manifest(p)
-    return _flutter(args, cwd=str(p), timeout=max(30, min(int(timeout_s), 3600)))
+    with _project_exec(p):
+        _verify_manifest(p)
+        return _flutter(args, cwd=str(p), timeout=max(30, min(int(timeout_s), 3600)))
 
 
 def _it_classify(params: dict[str, Any]) -> tuple[set[str], str]:
@@ -658,7 +704,8 @@ def flutter_integration_test(project: str, serial: str, target: str = "integrati
                              timeout_s: int = 1800, approval_id: str | None = None) -> dict[str, Any]:
     """Run Flutter integration tests on one Android device (``serial`` from adb_devices). Needs devtools +
     flutter + android, every module ON and an operator approval per call bound to the device (serial + model),
-    the target (file or folder inside the project) and the all-files content manifest."""
+    the target (file or folder inside the project) and the all-files content manifest. While it runs, other
+    extension writes into the project are refused (PROJECT_BUSY); approved terminal programs are not covered."""
     from .mod_android import _serial, adb_exe
 
     s = _serial(serial)
@@ -676,9 +723,10 @@ def flutter_integration_test(project: str, serial: str, target: str = "integrati
             break
     if op is not None and pkg:
         op.on_cancel(lambda: proc.run([adb_exe(), "-s", s, "shell", "am", "force-stop", pkg], timeout=15))
-    _verify_manifest(p)
-    res = _flutter(["test", target, "-d", s, "--reporter", "expanded"], cwd=str(p),
-                   timeout=max(60, min(int(timeout_s), 7200)))
+    with _project_exec(p):
+        _verify_manifest(p)
+        res = _flutter(["test", target, "-d", s, "--reporter", "expanded"], cwd=str(p),
+                       timeout=max(60, min(int(timeout_s), 7200)))
     passed = re.findall(r"\+(\d+)(?: ~\d+)?(?: -(\d+))?: All tests passed", res["stdout"])
     return {"serial": s, "project": str(p), "package": pkg, "exit_code": res["exit_code"],
             "all_passed": bool(passed) and res["exit_code"] == 0, "stdout": res["stdout"][-20000:],
@@ -689,13 +737,16 @@ def flutter_integration_test(project: str, serial: str, target: str = "integrati
 def flutter_build_apk(project: str, mode: str = "debug", timeout_s: int = 1800,
                       approval_id: str | None = None) -> dict[str, Any]:
     """flutter build apk (--debug or --release) in a project folder; returns the APK path(s). Project code runs
-    (Gradle): every call needs an operator approval bound to the all-files content manifest, every module ON."""
+    (Gradle): every call needs an operator approval bound to the all-files content manifest, every module ON.
+    While it runs, other extension writes into the project are refused (PROJECT_BUSY); approved terminal
+    programs are not covered (unmediated, approved by the owner)."""
     if mode not in ("debug", "release", "profile"):
         raise ValueError("INVALID_MODE")
     p = fs_path(project)
-    _verify_manifest(p)
-    started = time.time() - 2  # small allowance for file-system timestamp granularity
-    res = _flutter(["build", "apk", f"--{mode}"], cwd=str(p), timeout=max(60, min(int(timeout_s), 7200)))
+    with _project_exec(p):
+        _verify_manifest(p)
+        started = time.time() - 2  # small allowance for file-system timestamp granularity
+        res = _flutter(["build", "apk", f"--{mode}"], cwd=str(p), timeout=max(60, min(int(timeout_s), 7200)))
     apks: list[str] = []
     if res["exit_code"] == 0 and not res["timed_out"]:  # never report a stale APK from an earlier build
         apks = [str(x) for x in (p / "build" / "app" / "outputs" / "flutter-apk").glob("*.apk")

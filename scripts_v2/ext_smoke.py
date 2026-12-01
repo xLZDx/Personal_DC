@@ -21,7 +21,7 @@ import ext_mcp_client as c  # noqa: E402
 REPO = "D:/Repo/Personal_DC"
 CASES = {
     "terminal_catalog": ("command_execute", {"argv": ["whoami"]}, "ok"),
-    "terminal_git_read": ("command_execute", {"argv": ["git", "log", "-1", "--oneline"], "cwd": REPO}, "ok"),
+    "terminal_git_needs_approval": ("command_execute", {"argv": ["git", "log", "-1", "--oneline"], "cwd": REPO}, "approval"),
     "terminal_powershell_needs_approval": ("command_execute", {"shell": "powershell", "command": "Get-Date"}, "approval"),
     "terminal_adb_reboot_needs_approval": ("command_execute", {"argv": ["adb", "shell", "reboot"]}, "approval"),
     "terminal_python_needs_approval": ("command_execute", {"argv": ["python", "-c", "print(1)"]}, "approval"),

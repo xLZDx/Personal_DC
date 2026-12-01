@@ -45,6 +45,19 @@ class Cancelled(RuntimeError):
     pass
 
 
+class TreeUnverified(RuntimeError):
+    """Raised by a background ``done_check`` whose process is terminal but whose tree is not verifiably gone
+    (PM-S1-18-R3): the watcher cancels the op (stop callbacks are retried) instead of dropping it."""
+
+
+def scopes_digest(scopes: Any) -> str:
+    """Stable digest of the owner scopes of a control state (PM-S1-06-R3)."""
+    import hashlib
+
+    return hashlib.sha256(json.dumps(scopes, sort_keys=True, default=str, separators=(",", ":"))
+                          .encode("utf-8")).hexdigest()
+
+
 # Cancellation states of an operation (``Op.cancel_state``). The revocation latch (``Op.cancelled``) is set
 # once and never cleared: a cancelled op stays refused; only its callbacks are retried until confirmed.
 CANCEL_NONE = ""
@@ -61,6 +74,17 @@ CANCEL_OK_STATUSES = frozenset({"STOPPED", "ALREADY_EXITED"})
 # subprocess started by ``proc.run`` without a current op is registered as an inspection bound to them.
 _CLASSIFYING: contextvars.ContextVar["frozenset[str] | None"] = contextvars.ContextVar("pdc_ext_classifying",
                                                                                       default=None)
+# PM-S1-14-R3: modules a classifier declared dynamically (``GATE.check_state`` / :func:`inspect_modules` during
+# classification); an inspection started by that classifier is bound to the union with the static modules.
+_CLASSIFY_EXTRA: contextvars.ContextVar["set[str] | None"] = contextvars.ContextVar("pdc_ext_classify_extra",
+                                                                                   default=None)
+
+
+def inspect_modules(*modules: str) -> None:
+    """Declare (inside a classifier) modules an inspection subprocess depends on beyond the tool's static set."""
+    acc = _CLASSIFY_EXTRA.get()
+    if acc is not None:
+        acc.update(with_parents(set(modules)))
 
 
 def cancel_confirmed(result: Any) -> bool:
@@ -98,6 +122,7 @@ class Op:
     generation: tuple[int, int] | None = None  # (seq, epoch) of the control state the op was admitted under
     grant: str | None = None   # standing grant the admission relied on (None: no grant needed)
     approved: bool = False     # admitted with a one-time operator approval (the grant was not relied on)
+    scopes_digest: str | None = None  # PM-S1-06-R3: digest of the owner scopes the op was admitted under
     cancel_state: str = CANCEL_NONE
     cancel_attempts: int = 0
     fail_error: str | None = None  # done_check failure waiting for a confirmed cancel before finishing
@@ -258,6 +283,7 @@ class Inspection:
     reason: str = ""
     attempts: int = 0
     confirmed: bool = False
+    busy: bool = False  # a termination attempt is in flight (a hung one is never started twice)
     _event: threading.Event = field(default_factory=threading.Event)
 
     @property
@@ -293,6 +319,11 @@ class Gate:
             return None, self._refusal("CONTROL_STATE_INVALID")
 
     def check_state(self, modules: frozenset[str], risk: str) -> dict[str, Any] | None:
+        acc = _CLASSIFY_EXTRA.get()
+        if acc is not None:  # a classifier's admission helper: an inspection it starts depends on these modules
+            acc.update(modules)
+            if risk in ALL_ON_RISKS:
+                acc.update(KEYS)
         s, refusal = self._read_state()
         if refusal is not None:
             return refusal
@@ -321,6 +352,9 @@ class Gate:
         refusal = self._evaluate(s, op.modules, op.risk)
         if refusal is not None:
             return refusal
+        if op.scopes_digest is not None and scopes_digest(s.get("scopes")) != op.scopes_digest:
+            # PM-S1-06-R3: only the owner scopes (not every unrelated seq bump) revoke a running operation
+            return self._refusal("SCOPE_CHANGED")
         if op.generation is not None:
             seq, epoch = op.generation
             if s["epoch"] != epoch or (strict and s["seq"] != seq):
@@ -342,6 +376,11 @@ class Gate:
         if refusal:
             self.cancel(op, refusal["code"])
             raise Cancelled(f"OPERATION_CANCELLED:{refusal['code']}")
+
+    def revalidate(self, op: Op) -> None:
+        """Strict re-check right before a final publication (PM-S1-06-R3): same as :meth:`checkpoint` (state,
+        modules, grant, generation and the owner-scopes digest); raises Cancelled and cancels the op."""
+        self.checkpoint(op)
 
     def precall(self, op: Op) -> dict[str, Any] | None:
         """Final check after approval consumption and the admit audit, immediately before the tool runs:
@@ -381,6 +420,7 @@ class Gate:
                 epoch = s["epoch"]
                 grants = s["grants"]
                 op.generation = (s["seq"], s["epoch"])
+                op.scopes_digest = scopes_digest(s.get("scopes"))
         if refusal is not None:
             self._drop(op)
             self._audit_safe("refuse", refusal["code"], tool=tool, modules=sorted(mods),
@@ -525,7 +565,10 @@ class Gate:
         """PM-S1-14-R2: register an op-less ``proc.run`` child (before it is resumed). Inside a classifier
         it is bound to the classifying tool's modules: if the state already refuses them it is cancelled at
         once; later the sweep terminates it on Emergency Stop, invalid state or module OFF."""
-        insp = Inspection(id="insp-" + uuid.uuid4().hex[:12], argv0=argv0, modules=_CLASSIFYING.get(),
+        bound_to = _CLASSIFYING.get()
+        if bound_to is not None:  # PM-S1-14-R3: static modules plus those the classifier's admission declared
+            bound_to = frozenset(bound_to | (_CLASSIFY_EXTRA.get() or set()))
+        insp = Inspection(id="insp-" + uuid.uuid4().hex[:12], argv0=argv0, modules=bound_to,
                           started=time.time(), terminate=terminate)
         refusal = None
         with self.lock:
@@ -535,8 +578,17 @@ class Gate:
                 if refusal is None:
                     refusal = self._evaluate(s, insp.modules, "routine")
         kind = "inspection" if insp.modules is not None else "unbound"
-        self._audit_safe("inspection", "START", id=insp.id, kind=kind, argv0=argv0,
-                         modules=sorted(insp.modules) if insp.modules is not None else None)
+        if insp.modules is None:  # a cleanup run inside a cancel callback: a stop action is never blocked
+            self._audit_safe("inspection", "START", id=insp.id, kind=kind, argv0=argv0, modules=None)
+        else:  # PM-S1-14-R3: no successful START audit, no child: kill it (still suspended) and refuse
+            try:
+                audit.record("inspection", "START", id=insp.id, kind=kind, argv0=argv0,
+                             modules=sorted(insp.modules))
+            except audit.AuditError:
+                self.cancel_inspection(insp, "AUDIT_UNAVAILABLE")
+                with self.lock:
+                    self.inspections.pop(insp.id, None)
+                raise ValueError("AUDIT_UNAVAILABLE") from None
         if refusal is not None:
             self.cancel_inspection(insp, refusal["code"])
         return insp
@@ -549,6 +601,9 @@ class Gate:
             if not insp.cancelled:
                 insp.reason = reason
                 insp._event.set()
+            if insp.busy:
+                return False
+            insp.busy = True
             insp.attempts += 1
             attempt = insp.attempts
         try:
@@ -557,6 +612,7 @@ class Gate:
         except Exception as exc:
             ok, err = False, f"{type(exc).__name__}: {exc}"[:300]
         with self.lock:
+            insp.busy = False
             insp.confirmed = ok
             if not ok and attempt >= CANCEL_MAX_ATTEMPTS:
                 self.watcher_errors += 1
@@ -576,7 +632,7 @@ class Gate:
         op = Op(id="job-" + uuid.uuid4().hex[:12], tool=f"{parent.tool}:{label}", modules=parent.modules,
                 risk=parent.risk, started=time.time(), cancellable=True, background=True,
                 done_check=done_check, generation=parent.generation, grant=parent.grant,
-                approved=parent.approved)
+                approved=parent.approved, scopes_digest=parent.scopes_digest)
         op.on_cancel(cancel_cb)
         with self.lock:
             self.ops[op.id] = op
@@ -620,14 +676,17 @@ class Gate:
                     except Exception as exc:
                         err = f"{type(exc).__name__}: {exc}"[:300]
                         if not op.cancelled:
-                            to_fail.append((op, err))
+                            if isinstance(exc, TreeUnverified):  # PM-S1-18-R3: stop it (retried), never drop it
+                                to_cancel.append((op, "TERMINATION_UNVERIFIED"))
+                            else:
+                                to_fail.append((op, err))
                         elif op.cancel_state == CANCEL_FAILED:
                             to_retry.append(op)
                         elif op.cancel_state in (CANCEL_CONFIRMED, CANCEL_FAILED_FINAL):
                             to_finish_failed.append((op, op.fail_error or err))
                         continue
-                    if done is not None:
-                        to_finish.append((op, done))
+                    if done is not None and not (op.cancelled and op.cancel_state in CANCEL_UNSETTLED):
+                        to_finish.append((op, done))  # (an unsettled cancel keeps the op under the watcher)
                         continue
                 if op.cancelled:
                     if op.cancel_state == CANCEL_FAILED:
@@ -660,13 +719,21 @@ class Gate:
                                     daemon=True) for job in jobs]
         for w in workers:
             w.start()
-        for insp, code in to_kill_insp:  # a Job termination is one kernel call: no worker thread needed
+        # PM-S1-14-R3: inspections are cancelled in parallel (termination may wait for verification) and joined
+        # under the same deadline as the op cancels below.
+        def kill_insp(insp: Inspection, code: str) -> None:
             try:
                 self.cancel_inspection(insp, code)
             except Exception as exc:
                 with self.lock:
                     self.watcher_errors += 1
                     self.watcher_last_error = f"cancel {insp.id}: {type(exc).__name__}: {exc}"[:300]
+
+        insp_workers = [threading.Thread(target=kill_insp, args=(insp, code), name=f"pdc-ext-insp-{insp.id}",
+                                         daemon=True) for insp, code in to_kill_insp if not insp.busy]
+        for w in insp_workers:
+            w.start()
+        workers.extend(insp_workers)
         # Lifecycle audits of completed jobs only after every cancel worker is running.
         for op, status in to_finish:
             self.finish(op, "CANCELLED" if op.cancelled else status)
@@ -796,6 +863,7 @@ def gated(modules: set[str] | frozenset[str], risk: str = "routine", *, grant: s
                 generation = (s["seq"], s["epoch"]) if classify is not None else None
                 if classify is not None:
                     token = _CLASSIFYING.set(static)
+                    extra_token = _CLASSIFY_EXTRA.set(set())
                     try:
                         extra, eff_risk = classify(params)
                     except Exception as exc:
@@ -804,6 +872,7 @@ def gated(modules: set[str] | frozenset[str], risk: str = "routine", *, grant: s
                         GATE._audit_safe("refuse", code, tool=tool, modules=sorted(modules), stage="classify")
                         return {"status": "REFUSED", "code": code}
                     finally:
+                        _CLASSIFY_EXTRA.reset(extra_token)
                         _CLASSIFYING.reset(token)
                 admitted = GATE.admit(tool, set(modules) | set(extra), eff_risk, params,
                                       params.get("approval_id"), grant, cancellable, generation=generation)

@@ -88,7 +88,7 @@ def control_status() -> dict[str, Any]:
         "modules": [{"key": m.key, "name": m.name, "parent": m.parent, "description": m.description}
                     for m in MODULES],
         "not_mediated": {
-            "paths": ["command_execute/command_start with shell=powershell|cmd", "exec of interpreters "
+            "paths": ["command_execute/command_start with shell=powershell|cmd", "exec of git (use project_git_status/project_git_log/project_git_diff)", "exec of interpreters "
                       "(python, node, pwsh, cmd, wscript...) or of any executable outside the catalog",
                       "terminal_session_*", "wsl_exec",
                       "desktop_mouse/desktop_keyboard into an app outside scopes.desktop_input_apps"],

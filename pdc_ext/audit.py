@@ -116,6 +116,20 @@ def _write_synced(path: Path, data: bytes) -> None:
 # bytes appended after the checkpoint are verified. Guarded by _LOCK.
 #   path -> (identity, offset after the last verified complete line, its hash, start offset of that line)
 _CHECKPOINT: dict[str, tuple[tuple[int, int], int, str, int]] = {}
+# (st_size, st_mtime_ns) the file had after this process's own last verification/append (PM-S1-25-R3): any other
+# value means somebody else touched the file (an in-place edit of an earlier record keeps size and identity), so
+# the whole chain is re-verified from byte 0 instead of trusting the checkpoint. Guarded by _LOCK.
+_LAST_STAT: dict[str, tuple[int, int]] = {}
+
+
+def _note_stat(path: Path) -> None:
+    """Remember the file state our own write left (caller holds the locks)."""
+    try:
+        st = path.stat()
+    except OSError:
+        _LAST_STAT.pop(str(path), None)
+        return
+    _LAST_STAT[str(path)] = (st.st_size, st.st_mtime_ns)
 
 
 def _scan(path: Path, offset: int, prev: str, last_start: int) -> tuple[int, str, int, str]:
@@ -158,11 +172,13 @@ def _verified_head(path: Path) -> str:
         st = path.stat()
     except FileNotFoundError:
         _CHECKPOINT.pop(key, None)
+        _LAST_STAT.pop(key, None)
         if _genesis_file(path).exists():
             raise AuditError("AUDIT_CHAIN_CORRUPT") from None
         return ZERO_HASH
     if st.st_size == 0:
         _CHECKPOINT.pop(key, None)
+        _LAST_STAT.pop(key, None)
         if _genesis_file(path).exists():
             raise AuditError("AUDIT_CHAIN_CORRUPT")
         return ZERO_HASH
@@ -172,7 +188,8 @@ def _verified_head(path: Path) -> str:
         # The log is append-only: the same file shrinking below verified bytes is a truncation. The checkpoint
         # is kept, so every later call in this process stays refused until the owner rotates the log.
         raise AuditError("AUDIT_CHAIN_CORRUPT")
-    if cp is not None and cp[0] == ident:
+    foreign = _LAST_STAT.get(key) != (st.st_size, st.st_mtime_ns)  # not the state our last write/verify left
+    if cp is not None and cp[0] == ident and not foreign:
         _, offset, prev, last_start = cp
         if offset > last_start >= 0 and prev != ZERO_HASH:  # the checkpoint line itself is still intact
             with path.open("rb") as fh:
@@ -186,8 +203,10 @@ def _verified_head(path: Path) -> str:
         cp_offset, cp_hash, cp_start, head = _scan(path, offset, prev, last_start)
     except AuditError:
         _CHECKPOINT.pop(key, None)
+        _LAST_STAT.pop(key, None)
         raise
     _CHECKPOINT[key] = (ident, cp_offset, cp_hash, cp_start)
+    _LAST_STAT[key] = (st.st_size, st.st_mtime_ns)
     return head
 
 
@@ -236,6 +255,7 @@ def _finish_rotation(path: Path) -> None:
         if not renamed:
             raise AuditError("AUDIT_CHAIN_CORRUPT")  # neither the old log nor the new chain: evidence lost
         _CHECKPOINT.pop(str(path), None)
+        _LAST_STAT.pop(str(path), None)
         _append_line(path, _rotated_line(actor, target.name if target else None, old_hash, completed="recovery"))
     elif renamed:
         first = _first_record(path)
@@ -261,10 +281,14 @@ def _terminate_torn_tail(path: Path) -> None:
         fh.seek(size - 1)
         last = fh.read(1)
     if last != b"\n":
+        before = path.stat()
+        ours = _LAST_STAT.get(str(path)) == (before.st_size, before.st_mtime_ns)
         with path.open("ab") as fh:
             fh.write(b"\n")
             fh.flush()
             os.fsync(fh.fileno())
+        if ours:
+            _note_stat(path)
 
 
 @contextlib.contextmanager
@@ -312,6 +336,7 @@ def record(event: str, status: str, actor: str = "mcp", **details: Any) -> None:
                 }
                 line = _serialize(entry, redact(details))
                 _append_line(path, line)
+                _note_stat(path)
                 if not _genesis_file(path).exists():
                     with contextlib.suppress(OSError):  # the record is written; the marker is retried next time
                         _write_synced(_genesis_file(path), b"chain\n")
@@ -348,6 +373,7 @@ def rotate_corrupt(actor: str = "owner-console") -> dict[str, Any]:
                 if str(exc) != "AUDIT_CHAIN_CORRUPT":
                     raise
             _CHECKPOINT.pop(str(path), None)
+            _LAST_STAT.pop(str(path), None)
             intent_path = _intent_file(path)
             if intent_path.exists():  # an unfinishable earlier intent: keep it as evidence beside the log
                 os.replace(intent_path, intent_path.with_name(

@@ -158,3 +158,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: `ext_test_state.py scope android_device_dirs /storage/...` run from Git Bash stored `C:/Program Files/Git/storage/...`; the product refused every transfer with DEVICE_PATH_OUTSIDE_SCOPE (correct), and the cause was found by reading the stored scope. The scope setter also accepts a value that is not an absolute device path.
 - **Root cause**: MSYS path conversion of arguments starting with `/`. Layer that caught it: live check.
 - Rule next time: set `MSYS_NO_PATHCONV=1` for any shell command that passes POSIX-style device paths from Git Bash; the scope-value validation gap is backlog item 12.
+
+## 2026-12-01 -- A refusal raised before the final rename left the temp file behind
+- **Kind**: SHORTCOMING
+- **Facts**: `scope.publish(replace=True)` cleaned its temp file only on OSError, but the new pre-publication check raises ValueError/Cancelled; functional-test-reviewer's tests found it (4 failures) before GPT-PM did.
+- **Root cause**: the implementer added a new refusal inside an old `except OSError` block without checking which exceptions the new call raises. Layer that caught it: tests.
+- Rule next time: cleanup of a temp artifact belongs in `finally` / `except BaseException`; when a new call is added inside a try block, list the exception types it can raise.
