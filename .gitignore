@@ -30,3 +30,7 @@ evidence/phase03/pr-list.json
 evidence/phase03/toolchains-console.txt
 evidence/phase03/toolchains-current-*.txt
 evidence/phase03/unit-console.txt
+
+# Harness tooling and ledger (machine-local)
+.harness-tools/
+.harness/
