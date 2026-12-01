@@ -759,7 +759,8 @@ def test_r5_17_recovered_entry_with_corrupt_durable_meta_is_failed_not_verified(
 
     monkeypatch.setattr(mod_terminal, "_stop_verified", stop_then_corrupt)
     res = mod_terminal.reconcile_orphans()
-    assert not [r for r in res["stopped"] if r.get("id") == meta["id"]], res
+    # PM-S1-18-R7: REGISTRY_RESOLVED (identities proven gone) is not a store verdict
+    assert not [r for r in res["stopped"] if r.get("id") == meta["id"] and r.get("status") != "REGISTRY_RESOLVED"], res
     rows = _failed_for(res, meta["id"])
     reg_rows = [r for r in rows if r.get("status") == "STOP_INCOMPLETE" and r.get("problem") == "METADATA_UNREADABLE"]
     assert reg_rows, rows
@@ -784,7 +785,7 @@ def test_r5_17_valid_clean_recovered_entry_verified_and_not_walked_twice(made_re
 
     monkeypatch.setattr(mod_terminal, "_stop_verified", clean_stop)
     res = mod_terminal.reconcile_orphans()
-    assert [r["id"] for r in res["stopped"] if r.get("id") == meta["id"]] == [meta["id"]], res
+    assert [r["id"] for r in res["stopped"] if r.get("id") == meta["id"] and r.get("status") != "REGISTRY_RESOLVED"]         == [meta["id"]], res  # (R7: REGISTRY_RESOLVED rows are registry rows, not store rows)
     assert not _failed_for(res, meta["id"]), res
     assert calls == [1]
 

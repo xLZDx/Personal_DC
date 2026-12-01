@@ -812,7 +812,8 @@ def test_r4_17_recovered_entry_with_incomplete_stop_stays_failed_and_in_store_wa
     res = mod_terminal.reconcile_orphans()
     rows = _failed_for(res, meta["id"])
     assert len(rows) >= 2, ("the entry must be reported by the registry pass AND by the store walk", rows)
-    assert not [r for r in res["stopped"] if r.get("id") == meta["id"]]
+    # PM-S1-18-R7: REGISTRY_RESOLVED (identities proven gone) is not a store verdict
+    assert not [r for r in res["stopped"] if r.get("id") == meta["id"] and r.get("status") != "REGISTRY_RESOLVED"]
 
 
 def test_r4_17_recovered_entry_reported_stopped_but_tree_not_clean_stays_failed(made_records, monkeypatch):
@@ -852,8 +853,8 @@ def test_r4_17_only_verified_clean_recovered_entry_is_excluded_from_walk(made_re
 
     monkeypatch.setattr(mod_terminal, "_stop_verified", clean_stop)
     res = mod_terminal.reconcile_orphans()
-    rows = [r for r in res["stopped"] if r.get("id") == meta["id"]]
-    assert len(rows) == 1 and not _failed_for(res, meta["id"]), res
+    rows = [r for r in res["stopped"] if r.get("id") == meta["id"] and r.get("status") != "REGISTRY_RESOLVED"]
+    assert len(rows) == 1 and not _failed_for(res, meta["id"]), res  # (R7: REGISTRY_RESOLVED rows are not store rows)
     assert calls == [1], "the clean entry was processed twice (not excluded from the store walk)"
 
 

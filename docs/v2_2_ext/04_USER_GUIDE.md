@@ -147,3 +147,13 @@ the pinned Git installation.
 | `MODULE_DISABLED:<key>` | The switch (or its parent) is OFF in the panel |
 | `SERIAL_REQUIRED:<list>` | Several phones connected: pass `serial` |
 | HTTP 401 | Missing/wrong bearer token |
+
+### Recovery: corrupt or unwritable process registry (owner only)
+
+`run/unresolved-procs.json` (under the extension state root) lists the process identities (pid and creation time) of terminal commands that are not yet proven gone. If it is corrupt (`REGISTRY_UNREADABLE`) or cannot be written (`REGISTRY_UNWRITABLE`), the backend refuses to start and a stop that cannot be recorded is reported as `STOP_INCOMPLETE` (the processes are still terminated by identity, but the original evidence is kept). The backend never resets this file automatically. Procedure:
+
+1. Stop the backend.
+2. Copy the file to `unresolved-procs.json.corrupt-<timestamp>` next to it (evidence).
+3. List the processes it names (the file is JSON: `{"v":1,"ids":{"<command id>":[{"pid":...,"created":...,"exe":...,"root":...}]}}`). If it is unreadable, find the processes by image and command line of the extension's commands (for example in Task Manager or `Get-CimInstance Win32_Process`).
+4. Verify that each one is gone, or terminate it manually.
+5. Create a fresh file containing `{"v":1,"ids":{}}` and start the backend.

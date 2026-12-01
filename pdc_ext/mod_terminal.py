@@ -178,6 +178,13 @@ def _stop_verified(managed: Any, reason: str) -> dict[str, Any]:
         snapshot = _union(snapshot, unresolved.add(mid, snapshot))
     except unresolved.RegistryError as exc:
         reg_error = str(exc)
+        # PM-S1-18-R7: the identities could not be made durable, so the legacy stop (which may erase them from
+        # dc_v2's metadata) must not run unless they are proven gone. Terminate by identity (never the legacy stop).
+        _terminate_identities(snapshot)
+        if any(_probe(p, c) not in _GONE for p, c, _e, _r in snapshot):
+            return {"id": mid, "state": managed.meta.get("state"), "status": "STOP_INCOMPLETE",
+                    "stop_incomplete": reg_error}
+        reg_error = None  # every identity is proven gone: nothing left to lose, the legacy cleanup is safe
     res = stop_managed(managed, reason)
     if res.get("status") == "STOP_INCOMPLETE":
         return res
@@ -330,19 +337,22 @@ def command_execute(shell: str = "exec", argv: list[str] | None = None, command:
         op.on_cancel(lambda: _stop_verified(managed, "cancelled_by_control_center"))
     deadline = time.monotonic() + max(1, min(int(timeout_s), limit("max_timeout_s"))) + 15
     timed_out = False
+    stop: dict[str, Any] = {}
     while not wait_done(managed, 0.25):
         if op is not None and op.cancelled:
-            stop_managed(managed, "cancelled_by_control_center")
+            _stop_verified(managed, "cancelled_by_control_center")  # PM-S1-18-R7: registration-first verified stop
             raise Cancelled(f"OPERATION_CANCELLED:{op.reason}")
         if time.monotonic() > deadline:
             # never leave a process running after the call returned
-            stop_managed(managed, "timed_out")
+            stop = _stop_verified(managed, "timed_out")  # PM-S1-18-R7: registration-first verified stop
             wait_done(managed, 5)
             timed_out = True
             break
     result = command_tools._result(managed, max_chars)
     if timed_out and isinstance(result, dict):
         result = {**result, "timed_out": True}
+        if stop.get("status") == "STOP_INCOMPLETE":
+            result["stop_incomplete"] = stop.get("stop_incomplete")
     return result
 
 
@@ -434,7 +444,8 @@ def command_output(command_id: str, stream: str = "stdout", offset: int = 0, max
 @gated({"terminal"})
 def command_cancel(command_id: str) -> dict[str, Any]:
     """Cancel a background command and terminate its process tree."""
-    return command_tools.command_cancel(command_id)
+    # PM-S1-18-R7: the same registration-first verified stop as Emergency Stop (never the bare legacy cancel)
+    return _stop_verified(command_tools._command(command_id), "stopped")
 
 
 @gated({"terminal"})
@@ -604,11 +615,19 @@ def reconcile_orphans() -> dict[str, Any]:
 
     stopped: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
+    try:  # PM-S1-18-R7: register every unresolved store record BEFORE dc_v2 recovery / retention can prune it
+        swept = _register_store(failed)
+    except Exception as exc:
+        swept = False
+        failed.append({"record": "procs", "status": "UNVERIFIABLE", "error": f"SWEEP_FAILED:{type(exc).__name__}"})
     try:  # PM-S1-18-R6: registered identities first, even when dc_v2 no longer lists them or the record is gone
         _reconcile_registry(stopped, failed)
     except Exception as exc:
         failed.append({"record": "unresolved-procs.json", "status": "UNVERIFIABLE",
                        "error": f"REGISTRY_FAILED:{type(exc).__name__}"})
+    if not swept:  # retention (and every get_managed) would prune records whose identities are not registered
+        GATE._audit_safe("reconcile", "FAILED", stopped=stopped, failed=failed)
+        return {"stopped": stopped, "failed": failed}
     try:
         process_tools.ensure_recovered()
         with process_tools._REG_LOCK:
@@ -644,6 +663,56 @@ def reconcile_orphans() -> dict[str, Any]:
         failed.append({"error": f"INVENTORY_FAILED:{type(exc).__name__}: {exc}"[:300]})
     GATE._audit_safe("reconcile", "FAILED" if failed else "OK", stopped=stopped, failed=failed)
     return {"stopped": stopped, "failed": failed}
+
+
+def _register_store(failed: list[dict[str, Any]]) -> bool:
+    """PM-S1-18-R7: registration-first sweep over the managed-process store (read directly from disk, same walk
+    as ``_reconcile_store``). Every record that is not a verified-clean terminal record has its identities (root,
+    recorded orphans) put into the durable registry before dc_v2's recovery or retention can discard them.
+    Returns False when something not proven gone could not be registered (unreadable record, unwritable
+    registry); the caller then skips retention and startup is refused. Names/codes only in ``failed``."""
+    from dc_v2.winops.common import read_json, state_subdir
+
+    ok = True
+    for directory in sorted(state_subdir("procs").iterdir()):
+        try:
+            if not directory.is_dir():
+                continue
+            meta_file = directory / "meta.json"
+            if not os.path.lexists(meta_file):
+                continue  # nothing recorded; retention ignores a directory without meta.json
+            meta = read_json(meta_file, None) if meta_file.is_file() else None
+        except Exception as exc:
+            ok = False
+            failed.append({"record": f"{directory.name}/meta.json", "status": "UNVERIFIABLE",
+                           "error": f"SWEEP_UNREADABLE:{type(exc).__name__}"})
+            continue
+        if not isinstance(meta, dict):
+            ok = False
+            failed.append({"record": f"{directory.name}/meta.json", "status": "UNVERIFIABLE",
+                           "error": "SWEEP_UNPARSEABLE"})
+            continue
+        try:
+            clean = (meta.get("state") in TERMINAL and _record_problem(meta) is None
+                     and meta.get("id") == directory.name and _tree_problem(meta) is None)
+        except Exception:
+            clean = False
+        if clean:
+            continue
+        ids = _identities(meta)
+        if not ids:
+            if _record_problem(meta) is not None:  # identity cannot be parsed and cannot be shown absent
+                ok = False
+                failed.append({"record": f"{directory.name}/meta.json", "status": "UNVERIFIABLE",
+                               "error": "SWEEP_NO_IDENTITY"})
+            continue
+        try:
+            unresolved.add(directory.name, ids)
+        except unresolved.RegistryError as exc:
+            if any(_probe(p, c) not in _GONE for p, c, _e, _r in ids):
+                ok = False
+                failed.append({"id": directory.name, "status": "UNVERIFIABLE", "error": str(exc)})
+    return ok
 
 
 def _reconcile_registry(stopped: list[dict[str, Any]], failed: list[dict[str, Any]]) -> None:

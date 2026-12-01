@@ -248,9 +248,11 @@ def test_r6_18_failed_atomic_replace_leaves_old_registry_intact(monkeypatch):
     assert unresolved.entries("m2") == []
 
 
-def test_r6_18_unwritable_registry_makes_stop_verified_incomplete(made_records, monkeypatch):
-    meta = _record(state="exited", exit_code=0, pid=999950, created=5, job_name=None)
+def test_r6_18_unwritable_registry_makes_stop_verified_incomplete(made_records, monkeypatch, probe):
+    # PM-S1-18-R7: with every identity already gone the legacy cleanup may run (STOPPED); an unresolved one blocks it
+    meta = _orphan_record()
     _store_record(made_records, meta)
+    probe[FAKE_PID] = "access_denied"
     monkeypatch.setattr(mod_terminal, "stop_managed", lambda m, r: {"status": "STOPPED"})
     with monkeypatch.context() as m:
         m.setattr(unresolved.os, "replace", lambda *a, **k: (_ for _ in ()).throw(OSError("denied")))

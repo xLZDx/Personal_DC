@@ -1236,7 +1236,11 @@ def test_r3_17_exited_record_with_surviving_orphan_is_terminated_and_verified(pr
         assert _wait_until(lambda: child.poll() is not None, 10), "the surviving orphan was not terminated"
         assert pid_id in _ids(res["stopped"]) and pid_id not in _ids(res["failed"]), res
         saved = json.loads((state_subdir("procs") / pid_id / "meta.json").read_text(encoding="utf-8"))
-        assert not saved.get("stop_incomplete") and saved.get("orphans") == []
+        # PM-S1-18-R7: the registry pass (before ensure_recovered) terminates the survivor by identity first, so
+        # the store walk may find a clean tree and leave the already-dead orphan entry in the record
+        assert not saved.get("stop_incomplete")
+        assert all(mod_terminal._probe(o["pid"], o["created"]) in ("exited", "identity_changed")
+                   for o in saved.get("orphans") or [])
     finally:
         if child.poll() is None:
             child.kill()
@@ -1284,7 +1288,9 @@ def test_r3_17_surviving_job_member_that_cannot_be_terminated_is_reported_failed
         pid_id = proc_store(_record(state="exited_unknown", exit_code=None, job_name="pdc-test-job",
                                     job_holder={"pid": 1, "created": 1}))
         res = mod_terminal.reconcile_orphans()
-        assert pid_id in _ids(res["failed"]) and pid_id not in _ids(res["stopped"]), res
+        assert pid_id in _ids(res["failed"]), res
+        # PM-S1-18-R7: a REGISTRY_RESOLVED row (identities proven gone) is not a store verdict
+        assert not [r for r in res["stopped"] if r.get("id") == pid_id and r.get("status") != "REGISTRY_RESOLVED"], res
     finally:
         child.kill()
         child.wait(10)

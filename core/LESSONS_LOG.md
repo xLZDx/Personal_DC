@@ -182,3 +182,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the round-5 fix kept the process identities for the final check in a per-call snapshot; the legacy stop removed an unverifiable orphan from the very records the snapshot was built from, so the second attempt had nothing to verify (found by GPT-PM round 6, not by our tests, which covered only the first attempt).
 - **Root cause**: the unresolved-identity evidence lived in the legacy component's data. Layer that caught it: GPT-PM fix check.
 - Rule next time: evidence that a supervised component may erase belongs in a store owned by the supervisor; a test for "retry after failure" must run the second attempt after the failing component has already mutated its records.
+
+## 2026-12-02 -- A durable-evidence rule needs a call-site sweep, not a fix per path
+- **Kind**: SHORTCOMING
+- **Facts**: round 6 added the durable registry only to the path the reviewer named; GPT-PM round 7 then found three other call sites (failed registry write, `command_cancel`, startup retention) that could still erase the evidence first.
+- **Root cause**: the invariant "register before any destructive legacy call" was implemented per path; no one listed all calls of the legacy functions. Same class as the round-5 lesson; the grep was skipped again. Layer that caught it: GPT-PM.
+- Rule next time: state the invariant as "no call to X unless Y first", grep every call of X in the same change, and cover each with a test that spies the order (an AST test that X is only called from the guarded helper).
