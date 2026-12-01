@@ -91,30 +91,14 @@ def _safe(cb: Callable[[], None]) -> None:
 CANCEL_CALLBACK_JOIN_S = 2.0
 
 
-def _run_cancel_callback(op: "Op", cb: Callable[[], None]) -> None:
-    """Run one cancel callback in its own daemon thread: a callback that hangs cannot stall the watcher or
-    the other callbacks. Errors (and a callback still running after the join timeout) are recorded."""
+def _start_cancel_callback(op: "Op", cb: Callable[[], None]) -> threading.Thread:
+    """Start one cancel callback in its own daemon thread (a hung callback cannot stall the watcher or the
+    other callbacks); errors are recorded on the op."""
     def target() -> None:
         try:
             cb()
         except Exception as exc:
             op.cancel_errors.append(f"{type(exc).__name__}: {exc}"[:300])
-
-    t = _start_cancel_callback(op, cb, target)
-    t.join(CANCEL_CALLBACK_JOIN_S)
-    if t.is_alive():
-        op.cancel_errors.append(f"CANCEL_CALLBACK_TIMEOUT: still running after {CANCEL_CALLBACK_JOIN_S}s")
-
-
-def _start_cancel_callback(op: "Op", cb: Callable[[], None],
-                           target: Callable[[], None] | None = None) -> threading.Thread:
-    """Start one cancel callback in its own daemon thread; errors are recorded on the op."""
-    if target is None:
-        def target() -> None:
-            try:
-                cb()
-            except Exception as exc:
-                op.cancel_errors.append(f"{type(exc).__name__}: {exc}"[:300])
 
     t = threading.Thread(target=target, name=f"pdc-ext-cancel-{op.id}", daemon=True)
     t.start()
@@ -352,20 +336,38 @@ class Gate:
                     to_cancel.append((op, refusal["code"]))
         for op, status in to_finish:
             self.finish(op, "CANCELLED" if op.cancelled else status)
-        for op, err in to_fail:
+        def fail_job(op: Op, err: str) -> None:
             # A broken done_check must not leave a job running unobserved: stop it, then record FAILED.
             self.cancel(op, "DONE_CHECK_FAILED")
             self.finish(op, "FAILED", keep_status=True, error=err)
+
         # Cancel all affected operations at the same time: a slow callback of one op must not delay the others
         # (Emergency Stop has to reach every job within CANCEL_CALLBACK_JOIN_S, not N times that).
-        workers = [threading.Thread(target=self.cancel, args=(op, code), name=f"pdc-ext-sweep-{op.id}",
-                                    daemon=True) for op, code in to_cancel]
+        jobs = [(op, self.cancel, (op, code)) for op, code in to_cancel] + \
+               [(op, fail_job, (op, err)) for op, err in to_fail]
+        workers = [threading.Thread(target=self._sweep_worker, args=job, name=f"pdc-ext-sweep-{job[0].id}",
+                                    daemon=True) for job in jobs]
         for w in workers:
             w.start()
         deadline = time.monotonic() + CANCEL_CALLBACK_JOIN_S + 0.5
         for w in workers:
             w.join(max(0.0, deadline - time.monotonic()))
         return len(to_cancel)
+
+    def _sweep_worker(self, op: Op, fn: Callable[..., None], args: tuple[Any, ...]) -> None:
+        """Run one cancel of a sweep. A failure is counted and audited, and the op is re-armed so the next
+        sweep retries it: an op must never look cancelled while its callbacks never ran."""
+        try:
+            fn(*args)
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"[:300]
+            with self.lock:
+                self.watcher_errors += 1
+                self.watcher_last_error = f"cancel {op.id}: {err}"
+                op._event.clear()
+                op.reason = ""
+            op.cancel_errors.append(f"CANCEL_FAILED: {err}")
+            self._audit_safe("cancel", "CANCEL_FAILED", tool=op.tool, op=op.id, error=err)
 
     def snapshot(self) -> dict[str, Any]:
         with self.lock:

@@ -352,8 +352,8 @@ def terminal_session_send(session_id: str, text: str, newline: bool = True) -> d
         raise ValueError("INPUT_TOO_LARGE")
     try:
         sent = s.send((text + ("\r\n" if newline else "")).encode("utf-8"))
-    except RuntimeError as exc:  # closed between the check above and the write
-        if "SESSION_CLOSED" not in str(exc):
+    except (RuntimeError, OSError, ValueError) as exc:  # closed between the check above and/or during the write
+        if not (getattr(s, "closed", False) or "SESSION_CLOSED" in str(exc)):
             raise
         return {"status": "REFUSED", "code": "SESSION_CLOSED", "exit_code": s.proc.returncode}
     if not sent:

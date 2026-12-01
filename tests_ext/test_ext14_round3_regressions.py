@@ -813,3 +813,184 @@ def test_r4_5_timed_out_without_exit_code_is_timeout_not_unknown():
     assert done is True
     assert result.get("status") != "UNKNOWN"
     assert _result_status(result) == "TIMEOUT"
+
+
+# ================================================================ round 5
+# Expected values come from the round-5 rules 1-3 (codes, statuses and timings named there).
+
+
+def _cancel_audits(op_id: str) -> list[dict]:
+    out = []
+    for line in audit_lines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("event") == "cancel" and (e.get("details") or {}).get("op") == op_id:
+            out.append(e)
+    return out
+
+
+def _drop_ops(*ops) -> None:
+    with GATE.lock:
+        for op in ops:
+            GATE.ops.pop(op.id, None)
+
+
+# ---- R5.1 a cancel that raises inside a sweep worker is counted, audited and re-armed for the next sweep
+def test_r5_1_cancel_raises_in_sweep_worker_cancel_replaced(owner_store, monkeypatch):
+    name, box, ran = _uniq("bgcxl"), {}, []
+    _bg_tool(name, lambda: ran.append(1), lambda: False, box)()
+    job = box["job"]
+    real_cancel = GATE.cancel
+    calls = {"n": 0}
+
+    def failing_cancel(op, reason):
+        if op.id == job.id and calls["n"] == 0:
+            calls["n"] += 1
+            op._event.set()  # half-way: marked cancelled, callbacks never ran
+            op.reason = reason
+            raise RuntimeError("cancel exploded")
+        return real_cancel(op, reason)
+
+    monkeypatch.setattr(GATE, "cancel", failing_cancel)
+    try:
+        owner_store.set_module("terminal", False, actor="tray")
+        errors_before = GATE.watcher_errors
+        GATE.sweep()
+        assert GATE.watcher_errors == errors_before + 1
+        assert job.id in (GATE.watcher_last_error or ""), GATE.watcher_last_error
+        assert job.cancelled is False, "op must not look cancelled after a failed cancel"
+        assert any("CANCEL_FAILED" in e for e in job.cancel_errors), job.cancel_errors
+        assert any(e["status"] == "CANCEL_FAILED" for e in _cancel_audits(job.id)), _cancel_audits(job.id)
+        assert ran == []
+        # the following sweep retries it and the callback runs
+        GATE.sweep()
+        assert job.cancelled is True
+        assert ran == [1]
+        assert GATE.watcher_errors == errors_before + 1
+    finally:
+        monkeypatch.undo()
+        _drop_ops(job)
+
+
+def test_r5_1_cancel_raises_via_audit_in_sweep_worker(owner_store, monkeypatch):
+    name, box, ran = _uniq("bgcxa"), {}, []
+    _bg_tool(name, lambda: ran.append(1), lambda: False, box)()
+    job = box["job"]
+    real_record = audit.record
+    state = {"failed": False}
+
+    def flaky_record(event, status, *a, **details):
+        # A non-AuditError escapes _audit_safe: the cancel itself raises after setting the event.
+        if (event == "cancel" and details.get("op") == job.id and status != "CANCEL_FAILED"
+                and not state["failed"]):
+            state["failed"] = True
+            raise RuntimeError("audit disk vanished")
+        return real_record(event, status, *a, **details)
+
+    monkeypatch.setattr(audit, "record", flaky_record)
+    try:
+        owner_store.set_module("terminal", False, actor="tray")
+        errors_before = GATE.watcher_errors
+        GATE.sweep()
+        assert state["failed"] is True
+        assert GATE.watcher_errors == errors_before + 1
+        assert job.id in (GATE.watcher_last_error or ""), GATE.watcher_last_error
+        assert job.cancelled is False
+        assert any("CANCEL_FAILED" in e for e in job.cancel_errors), job.cancel_errors
+        assert any(e["status"] == "CANCEL_FAILED" for e in _cancel_audits(job.id))
+        GATE.sweep()  # retried
+        assert job.cancelled is True
+        assert any(e["status"] != "CANCEL_FAILED" for e in _cancel_audits(job.id)), _cancel_audits(job.id)
+    finally:
+        monkeypatch.undo()
+        _drop_ops(job)
+
+
+def test_r5_1_cancel_failure_when_audit_also_fails_still_counted(owner_store, monkeypatch):
+    name, box = _uniq("bgcxb"), {}
+    _bg_tool(name, lambda: None, lambda: False, box)()
+    job = box["job"]
+
+    def always_bad(op, reason):
+        if op.id == job.id:
+            op._event.set()
+            raise RuntimeError("cancel exploded")
+
+    monkeypatch.setattr(GATE, "cancel", always_bad)
+    monkeypatch.setattr(audit, "record", _boom)  # the CANCEL_FAILED audit itself fails
+    try:
+        owner_store.set_module("terminal", False, actor="tray")
+        errors_before = GATE.watcher_errors
+        GATE.sweep()
+        assert GATE.watcher_errors == errors_before + 1
+        assert job.id in (GATE.watcher_last_error or "")
+        assert job.cancelled is False
+        assert any("CANCEL_FAILED" in e for e in job.cancel_errors)
+    finally:
+        monkeypatch.undo()
+        _drop_ops(job)
+
+
+# ---- R5.2 a failing done_check job and an Emergency Stop cancel run in parallel
+def test_r5_2_done_check_failure_does_not_delay_emergency_stop_cancel(owner_store):
+    a_start, b_start = [], []
+
+    def bad_done():
+        raise RuntimeError("done_check broke")
+
+    def slow_cb():
+        a_start.append(time.monotonic())
+        time.sleep(3)
+
+    ba, bb = {}, {}
+    _bg_tool(_uniq("bgbad"), slow_cb, bad_done, ba)()
+    _bg_tool(_uniq("bgest"), lambda: b_start.append(time.monotonic()), lambda: False, bb)()
+    try:
+        owner_store.emergency_stop(actor="tray")
+        t0 = time.monotonic()
+        GATE.sweep()
+        assert a_start, "failing done_check job was never stopped"
+        assert b_start, "Emergency Stop job's cancel callback never ran"
+        assert b_start[0] - t0 < 1.0, b_start[0] - t0
+        assert bb["job"].cancelled is True
+        with GATE.lock:
+            assert ba["job"].id not in GATE.ops
+        assert _recent_for(ba["job"].tool)["result"] == "FAILED"
+    finally:
+        _drop_ops(ba["job"], bb["job"])
+
+
+# ---- R5.3 terminal_session_send: OSError from a closed session is REFUSED, otherwise it propagates
+def test_r5_3_send_oserror_on_closed_session_refused(owner_store, workdir, monkeypatch):
+    s = _session(workdir, "import time; time.sleep(60)")
+    try:
+        def broken_send(*_a, **_k):
+            s.closed = True  # closed while the write was in flight
+            raise BrokenPipeError(32, "Broken pipe")
+
+        monkeypatch.setattr(s, "send", broken_send)
+        res = mod_terminal.terminal_session_send(s.id, "echo hi")
+        assert isinstance(res, dict), res
+        assert res.get("status") == "REFUSED", res
+        assert res.get("code") == "SESSION_CLOSED", res
+    finally:
+        monkeypatch.undo()
+        s.closed = False
+        s.close()
+
+
+def test_r5_3_send_oserror_on_open_session_propagates(owner_store, workdir, monkeypatch):
+    s = _session(workdir, "import time; time.sleep(60)")
+    try:
+        def broken_send(*_a, **_k):
+            raise BrokenPipeError(32, "Broken pipe")
+
+        monkeypatch.setattr(s, "send", broken_send)
+        assert s.closed is False
+        with pytest.raises(OSError):
+            mod_terminal.terminal_session_send(s.id, "echo hi")
+    finally:
+        monkeypatch.undo()
+        s.close()

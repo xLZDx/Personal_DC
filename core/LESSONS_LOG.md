@@ -92,3 +92,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: round 3 bounded each cancel callback at 2 s but still ran callbacks and ops one after another; the G5 test then measured 4.06 s from Emergency Stop to the cancelled job (criterion 2 s). Fixed by cancelling all ops in parallel with one shared deadline; two regression runs 250/250.
 - **Root cause**: a fix for "a hung callback stalls the watcher" was written per item instead of per batch, so timeouts added up. Layer that caught it: the existing functional test G5 in a full named-file run.
 - Rule next time: any timeout inside a loop over N items is a budget for the whole loop, not per item; run items in parallel against one deadline when a safety stop depends on them.
+
+## 2026-12-01 -- Moving work into threads moved its errors out of sight
+- **Kind**: SHORTCOMING
+- **Facts**: round-4 parallel cancellation ran GATE.cancel in bare threads; an exception there no longer reached the watcher's error counter and the op stayed marked cancelled with no callbacks run. silent-failure-hunter found it on the fix check; now each worker catches, counts, audits CANCEL_FAILED and re-arms the op (6 new tests, 256 pass).
+- **Root cause**: I parallelised the call without carrying over the error handling the serial path got from its caller. Layer that caught it: silent-failure-hunter (fix-check review).
+- Rule next time: when a call moves into a thread, give the thread target its own try/except that reports to the same counters and audit as the old caller, and restore any state set before the failure.
