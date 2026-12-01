@@ -74,7 +74,9 @@ def default_scopes() -> dict[str, list[str]]:
     repo = Path(__file__).resolve().parents[1]
     return {
         "fs_roots": [home, "D:\\"],
-        "android_device_dirs": ["/sdcard/Download/pdc_test", "/data/local/tmp/pdc"],
+        # PM-S1-12-R2: canonical device paths only (/sdcard is a link to /storage/emulated/0 on real phones;
+        # a configured root that is or passes through a link is refused with DEVICE_ROOT_REDIRECTED).
+        "android_device_dirs": ["/storage/emulated/0/Download/pdc_test", "/data/local/tmp/pdc"],
         "android_test_packages": ["dev.personaldc."],
         "apk_dirs": [str(root / "apk"), str(repo / "tests_ext" / "fixtures")],
         "trusted_projects": [],
@@ -105,6 +107,8 @@ class ControlStore:
         self.state_path = self.root / "control" / "state.json"
         self.last_good = self.root / "control" / "state.last-good.json"
         self.lock_path = self.root / "control" / "state.lock"
+        # PM-S1-24-R2: durable generation high-water mark, independent of the state, last-good and audit files.
+        self.hwm_path = self.root / "control" / "generation.hwm.json"
         self.key_path = self.root / "secrets" / "control-key.dpapi"
         self.owner_path = self.root / "secrets" / "owner.json"
         self._tlock = threading.RLock()
@@ -294,9 +298,50 @@ class ControlStore:
             fh.flush()
             os.fsync(fh.fileno())
 
-    def _write_state(self, body: dict[str, Any]) -> str | None:
+    # ------------------------------------------------- generation high-water mark
+    def _read_hwm(self) -> tuple[int, int]:
+        """(seq, epoch) of the high-water mark, (0, 0) if absent. Read WITHOUT trusting the seal: the mark is
+        only ever a lower bound, so a larger forged value can only make approvals stricter (and the key is
+        replaced by reset_owner, which would orphan a sealed value)."""
+        try:
+            data = json.loads(self.hwm_path.read_bytes())
+        except (OSError, ValueError):
+            return 0, 0
+        out = []
+        for key in ("seq", "epoch"):
+            v = data.get(key) if isinstance(data, dict) else None
+            out.append(v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0)
+        return out[0], out[1]
+
+    def _raise_hwm(self, seq: int, epoch: int) -> None:
+        """Raise the high-water mark to at least (seq, epoch): never lowered, written atomically + fsync, HMAC
+        sealed when the key is readable (plain otherwise). Raises OSError on a write failure."""
+        old_seq, old_epoch = self._read_hwm()
+        seq, epoch = max(old_seq, int(seq)), max(old_epoch, int(epoch))
+        if (seq, epoch) == (old_seq, old_epoch) and self.hwm_path.exists():
+            return
+        body: dict[str, Any] = {"schema": "pdc-ext-generation-hwm/1", "seq": seq, "epoch": epoch,
+                                "updated_at": _now()}
+        with contextlib.suppress(ControlError):
+            body = self._seal(body)
+        self.hwm_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.hwm_path.with_suffix(".tmp")
+        self._write_synced(tmp, json.dumps(body, sort_keys=True).encode("utf-8"))
+        self._replace_retry(tmp, self.hwm_path)
+
+    def _write_state(self, body: dict[str, Any], *, require_hwm: bool = True) -> str | None:
         """Write the sealed state (raises CONTROL_WRITE_FAILED) and then the last-good copy. Once the primary
-        state is in place the change is in effect: a failed last-good copy is returned as a warning string."""
+        state is in place the change is in effect: a failed last-good copy is returned as a warning string.
+        The generation high-water mark is raised BEFORE the state is written: a failure raises
+        CONTROL_WRITE_FAILED, except for a pure restriction (``require_hwm=False``: a stop never waits for
+        the mark; the failure is returned as a warning and the state itself still carries the generation)."""
+        hwm_error = None
+        try:
+            self._raise_hwm(body["seq"], body["epoch"])
+        except OSError as exc:
+            if require_hwm:
+                raise ControlError("CONTROL_WRITE_FAILED") from None
+            hwm_error = f"GENERATION_HWM_WRITE_FAILED:{type(exc).__name__}"
         sealed = self._seal(body)
         data = json.dumps(sealed, indent=1, sort_keys=True).encode("utf-8")
         self._state_cache = None
@@ -313,8 +358,8 @@ class ControlStore:
                 self._write_synced(tmp2, data)
                 self._replace_retry(tmp2, self.last_good)
             except OSError as exc:
-                return f"LAST_GOOD_WRITE_FAILED:{type(exc).__name__}"
-            return None
+                return "; ".join(filter(None, (hwm_error, f"LAST_GOOD_WRITE_FAILED:{type(exc).__name__}")))
+            return hwm_error
         finally:
             self._state_cache = None
 
@@ -328,8 +373,10 @@ class ControlStore:
                 raise ControlError("CONTROL_ALREADY_INITIALIZED")
             if not isinstance(passphrase, str) or len(passphrase) < MIN_PASSPHRASE:
                 raise ControlError("OWNER_PASSPHRASE_TOO_SHORT")
-            epoch = max(audit.max_control_epoch(), 0) + 1
-            fields = dict(actor=actor, seq=1, epoch=epoch, modules_on=len(KEYS))
+            hwm_seq, hwm_epoch = self._read_hwm()  # a re-initialization never reuses an earlier generation
+            epoch = max(audit.max_control_epoch(), hwm_epoch, 0) + 1
+            seq = hwm_seq + 1
+            fields = dict(actor=actor, seq=seq, epoch=epoch, modules_on=len(KEYS))
             try:
                 audit.record("control.init", "PENDING", **fields)
             except Exception:
@@ -343,7 +390,7 @@ class ControlStore:
                 with open(self.owner_path, "xb") as fh:
                     fh.write(json.dumps(owner, indent=1).encode("utf-8"))
                 now = _now()
-                body = {"schema": SCHEMA, "seq": 1, "epoch": epoch, "initialized_at": now, "updated_at": now,
+                body = {"schema": SCHEMA, "seq": seq, "epoch": epoch, "initialized_at": now, "updated_at": now,
                         "updated_by": actor, "modules": {k: True for k in KEYS}, "emergency_stop": False,
                         "grants": {g: True for g in GRANT_KEYS}, "scopes": default_scopes()}
                 self._write_state(body)
@@ -414,10 +461,11 @@ class ControlStore:
             if not restricting and not permitting:
                 return self.status()
             newly_stopped = new["emergency_stop"] and not old["emergency_stop"]
+            hwm_seq, hwm_epoch = self._read_hwm()
             if newly_stopped:
                 new["grants"] = {g: False for g in GRANT_KEYS}
-                new["epoch"] = old["epoch"] + 1
-            new["seq"] = old["seq"] + 1
+                new["epoch"] = max(old["epoch"], hwm_epoch) + 1
+            new["seq"] = max(old["seq"], hwm_seq) + 1
             new["updated_at"] = _now()
             new["updated_by"] = actor
             # Re-read under the lock: a writer that bypassed the lock must not be overwritten silently.
@@ -433,7 +481,8 @@ class ControlStore:
                 except Exception:
                     raise ControlError("AUDIT_UNAVAILABLE_PERMITTING_CHANGE_REFUSED") from None
             try:
-                last_good_error = self._write_state(new)  # state first: a restriction never waits for the audit
+                # state first: a restriction never waits for the audit (nor for the generation mark)
+                last_good_error = self._write_state(new, require_hwm=bool(permitting))
             except Exception as exc:
                 if permitting:  # close the PENDING record; the original error is what the caller sees
                     with contextlib.suppress(Exception):
@@ -499,8 +548,9 @@ class ControlStore:
         """Repair an invalid state INTO A STOPPED STATE: every module OFF, Emergency Stop ON, grants OFF,
         never all ON - even when the last-good copy is valid. Only the scopes (including trusted projects) are
         kept from a valid last-good copy (``restored="last_good"``), else defaults (``"safe_default"``).
-        seq and epoch never regress: epoch = max(current, last-good, highest audited control epoch,
-        unix time) + 1."""
+        seq and epoch never regress: epoch = max(current, last-good, generation high-water mark, highest
+        audited control epoch, unix time) + 1. The new epoch invalidates every earlier approval (approvals are
+        bound to the epoch) and pending approvals are denied."""
         with self._locked():
             self.verify_passphrase(passphrase)
             restored = "safe_default"
@@ -524,15 +574,21 @@ class ControlStore:
                 **_after_safe_write("control.recover", actor, last_good_error, restored=restored,
                                     seq=seq, epoch=epoch)}
 
-    def _monotonic_generation(self, last_good: dict[str, Any] | None) -> tuple[int, int]:
+    def _monotonic_generation(self, last_good: dict[str, Any] | None = None) -> tuple[int, int]:
         """(seq, epoch) for a state written by recover/reset that never regress: the maximum of the current
-        state (verified or not: a larger unverified value only makes approvals stricter), the last-good copy,
-        the highest epoch in the audited control records and the unix time, plus one."""
-        seqs, epochs = [0], [audit.max_control_epoch(), int(time.time())]
+        state and the last-good copy (verified or not: a larger unverified value only makes approvals
+        stricter; the raw last-good file is always read, so reset_owner cannot ignore it), the durable
+        generation high-water mark (survives audit rotation), the highest epoch in the audited control
+        records and the unix time, plus one."""
+        hwm_seq, hwm_epoch = self._read_hwm()
+        seqs, epochs = [0, hwm_seq], [audit.max_control_epoch(), hwm_epoch, int(time.time())]
         current: Any = None
+        raw_last_good: Any = None
         with contextlib.suppress(OSError, ValueError):
             current = json.loads(self.state_path.read_bytes())
-        for data in (current, last_good):
+        with contextlib.suppress(OSError, ValueError):
+            raw_last_good = json.loads(self.last_good.read_bytes())
+        for data in (current, raw_last_good, last_good):
             if isinstance(data, dict):
                 for key, bucket in (("seq", seqs), ("epoch", epochs)):
                     v = data.get(key)
@@ -541,7 +597,8 @@ class ControlStore:
         return max(seqs) + 1, max(epochs) + 1
 
     def reset_owner(self, new_passphrase: str, actor: str = "owner-console") -> dict[str, Any]:
-        """Forgotten passphrase: new owner credential, all OFF + Emergency Stop, grants and trust wiped."""
+        """Forgotten passphrase: new owner credential, all OFF + Emergency Stop, grants and trust wiped. The
+        generation never regresses (see _monotonic_generation) and every earlier approval is invalidated."""
         with self._locked():
             self.key_path.parent.mkdir(parents=True, exist_ok=True)
             tmpk = self.key_path.with_suffix(".tmp")
@@ -554,7 +611,7 @@ class ControlStore:
             os.replace(tmpo, self.owner_path)
             now = _now()
             scopes = default_scopes()
-            seq, epoch = self._monotonic_generation(None)
+            seq, epoch = self._monotonic_generation()  # raw files: unaffected by the key replacement
             body = {"schema": SCHEMA, "seq": seq, "epoch": epoch, "initialized_at": now,
                     "updated_at": now, "updated_by": actor, "modules": {k: False for k in KEYS},
                     "emergency_stop": True, "grants": {g: False for g in GRANT_KEYS}, "scopes": scopes}

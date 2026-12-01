@@ -221,7 +221,7 @@ def test_r3_raising_done_check_cancels_and_fails_job(owner_store):
     def bad_done() -> bool:
         raise RuntimeError("probe broke")
 
-    _bg_tool(name, lambda: cancelled.append(1), bad_done, box)()
+    _bg_tool(name, lambda: cancelled.append(1) or True, bad_done, box)()  # PM-S1-18-R2: verified stop result
     job = box["job"]
     GATE.sweep()
     assert job.cancelled is True
@@ -407,14 +407,14 @@ def test_r7_readonly_shell_allows_reads(argv):
     assert readonly_shell(argv) is True
 
 
-@pytest.mark.parametrize("path", ["/sdcard/Download/pdc_test/a;id;b/f", "/sdcard/Download/pdc_test/../x",
-                                  "/sdcard/Download/pdc_test/a b/f.txt"])
+@pytest.mark.parametrize("path", ["/storage/emulated/0/Download/pdc_test/a;id;b/f", "/storage/emulated/0/Download/pdc_test/../x",
+                                  "/storage/emulated/0/Download/pdc_test/a b/f.txt"])
 def test_r7_device_path_refused(owner_store, path):
     assert device_path_ok(path) is False
 
 
 def test_r7_device_path_accepted(owner_store):
-    assert device_path_ok("/sdcard/Download/pdc_test/sub/f.txt") is True
+    assert device_path_ok("/storage/emulated/0/Download/pdc_test/sub/f.txt") is True
 
 
 # ================================================================ 8. overwrite needs approval + File Deletion
@@ -485,9 +485,9 @@ def test_r8_adb_pull_existing_local_path_refused_before_device(owner_store, work
     monkeypatch.setattr(_ma, "list_devices", lambda: [{"serial": "NO_SUCH_DEVICE", "state": "device",
                                                        "model": "Fake"}])
     f = _existing(workdir)
-    res = adb_pull("/sdcard/Download/pdc_test/a.txt", str(f), serial="NO_SUCH_DEVICE")
+    res = adb_pull("/storage/emulated/0/Download/pdc_test/a.txt", str(f), serial="NO_SUCH_DEVICE")
     assert res == {"status": "REFUSED", "code": "DESTINATION_EXISTS"}
-    res2 = adb_pull("/sdcard/Download/pdc_test/a.txt", str(f), serial="NO_SUCH_DEVICE", overwrite=True)
+    res2 = adb_pull("/storage/emulated/0/Download/pdc_test/a.txt", str(f), serial="NO_SUCH_DEVICE", overwrite=True)
     assert res2["status"] == "APPROVAL_REQUIRED", res2
     assert f.read_text(encoding="utf-8") == "original"
 

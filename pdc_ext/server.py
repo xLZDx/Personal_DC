@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import functools
 import hmac
 import inspect
@@ -292,7 +293,19 @@ def main() -> None:
     # persisted): terminate them before the watcher starts and before the endpoint accepts any call.
     from .mod_terminal import reconcile_orphans
 
-    reconciled = reconcile_orphans()
+    # PM-S1-17-R2: an orphan that could not be stopped (or a failed reconciliation) refuses normal startup.
+    try:
+        reconciled = reconcile_orphans()
+        unreconciled = len(reconciled.get("failed", []))
+        reason = f"{unreconciled} orphan(s) not stopped" if unreconciled else None
+    except Exception as exc:
+        reconciled, reason = {}, f"{type(exc).__name__}: {exc}"[:300]
+    if reason is not None:
+        with contextlib.suppress(Exception):
+            audit.record("server.start", "FAILED", actor="system", port=PORT, code="ORPHANS_UNRECONCILED",
+                         reason=reason, failed=reconciled.get("failed"))
+        print(json.dumps({"status": "REFUSED", "code": "ORPHANS_UNRECONCILED", "reason": reason}), flush=True)
+        raise SystemExit(2)
     GATE.start_watcher()
     # Child processes started by bare name must not find look-alikes in the repo root (Windows searches
     # the cwd): run from the extension's own run directory once every module is imported.

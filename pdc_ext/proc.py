@@ -3,7 +3,8 @@
 Each child starts suspended, is assigned to a kill-on-close Job object, then resumed, so the whole tree
 dies on cancel, on timeout and when the backend exits. Output goes to temp files (no pipe deadlock) and is
 returned bounded. The current gated operation (if any) gets a cancel callback, and the state is re-checked
-right before the process starts (execution-boundary checkpoint).
+right before the process starts (execution-boundary checkpoint). A child started without an operation (a
+classifier probe) is registered as a gate inspection that Emergency Stop / module OFF terminates.
 """
 from __future__ import annotations
 
@@ -17,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from . import state_root
-from .gate import Cancelled, checkpoint, current_op
+from .gate import GATE, Cancelled, checkpoint, current_op
 
 from dc_v2.winops import procs
 
@@ -47,6 +48,24 @@ def which(name: str, extra_dirs: list[str] | None = None, *, path_fallback: bool
     return shutil.which(name) if path_fallback else None
 
 
+def terminate_job_verified(job: Any, settle_s: float = 1.0) -> bool:
+    """Cancel callback of a kill-on-close Job (PM-S1-18-R2): True only when the Job is verified empty, or
+    already closed (closing a kill-on-close Job ended its tree). False (retried) otherwise."""
+    if job.handle is None:
+        return True
+    job.terminate()
+    deadline = time.monotonic() + settle_s
+    while True:
+        if job.handle is None:
+            return True
+        members = job.pids()
+        if not members and job.query_ok:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
 def _read_bounded(path: Path, limit: int) -> tuple[str, bool, int]:
     size = path.stat().st_size if path.exists() else 0
     with open(path, "rb") as fh:
@@ -72,6 +91,8 @@ def run(argv: list[str], *, timeout: float = 60, cwd: str | None = None, env: di
     timed_out = False
     started = time.monotonic()
     op = current_op()
+    insp = None  # PM-S1-14-R2: an op-less child (classifier probe) is registered as a gate inspection
+    insp_status = "ERROR"
     try:
         flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP | procs.CREATE_SUSPENDED
         with open(out_path, "wb") as so, open(err_path, "wb") as se:
@@ -82,7 +103,12 @@ def run(argv: list[str], *, timeout: float = 60, cwd: str | None = None, env: di
             proc.kill()
             raise RuntimeError("JOB_ASSIGNMENT_FAILED")
         if op is not None:
-            op.on_cancel(job.terminate)
+            op.on_cancel(lambda: terminate_job_verified(job))
+        else:
+            insp = GATE.register_inspection(Path(argv[0]).name, lambda: terminate_job_verified(job))
+            if insp.cancelled:  # the state already refuses the classifying tool's modules: never resumed
+                insp_status = "CANCELLED"
+                raise Cancelled(f"INSPECTION_CANCELLED:{insp.reason}")
         procs.resume_process(int(proc._handle))
         if stdin_bytes is not None and proc.stdin:
             try:
@@ -96,6 +122,11 @@ def run(argv: list[str], *, timeout: float = 60, cwd: str | None = None, env: di
                 job.terminate()
                 proc.wait(timeout=10)
                 raise Cancelled(f"OPERATION_CANCELLED:{op.reason}")
+            if insp is not None and insp.cancelled:
+                insp_status = "CANCELLED"
+                job.terminate()
+                proc.wait(timeout=10)
+                raise Cancelled(f"INSPECTION_CANCELLED:{insp.reason}")
             if time.monotonic() > deadline:
                 timed_out = True
                 job.terminate()
@@ -104,6 +135,10 @@ def run(argv: list[str], *, timeout: float = 60, cwd: str | None = None, env: di
             time.sleep(0.05)
         if op is not None and op.cancelled:  # killed by the cancel callback before the loop saw the flag
             raise Cancelled(f"OPERATION_CANCELLED:{op.reason}")
+        if insp is not None and insp.cancelled:
+            insp_status = "CANCELLED"
+            raise Cancelled(f"INSPECTION_CANCELLED:{insp.reason}")
+        insp_status = "TIMEOUT" if timed_out else "DONE"
         if binary_stdout:
             data = out_path.read_bytes()
             stdout: Any = data
@@ -118,6 +153,8 @@ def run(argv: list[str], *, timeout: float = 60, cwd: str | None = None, env: di
         if proc is not None and proc.poll() is None:
             job.terminate()
         job.close()
+        if insp is not None:  # the Job is closed (kill-on-close): the child tree has ended
+            GATE.unregister_inspection(insp, insp_status)
         for p in (out_path, err_path):
             try:
                 p.unlink()

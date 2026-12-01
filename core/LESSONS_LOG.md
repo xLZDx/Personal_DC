@@ -146,3 +146,15 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: after six local review rounds GPT-PM round 1 still found 8 BLOCKER and 19 MAJOR issues; the root cause was architectural: each tool implemented its own subset of authorization, scope and cancellation (dedicated git/ssh/compose/android tools bypassed the checks the terminal path had). A live check after the fixes also found an Android 8 regression (`readlink -f`).
 - **Root cause**: the local fix-check rounds looked only at previous fixes, never at "is every entry point behind the same rule"; tests were per tool. Layer that caught it: GPT-PM adversarial sweep over the whole mechanism.
 - Rule next time: for a gate design, list every entry point that can start a process, write files or reach a device, and prove each goes through the same admission, scope and cancellation path before the first review round; re-run live device checks on the oldest supported OS after touching device shell code.
+
+## 2026-12-01 -- A fix-check round found that round-1 fixes closed the reported case but not its class
+- **Kind**: SHORTCOMING
+- **Facts**: GPT-PM round 2 reopened 16 findings: for example the pinned resolver existed but ssh/scp still went through the legacy runner, the trust manifest ignored git-ignored files, compose validation checked declared volumes but not their real content.
+- **Root cause**: each round-1 fix was written against the exact scenario in the finding; nobody grepped for the other call sites of the same mechanism. Layer that caught it: GPT-PM round 2.
+- Rule next time: after fixing a finding, grep the repository for every other user of the same unsafe primitive (bare executable names, status-based manifests, declared-only validation) and fix or list them before the fix check.
+
+## 2026-12-01 -- Git Bash rewrote device paths in a live command
+- **Kind**: SHORTCOMING
+- **Facts**: `ext_test_state.py scope android_device_dirs /storage/...` run from Git Bash stored `C:/Program Files/Git/storage/...`; the product refused every transfer with DEVICE_PATH_OUTSIDE_SCOPE (correct), and the cause was found by reading the stored scope. The scope setter also accepts a value that is not an absolute device path.
+- **Root cause**: MSYS path conversion of arguments starting with `/`. Layer that caught it: live check.
+- Rule next time: set `MSYS_NO_PATHCONV=1` for any shell command that passes POSIX-style device paths from Git Bash; the scope-value validation gap is backlog item 12.

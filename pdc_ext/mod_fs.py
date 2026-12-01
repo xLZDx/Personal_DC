@@ -10,16 +10,19 @@ import contextlib
 import fnmatch
 import hashlib
 import os
+import secrets
 import shutil
 import stat
+import time
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from .gate import checkpoint, current_op, gated
-from .scope import (copy_file_new, entry_ok, existing_dest_classify, fs_path, is_link, publish, scoped_walk,
-                    temp_beside, write_bytes_new)
+from .scope import (NAMESPACE_LOCK, copy_file_new, entry_ok, existing_dest_classify, fs_path, is_link,
+                    lstat_identity, open_verified, publish, rename_new, scoped_walk, temp_beside,
+                    write_bytes_new)
 
 import personal_dc.server as v1
 from dc_v2 import binary_transfer as bt
@@ -164,22 +167,25 @@ def fs_copy(source: str, destination: str, overwrite: bool = False, approval_id:
     """Copy a file or directory tree inside the scope. Replacing an existing destination needs an approval.
     A tree copy checks every source entry (scope, secret denylist, no links) and every destination entry
     (write scope); refused source entries are skipped and counted in ``skipped``."""
-    src = fs_path(source)
-    dst = fs_path(destination, write=True)
-    replace = _replace_ok(overwrite)
-    if os.path.lexists(dst) and (not replace or is_link(dst)):
-        raise ValueError("DESTINATION_EXISTS")
-    checkpoint()
-    if src.is_dir():
-        if _inside(dst, src):
-            raise ValueError("DESTINATION_INSIDE_SOURCE")
-        skipped = _copy_tree(src, dst, replace)
-        return {"source": str(src), "destination": str(dst), "skipped": skipped}
-    if replace and not dst.is_file():
-        raise ValueError("DESTINATION_IS_NOT_A_FILE")
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    copy_file_new(src, dst, replace=replace, checkpoint=checkpoint)
-    return {"source": str(src), "destination": str(dst)}
+    with NAMESPACE_LOCK:
+        src = fs_path(source)
+        dst = fs_path(destination, write=True)
+        replace = _replace_ok(overwrite)
+        if os.path.lexists(dst) and (not replace or is_link(dst)):
+            raise ValueError("DESTINATION_EXISTS")
+        checkpoint()
+        if src.is_dir():
+            if _inside(dst, src):
+                raise ValueError("DESTINATION_INSIDE_SOURCE")
+            skipped = _copy_tree(src, dst, replace)
+            return {"source": str(src), "destination": str(dst), "skipped": skipped}
+        if replace and not dst.is_file():
+            raise ValueError("DESTINATION_IS_NOT_A_FILE")
+        ident = lstat_identity(src)
+        fs_path(source)  # validated after the identity snapshot: the opened file is the validated one
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        copy_file_new(src, dst, replace=replace, checkpoint=checkpoint, src_identity=ident)
+        return {"source": str(src), "destination": str(dst)}
 
 
 def _copy_tree(src: Path, dst: Path, replace: bool) -> int:
@@ -187,7 +193,8 @@ def _copy_tree(src: Path, dst: Path, replace: bool) -> int:
     approved replace path) and publish each file without overwrite unless ``replace``."""
     skipped = 0
     dst.parent.mkdir(parents=True, exist_ok=True)
-    for directory, files, refused in scoped_walk(src):
+    identities: dict[Path, os.stat_result] = {}
+    for directory, files, refused in scoped_walk(src, identities=identities):
         skipped += refused
         checkpoint()
         target_dir = dst / directory.relative_to(src)
@@ -201,37 +208,47 @@ def _copy_tree(src: Path, dst: Path, replace: bool) -> int:
             target = fs_path(str(target_dir / item.name), write=True)
             if is_link(target):
                 raise ValueError(f"DESTINATION_IS_LINK:{target}")
-            copy_file_new(item, target, replace=replace and os.path.lexists(target), checkpoint=checkpoint)
+            copy_file_new(item, target, replace=replace and os.path.lexists(target), checkpoint=checkpoint,
+                          src_identity=identities.pop(item))
     return skipped
 
 
 @gated({"filesystem"}, classify=_overwrite_classify)
 def fs_move(source: str, destination: str, overwrite: bool = False, approval_id: str | None = None) -> dict[str, Any]:
-    """Move or rename a file or directory inside the scope. Replacing an existing destination needs an approval."""
-    src = fs_path(source, write=True)
-    dst = fs_path(destination, write=True)
-    replace = _replace_ok(overwrite)
-    checkpoint()
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    if os.path.lexists(dst):
-        if not replace:
-            raise ValueError("DESTINATION_EXISTS")
-        if is_link(dst) or not dst.is_file() or src.is_dir():
-            raise ValueError("REPLACE_ONLY_FILE_WITH_FILE")
-        os.replace(src, dst)  # approved replacement
+    """Move or rename a file or directory inside the scope. Replacing an existing destination needs an approval.
+    A directory is moved only when every entry inside it passes the write policy (no protected entry, no link
+    or reparse point anywhere in the tree), else MOVE_REFUSED_PROTECTED_OR_LINK."""
+    with NAMESPACE_LOCK:
+        src = fs_path(source, write=True)
+        dst = fs_path(destination, write=True)
+        replace = _replace_ok(overwrite)
+        checkpoint()
+        if src.is_dir() and not is_link(src):
+            # PM-S1-03-R2: a directory move carries every descendant; refuse when the walk skipped anything.
+            for _dir, _files, refused in scoped_walk(src, write=True):
+                checkpoint()
+                if refused:
+                    raise ValueError("MOVE_REFUSED_PROTECTED_OR_LINK")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if os.path.lexists(dst):
+            if not replace:
+                raise ValueError("DESTINATION_EXISTS")
+            if is_link(dst) or not dst.is_file() or src.is_dir():
+                raise ValueError("REPLACE_ONLY_FILE_WITH_FILE")
+            os.replace(src, dst)  # approved replacement
+            return {"source": str(src), "destination": str(dst)}
+        try:
+            os.rename(src, dst)  # Windows: fails when the destination exists, so never overwrites
+        except FileExistsError:
+            raise ValueError("DESTINATION_EXISTS") from None
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 17:  # ERROR_NOT_SAME_DEVICE
+                raise
+            if src.is_dir():
+                raise ValueError("CROSS_VOLUME_DIRECTORY_MOVE_REFUSED") from None
+            copy_file_new(src, dst, checkpoint=checkpoint, src_identity=lstat_identity(src))
+            os.unlink(src)
         return {"source": str(src), "destination": str(dst)}
-    try:
-        os.rename(src, dst)  # Windows: fails when the destination exists, so never overwrites
-    except FileExistsError:
-        raise ValueError("DESTINATION_EXISTS") from None
-    except OSError as exc:
-        if getattr(exc, "winerror", None) != 17:  # ERROR_NOT_SAME_DEVICE
-            raise
-        if src.is_dir():
-            raise ValueError("CROSS_VOLUME_DIRECTORY_MOVE_REFUSED") from None
-        copy_file_new(src, dst, checkpoint=checkpoint)
-        os.unlink(src)
-    return {"source": str(src), "destination": str(dst)}
 
 
 @gated({"filesystem"}, classify=existing_dest_classify("zip_path"), cancellable=True)
@@ -240,64 +257,139 @@ def fs_archive_create(paths: list[str], zip_path: str, overwrite: bool = False,
     """Create a ZIP from files/folders inside the scope (deflate). Replacing an existing ZIP needs an approval.
     Folder contents are checked entry by entry (scope, secret denylist, no links); refused entries are
     skipped and counted in ``skipped``. The ZIP is published atomically and never overwrites unless approved."""
-    target = fs_path(zip_path, write=True)
-    replace = _replace_ok(overwrite)
-    if os.path.lexists(target) and (not replace or is_link(target) or not target.is_file()):
-        raise ValueError("DESTINATION_EXISTS")
-    sources = [fs_path(p) for p in paths][:500]
-    count, skipped = 0, 0
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp, fh = temp_beside(target)
-    try:
-        with fh, zipfile.ZipFile(fh, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for src in sources:
-                walk = [(src.parent, [src], 0)] if src.is_file() else scoped_walk(src)
-                for _dir, files, refused in walk:
-                    skipped += refused
-                    for item in files:
-                        if item == tmp:
-                            continue
-                        if count % 200 == 0:
-                            checkpoint()
-                        zf.write(item, item.relative_to(src.parent).as_posix())
-                        count += 1
-                        if count > MAX_ARCHIVE_ENTRIES:
-                            raise ValueError("TOO_MANY_FILES")
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
-    publish(tmp, target, replace=replace)
-    return {"zip_path": str(target), "entries": count, "skipped": skipped, "bytes": target.stat().st_size}
+    with NAMESPACE_LOCK:
+        target = fs_path(zip_path, write=True)
+        replace = _replace_ok(overwrite)
+        if os.path.lexists(target) and (not replace or is_link(target) or not target.is_file()):
+            raise ValueError("DESTINATION_EXISTS")
+        sources = [fs_path(p) for p in paths][:500]
+        count, skipped = 0, 0
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp, fh = temp_beside(target)
+        try:
+            with fh, zipfile.ZipFile(fh, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for src in sources:
+                    identities: dict[Path, os.stat_result] = {}
+                    if src.is_file():
+                        identities[src] = lstat_identity(src)
+                        fs_path(str(src))  # validated after the identity snapshot
+                        walk = [(src.parent, [src], 0)]
+                    else:
+                        walk = scoped_walk(src, identities=identities)
+                    for _dir, files, refused in walk:
+                        skipped += refused
+                        for item in files:
+                            ident = identities.pop(item)
+                            if item == tmp:
+                                continue
+                            if count % 200 == 0:
+                                checkpoint()
+                            _zip_add(zf, item, item.relative_to(src.parent).as_posix(), ident)
+                            count += 1
+                            if count > MAX_ARCHIVE_ENTRIES:
+                                raise ValueError("TOO_MANY_FILES")
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+        publish(tmp, target, replace=replace)
+        return {"zip_path": str(target), "entries": count, "skipped": skipped, "bytes": target.stat().st_size}
+
+
+def _zip_add(zf: zipfile.ZipFile, item: Path, arcname: str, ident: os.stat_result) -> None:
+    """Add one walked file from a handle proven to be the validated file (``open_verified``); the entry
+    metadata comes from that handle, never from a second lookup by name."""
+    with open_verified(item, ident) as inp:
+        st = os.fstat(inp.fileno())
+        date_time = time.localtime(max(st.st_mtime, 315619200))[:6]  # ZIP dates start in 1980 (+1 day: any timezone)
+        info = zipfile.ZipInfo(arcname, date_time=date_time)
+        info.compress_type = zipfile.ZIP_DEFLATED
+        info.external_attr = (st.st_mode & 0xFFFF) << 16
+        with zf.open(info, "w", force_zip64=st.st_size > 0x7FFFFFFF) as out:
+            for block in iter(lambda: inp.read(1 << 20), b""):
+                out.write(block)
 
 
 @gated({"filesystem"}, cancellable=True)
 def fs_archive_extract(zip_path: str, destination: str) -> dict[str, Any]:
     """Extract a ZIP into a new or empty folder inside the scope. Entries escaping the folder (zip-slip),
-    absolute paths, more than 20 000 entries or 2 GiB uncompressed are refused before anything is written."""
-    src = fs_path(zip_path)
-    dest = fs_path(destination, write=True)
-    if dest.exists() and any(dest.iterdir()):
-        raise ValueError("DESTINATION_NOT_EMPTY")
-    with zipfile.ZipFile(src) as zf:
-        infos = zf.infolist()
-        if len(infos) > MAX_ARCHIVE_ENTRIES or sum(i.file_size for i in infos) > MAX_ARCHIVE_BYTES:
-            raise ValueError("ARCHIVE_TOO_LARGE")
-        root = os.path.normcase(os.path.abspath(dest))
-        for info in infos:
-            name = info.filename
-            target = os.path.normcase(os.path.abspath(os.path.join(dest, name)))
-            if name.startswith(("/", "\\")) or ":" in name or not (target == root or target.startswith(root + os.sep)):
-                raise ValueError(f"ZIP_SLIP_REFUSED:{name[:120]}")
-            if target != root and not entry_ok(os.path.join(dest, name), write=True):
-                # protected names (.env, keys, .ssh ...), protected code or state: refused before any write
-                raise ValueError(f"ARCHIVE_ENTRY_REFUSED:{name[:120]}")
-        dest.mkdir(parents=True, exist_ok=True)
-        for i, info in enumerate(infos):
-            if i % 200 == 0:
+    absolute paths, more than 20 000 entries or 2 GiB uncompressed are refused before anything is written.
+    PM-S1-10-R2: the archive is extracted into a fresh staging folder and published with no-replace renames,
+    so nothing that appears at the destination meanwhile is ever overwritten (DESTINATION_EXISTS)."""
+    with NAMESPACE_LOCK:
+        src = fs_path(zip_path)
+        dest = fs_path(destination, write=True)
+        existed = os.path.lexists(dest)
+        if existed and (is_link(dest) or not dest.is_dir()):
+            raise ValueError("DESTINATION_EXISTS")
+        if existed and any(dest.iterdir()):
+            raise ValueError("DESTINATION_NOT_EMPTY")
+        with zipfile.ZipFile(src) as zf:
+            infos = zf.infolist()
+            if len(infos) > MAX_ARCHIVE_ENTRIES or sum(i.file_size for i in infos) > MAX_ARCHIVE_BYTES:
+                raise ValueError("ARCHIVE_TOO_LARGE")
+            root = os.path.normcase(os.path.abspath(dest))
+            for info in infos:
+                name = info.filename
+                target = os.path.normcase(os.path.abspath(os.path.join(dest, name)))
+                if name.startswith(("/", "\\")) or ":" in name or not (target == root or target.startswith(root + os.sep)):
+                    raise ValueError(f"ZIP_SLIP_REFUSED:{name[:120]}")
+                if target != root and not entry_ok(os.path.join(dest, name), write=True):
+                    # protected names (.env, keys, .ssh ...), protected code or state: refused before any write
+                    raise ValueError(f"ARCHIVE_ENTRY_REFUSED:{name[:120]}")
+            # A new destination is staged beside it (published by one directory rename); an existing empty
+            # destination gets the staging folder inside it (its parent may lie outside the owner's scope).
+            staging = _make_staging(dest if existed else dest.parent)
+            try:
+                for i, info in enumerate(infos):
+                    if i % 200 == 0:
+                        checkpoint()
+                    zf.extract(info, staging)
                 checkpoint()
-            zf.extract(info, dest)
-    return {"destination": str(dest), "entries": len(infos)}
+                if existed:
+                    _publish_entries(staging, dest)
+                else:
+                    rename_new(staging, dest)
+            except BaseException:
+                _discard_staging(staging)
+                raise
+        return {"destination": str(dest), "entries": len(infos)}
+
+
+def _make_staging(parent: Path) -> Path:
+    """A fresh, exclusively created staging folder in ``parent`` (checked against the write scope)."""
+    parent.mkdir(parents=True, exist_ok=True)
+    for _ in range(8):
+        staging = parent / f".pdcext-{secrets.token_hex(6)}.extract"
+        fs_path(str(staging), write=True)
+        try:
+            os.mkdir(staging)
+        except FileExistsError:
+            continue
+        return staging
+    raise OSError("TEMP_NAME_COLLISION")
+
+
+def _publish_entries(staging: Path, dest: Path) -> None:
+    """Move each top-level staged entry into ``dest`` with a no-replace rename; on any failure the entries
+    already published are moved back into the staging folder (the caller then discards it)."""
+    done: list[str] = []
+    try:
+        for name in sorted(os.listdir(staging)):
+            rename_new(staging / name, dest / name)
+            done.append(name)
+        os.rmdir(staging)
+    except BaseException:
+        for name in reversed(done):
+            with contextlib.suppress(OSError, ValueError):
+                rename_new(dest / name, staging / name)
+        raise
+
+
+def _discard_staging(staging: Path) -> None:
+    """Remove our own staging folder (never a link; created exclusively by ``_make_staging``)."""
+    if os.path.lexists(staging) and not is_link(staging):
+        shutil.rmtree(staging, ignore_errors=True)
 
 
 def _tree_size(path: Path, cap: int) -> int:
@@ -383,19 +475,20 @@ def _recycle(path: Path) -> None:
 def fs_delete(path: str, approval_id: str | None = None) -> dict[str, Any]:
     """Move a file or folder inside the scope to the Recycle Bin. Always needs an operator approval and the
     File Deletion switch. Drive roots and the owner's scope roots themselves are refused."""
-    p = fs_path(path, write=True)
-    if p.parent == p or len(p.parts) <= 2:
-        raise ValueError("REFUSED_SHALLOW_PATH")
-    if not p.exists():
-        raise ValueError("NOT_FOUND")
-    refusal = _recycle_available(p)
-    if refusal:  # never a permanent delete
-        raise ValueError(refusal)
-    checkpoint()
-    _recycle(p)
-    if p.exists():
-        return {"status": "FAILED", "path": str(p), "code": "RECYCLE_DID_NOT_REMOVE_PATH", "exists_after": True}
-    return {"path": str(p), "deleted_to": "recycle_bin", "exists_after": False}
+    with NAMESPACE_LOCK:
+        p = fs_path(path, write=True)
+        if p.parent == p or len(p.parts) <= 2:
+            raise ValueError("REFUSED_SHALLOW_PATH")
+        if not p.exists():
+            raise ValueError("NOT_FOUND")
+        refusal = _recycle_available(p)
+        if refusal:  # never a permanent delete
+            raise ValueError(refusal)
+        checkpoint()
+        _recycle(p)
+        if p.exists():
+            return {"status": "FAILED", "path": str(p), "code": "RECYCLE_DID_NOT_REMOVE_PATH", "exists_after": True}
+        return {"path": str(p), "deleted_to": "recycle_bin", "exists_after": False}
 
 
 # ---------------------------------------------------------------- binary transfer (reused)

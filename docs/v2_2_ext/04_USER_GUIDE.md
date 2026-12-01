@@ -55,13 +55,21 @@ Always needs an approval: file deletion (to the Recycle Bin only; refused with `
 Windows would delete permanently, where the `NoRecycleFiles` policy is set, or for a folder tree over 1 GiB
 when the bin size is unknown), replacing an existing file by copy/move, `write_text_file(overwrite=true)`,
 `replace_text`, archive, `adb_pull` or `ssh_download(overwrite=true)` over an existing file (these also need
-the File Deletion switch),
-process kill, service start/stop/restart, software deployment, `git push`, `docker compose up/down`, ADB
+the File Deletion switch), every `ssh_upload` (the remote existence check and the copy cannot be made atomic,
+so an upload may replace a remote file: it also needs the File Deletion switch),
+process kill, service start/stop/restart, software deployment, `git commit`, `git push`, `docker compose up/down`
+(services with `build:`, external volumes or networks, and bind mounts that contain protected folders such as
+`.ssh` or the extension state are refused), ADB
 install/start/stop/uninstall of a non-test package, `adb_shell` outside the read-only list, any free-form
 PowerShell/CMD text, interpreters (python, node, pwsh...), executables outside the terminal catalog,
-interactive terminal sessions, `wsl_exec`, Flutter tests/builds of a project you did not mark as trusted,
-desktop mouse/keyboard input into an app that is not in `desktop_input_apps`.
-Unmediated actions (scripts, interpreters, sessions) are refused outright while any module is OFF.
+interactive terminal sessions, `wsl_exec`, every Flutter test/build/integration test (trusted projects
+included: the approval binds a hash of all project files, including ignored ones, and the test target; the
+integration test is also bound to the concrete phone), desktop mouse/keyboard input into an app that is not in
+`desktop_input_apps`.
+Unmediated actions (scripts, interpreters, sessions, project code) are refused outright while any module is OFF.
+Git tools never read your global or system Git configuration; only `user.name`, `user.email`, `core.autocrlf`,
+`core.longpaths` and matching `safe.directory` are forwarded, and `git push` uses the Git Credential Manager of
+the pinned Git installation.
 
 ## 4. Android / ADB
 
@@ -69,7 +77,7 @@ Unmediated actions (scripts, interpreters, sessions) are refused outright while 
 - Routine (no prompt, `adb_routine` grant): device info, live metrics (CPU %, RAM, battery, temperatures),
   screenshots and screen recordings (saved under `D:\Temp\pdc_ext\captures` unless you give a path in scope),
   logcat (bounded, per package or filter spec), read-only shell (`logcat` only as a `-d` dump with -v/-t/-T/-b/-s/-e/--pid
-  and tag filters), push/pull inside `/sdcard/Download/pdc_test`
+  and tag filters), push/pull inside `/storage/emulated/0/Download/pdc_test` (canonical; `/sdcard/...` roots are refused as redirected)
   and `/data/local/tmp/pdc`, install/start/stop/uninstall of `dev.personaldc.*` test packages from the APK
   folders, `adb_perf_sample` (CPU %, PSS, frame statistics of a running app).
 - Flutter integration tests on a chosen phone: `flutter_integration_test(project, serial)`; needs Development

@@ -114,7 +114,7 @@ this is listed as a promotion hardening item, not claimed.
 
 - `scopes.fs_roots`: `C:\Users\<owner>`, `D:\` (owner-editable); deny list always includes the extension
   state, `.ssh`, `.git` internals, credential files (inherited from `safe_path`/`Policy`).
-- `scopes.android_device_dirs`: `/sdcard/Download/pdc_test`, `/data/local/tmp/pdc`.
+- `scopes.android_device_dirs`: `/storage/emulated/0/Download/pdc_test` (a canonical path: a configured root that resolves elsewhere on the device, such as `/sdcard/...`, is refused with `DEVICE_ROOT_REDIRECTED`), `/data/local/tmp/pdc`.
 - `scopes.android_test_packages`: `dev.personaldc.*` (install/launch/stop/uninstall without approval).
 - `scopes.apk_dirs`: `<ext>\apk` and the repo `tests_ext\fixtures` build output.
 - `grants`: `terminal_workspace_write`, `adb_routine`, `dev_build_test`, `network_diag` = true.

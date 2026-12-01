@@ -228,10 +228,11 @@ DEVICE_RESOLVE = ('rp() {{ realpath "$1" 2>/dev/null || readlink -f "$1"; }}; '
 
 
 def _device_canonical(serial: str, path: str, *, must_exist: bool = False) -> str:
-    """PM-S1-12: canonical containment on the device. The configured root is resolved on the device
-    (``/sdcard`` itself is a link), then the deepest existing component of ``path``; below the root nothing
-    may be a link (the canonical form must equal canonical root + the same relative path). Returns the
-    canonical path used for the transfer."""
+    """PM-S1-12: canonical containment on the device. The configured root is resolved on the device and must
+    BE its own canonical path (PM-S1-12-R2: a root that is or passes through a link, e.g. ``/sdcard``, is
+    refused with DEVICE_ROOT_REDIRECTED, so a redirected link never becomes the trust anchor); then the
+    deepest existing component of ``path``; below the root nothing may be a link (the canonical form must
+    equal the root + the same relative path). Returns the canonical path used for the transfer."""
     if not device_path_ok(path):
         raise ValueError("DEVICE_PATH_OUTSIDE_SCOPE")
     root = device_root_for(path)
@@ -240,6 +241,8 @@ def _device_canonical(serial: str, path: str, *, must_exist: bool = False) -> st
     r, p, c = vals.get("R", ""), vals.get("P", ""), vals.get("C", "")
     if not r.startswith("/") or not p or not c:
         raise ValueError("DEVICE_PATH_UNRESOLVED")
+    if (r.rstrip("/") or "/") != (root.rstrip("/") or "/"):
+        raise ValueError("DEVICE_ROOT_REDIRECTED")
     if not (p == root or p.startswith(root.rstrip("/") + "/")):
         raise ValueError("DEVICE_SCOPE_ROOT_MISSING")
     if c != r.rstrip("/") + p[len(root):]:
@@ -566,6 +569,35 @@ def adb_app_stop(package: str, serial: str = "", approval_id: str | None = None)
     return {"serial": s, "package": package, "running": bool(_sh(s, f"pidof {package} || true").strip())}
 
 
+def _device_is_dir(serial: str, path: str) -> bool:
+    q = shlex.quote(path)
+    out = _sh(serial, f"if [ -d {q} ]; then echo PDC_DIR; else echo PDC_NOTDIR; fi", timeout=15)
+    if "PDC_DIR" in out.split():
+        return True
+    if "PDC_NOTDIR" in out.split():
+        return False
+    raise ValueError("DEVICE_PATH_UNRESOLVED")
+
+
+def _push_target(serial: str, remote_path: str, local_name: str) -> str:
+    """PM-S1-12-R2: ``adb push`` into an existing directory writes ``dir/<local name>``; that effective path is
+    what is validated (and what is pushed to, as an explicit file path). A target that is itself an existing
+    directory after that is refused."""
+    if not isinstance(remote_path, str) or not device_path_ok(remote_path):
+        raise ValueError("DEVICE_PATH_OUTSIDE_SCOPE")
+    if remote_path.endswith("/") or remote_path == device_root_for(remote_path):
+        remote_path = remote_path.rstrip("/") + "/" + local_name
+    else:
+        remote = _device_prepare_parent(serial, remote_path)  # canonical containment, no linked component
+        if not _device_is_dir(serial, remote):
+            return remote
+        remote_path = remote_path + "/" + local_name
+    remote = _device_prepare_parent(serial, remote_path)
+    if _device_is_dir(serial, remote):
+        raise ValueError("DEVICE_DESTINATION_IS_DIRECTORY")
+    return remote
+
+
 @gated({"android", "filesystem"}, grant="adb_routine", classify=_dev_classify())
 def adb_push(local_path: str, remote_path: str, serial: str = "") -> dict[str, Any]:
     """Copy a local file (owner scope) to the device, only inside scopes.android_device_dirs."""
@@ -573,7 +605,7 @@ def adb_push(local_path: str, remote_path: str, serial: str = "") -> dict[str, A
     local = fs_path(local_path)
     if not local.is_file():
         raise ValueError("LOCAL_FILE_NOT_FOUND")
-    remote = _device_prepare_parent(s, remote_path)  # canonical containment, no linked component
+    remote = _push_target(s, remote_path, local.name)  # canonical containment of the EFFECTIVE target
     return {"serial": s, "remote_path": remote_path, "canonical_remote_path": remote,
             "result": _ok(_adb(["push", str(local), remote], s, timeout=600), "push").strip()[-300:]}
 

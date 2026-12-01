@@ -5,6 +5,7 @@ adds module classification, the unmediated-path rule and interactive sessions.
 """
 from __future__ import annotations
 
+import contextlib
 import subprocess
 import threading
 import time
@@ -97,6 +98,18 @@ def git_read_risk(cwd: Path) -> str | None:
     return config_risk_from_listing(listing, trusted_config_origins(env, exe)) or _git_containment_risk(exe, cwd, env)
 
 
+def _stop_verified(managed: Any, reason: str) -> dict[str, Any]:
+    """PM-S1-18-R2 cancel callback: stop_managed with an explicit verified result. STOPPED / ALREADY_EXITED
+    only when the managed process reached a terminal state and dc_v2 reported no incomplete stop; otherwise
+    status STOP_INCOMPLETE (the gate counts it as a failed attempt and retries)."""
+    res = stop_managed(managed, reason)
+    if res.get("status") == "STOP_INCOMPLETE":
+        return res
+    if managed.meta.get("state") not in TERMINAL:
+        return {**res, "status": "STOP_INCOMPLETE", "stop_incomplete": "STILL_RUNNING"}
+    return {**res, "status": "ALREADY_EXITED" if res.get("already_ended") else "STOPPED"}
+
+
 def _cwd(raw: str) -> str:
     return str(fs_path(raw)) if raw else r"D:\Temp"
 
@@ -133,7 +146,7 @@ def command_execute(shell: str = "exec", argv: list[str] | None = None, command:
         return managed
     op = current_op()
     if op is not None:
-        op.on_cancel(lambda: stop_managed(managed, "cancelled_by_control_center"))
+        op.on_cancel(lambda: _stop_verified(managed, "cancelled_by_control_center"))
     deadline = time.monotonic() + max(1, min(int(timeout_s), limit("max_timeout_s"))) + 15
     timed_out = False
     while not wait_done(managed, 0.25):
@@ -162,7 +175,7 @@ def command_start(shell: str = "exec", argv: list[str] | None = None, command: s
     op = current_op()
     if op is not None:
         GATE.adopt_background(op, managed.meta["id"],
-                              lambda: stop_managed(managed, "cancelled_by_control_center"),
+                              lambda: _stop_verified(managed, "cancelled_by_control_center"),
                               lambda: _background_done(managed))
     return {"status": "STARTED", **command_tools.public_meta(managed.meta)}
 
@@ -284,6 +297,19 @@ class Session:
             # Kept in _SESSIONS (readable: final output and end status) until _purge_closed removes it.
             self.closed_at = time.monotonic()
 
+    def stop_verified(self) -> dict[str, Any]:
+        """PM-S1-18-R2 cancel callback: close, then report STOPPED only when the root program has exited
+        (its kill-on-close Job is closed, so the tree went with it); otherwise STOP_INCOMPLETE (retried)."""
+        self.close()
+        if self.proc.poll() is None:
+            try:
+                self.proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(OSError):
+                    self.proc.kill()
+                return {"status": "STOP_INCOMPLETE", "stop_incomplete": "SESSION_STILL_RUNNING", "id": self.id}
+        return {"status": "STOPPED", "id": self.id, "exit_code": self.proc.returncode}
+
     def send(self, data: bytes, timeout: float = SEND_TIMEOUT_S) -> bool:
         """Write with a deadline: a child that stops reading stdin cannot block the caller forever.
         Returns False on timeout (the stuck writer thread ends when the session is closed)."""
@@ -337,7 +363,7 @@ def terminal_session_start(argv: list[str], cwd: str = "", approval_id: str | No
         _SESSIONS[sid] = session
     op = current_op()
     if op is not None:
-        GATE.adopt_background(op, sid, session.close, session.done)
+        GATE.adopt_background(op, sid, session.stop_verified, session.done)
     return {"status": "STARTED", "session_id": sid, "pid": session.proc.pid}
 
 
@@ -365,10 +391,10 @@ def reconcile_orphans() -> dict[str, Any]:
     for managed in survivors:
         pid_id = managed.meta.get("id")
         try:
-            res = stop_managed(managed, "pdc_ext_restart_authorization_unverifiable")
+            res = _stop_verified(managed, "pdc_ext_restart_authorization_unverifiable")
             row = {"id": pid_id, "pid": managed.meta.get("pid"), "state": managed.meta.get("state"),
-                   "status": res.get("status", "STOPPED")}
-            (failed if res.get("status") == "STOP_INCOMPLETE" else stopped).append(row)
+                   "status": res.get("status")}
+            (stopped if res.get("status") in ("STOPPED", "ALREADY_EXITED") else failed).append(row)
         except Exception as exc:
             failed.append({"id": pid_id, "error": f"{type(exc).__name__}: {exc}"[:300]})
     GATE._audit_safe("reconcile", "FAILED" if failed else "OK", stopped=stopped, failed=failed)

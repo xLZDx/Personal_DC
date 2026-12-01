@@ -1,6 +1,9 @@
-"""Network Management module (and the SSH sub-switch). SSH reuses the production allowlisted tools."""
+"""Network Management module (and the SSH sub-switch). SSH reuses the production policy (allowlisted host
+aliases, keys, remote-command denylist, remote-path check, ssh options) but runs the pinned OpenSSH
+executables through the extension's bounded, cancellable runner (PM-S1-05-R2)."""
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import os
 import re
@@ -10,16 +13,66 @@ from pathlib import Path
 from typing import Any
 
 from . import proc
-from .gate import checkpoint, file_sha256, gated, verify_bound_hash
-from .scope import existing_dest_classify, fs_path
+from .classify import trusted_tool
+from .gate import checkpoint, current_op, file_sha256, gated, verify_bound_hash
+from .scope import existing_dest_classify, fs_path, is_link, publish, temp_beside
 
 import personal_dc.server as v1
+from personal_dc.audit import record as v1_record
+from personal_dc.executor import MAX_CAPTURE, _SSH_OPTIONS, check_remote_path
+from personal_dc.policy import Policy
 
 HOST_RE = re.compile(r"^[A-Za-z0-9.\-:]{1,253}$")
 
 
 def _sys32(exe: str) -> str:
     return str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / exe)
+
+
+# ---------------------------------------------------------------- pinned ssh / scp runner (PM-S1-05-R2)
+def _pinned(name: str) -> str:
+    """Absolute ssh.exe / scp.exe from the pinned OpenSSH folders only (classify.trusted_tool: no PATH)."""
+    path = trusted_tool(name)
+    if not path or not Path(path).is_file():
+        raise ValueError(f"TOOL_NOT_PINNED:{name}")
+    return path
+
+
+def _run_ssh_family(argv: list[str], timeout: int, record_args: dict[str, Any]) -> dict[str, Any]:
+    """Same audit records and result keys as ``personal_dc.executor._run_ssh_family``, but through
+    ``proc.run`` (Job object: bounded, killed on cancel, timeout and backend exit)."""
+    timeout = max(1, min(int(timeout), 1800))
+    v1_record("ssh", "START", timeout=timeout, **record_args)
+    res = proc.run(argv, timeout=timeout, max_out=MAX_CAPTURE)
+    if res["timed_out"]:
+        v1_record("ssh", "TIMEOUT", timeout=timeout, **record_args)
+        return {"exit_code": None, "stdout": res["stdout"], "stderr": res["stderr"],
+                "duration_s": res["duration_s"], "timeout": True}
+    v1_record("ssh", "OK" if res["exit_code"] == 0 else "ERROR", exit_code=res["exit_code"], **record_args)
+    return {"exit_code": res["exit_code"], "stdout": res["stdout"], "stderr": res["stderr"],
+            "duration_s": res["duration_s"]}
+
+
+def _run_ssh(alias: str, command: str, timeout: int = 120) -> dict[str, Any]:
+    """``executor.run_ssh`` with the pinned ssh.exe."""
+    policy = Policy()
+    target = policy.ssh_target(alias)
+    remote = policy.validate_remote_command(command)
+    argv = [_pinned("ssh"), "-i", target["key"], "-p", str(target["port"]), *_SSH_OPTIONS,
+            f"{target['user']}@{target['host']}", remote]
+    return _run_ssh_family(argv, timeout, {"alias": alias, "command": remote})
+
+
+def _run_scp(alias: str, local: Path, remote_path: str, upload: bool = True, timeout: int = 600) -> dict[str, Any]:
+    """``executor.run_scp`` with the pinned scp.exe. ``local`` must already be scope-checked."""
+    policy = Policy()
+    target = policy.ssh_target(alias)
+    check_remote_path(remote_path)
+    remote = f"{target['user']}@{target['host']}:{remote_path}"
+    pair = [str(local), remote] if upload else [remote, str(local)]
+    argv = [_pinned("scp"), "-i", target["key"], "-P", str(target["port"]), *_SSH_OPTIONS, "--", *pair]
+    return _run_ssh_family(argv, timeout, {"alias": alias, "direction": "upload" if upload else "download",
+                                           "local": str(local), "remote": remote_path})
 
 
 @gated({"network"}, grant="network_diag")
@@ -94,6 +147,7 @@ def _ssh_run_classify(params: dict[str, Any]) -> tuple[set[str], str]:
     privileged): operator approval bound to host + exact command, and every module ON."""
     if not isinstance(params.get("host"), str) or not params["host"]:
         raise ValueError("HOST_REQUIRED")
+    _pinned("ssh")
     return set(), "routine" if ssh_diagnostic(params.get("command") or "") else "unmediated"
 
 
@@ -104,43 +158,93 @@ def ssh_run(host: str, command: str, timeout: int = 120, approval_id: str | None
     hostname, whoami, systemctl status <unit> --no-pager); any other command needs an operator approval and
     every module ON. A command already sent cannot be halted by the Control Center."""
     checkpoint()
-    return v1.ssh_run(host, command, timeout)
+    return _run_ssh(host, command, timeout)
 
 
 def _ssh_upload_classify(params: dict[str, Any]) -> tuple[set[str], str]:
-    """PM-S1-26: overwrite=True may replace a remote file -> destructive, approval bound to host + remote path
-    (+ the local file's SHA-256). Without overwrite the production tool refuses an existing remote path."""
+    """PM-S1-26-R2: EVERY upload is destructive (operator approval bound to host + remote path + overwrite +
+    the local file's SHA-256, and the File Deletion switch). A remote no-replace publish needs a cleanup
+    command (``ln`` then ``rm -f`` of the staging name) that the production remote-command denylist refuses
+    (``rm``/``unlink``), so the existence check and the copy cannot be made atomic: two concurrent uploads
+    with overwrite=false could both pass the check, and the later one may replace the earlier file."""
     local = fs_path(params.get("local_path") or "")
     if not local.is_file():
         raise ValueError("LOCAL_FILE_NOT_FOUND")
     if not isinstance(params.get("remote_path"), str) or not params["remote_path"]:
         raise ValueError("REMOTE_PATH_REQUIRED")
-    if params.get("overwrite"):
-        params["local_sha256"] = file_sha256(local)
-        return {"file_deletion"}, "destructive"
-    return set(), "routine"
+    check_remote_path(params["remote_path"])
+    _pinned("ssh")
+    _pinned("scp")
+    params["local_sha256"] = file_sha256(local)
+    return {"file_deletion"}, "destructive"
 
 
-@gated({"network", "ssh", "filesystem"}, classify=_ssh_upload_classify)
+@gated({"network", "ssh", "filesystem"}, classify=_ssh_upload_classify, cancellable=True)
 def ssh_upload(host: str, local_path: str, remote_path: str, overwrite: bool = False, timeout: int = 600,
                approval_id: str | None = None) -> dict[str, Any]:
-    """Copy one local file (owner scope) to an allowlisted SSH host. Replacing an existing remote file
-    (overwrite=true) is destructive: it needs an operator approval bound to host, remote path and file content."""
+    """Copy one local file (owner scope) to an allowlisted SSH host. Every upload needs an operator approval
+    bound to host, remote path and file content and the File Deletion switch (a remote write cannot be made
+    no-replace atomically). Without overwrite an existing remote path is refused (best-effort check)."""
     local = fs_path(local_path)
-    if overwrite:
-        verify_bound_hash("local_sha256", local)
+    if not local.is_file():
+        raise ValueError("LOCAL_FILE_NOT_FOUND")
+    check_remote_path(remote_path)
+    verify_bound_hash("local_sha256", local)
     checkpoint()
-    return v1.ssh_upload(host, str(local), remote_path, overwrite, timeout)
+    if not overwrite:
+        probe = _run_ssh(host, f"test ! -e {remote_path}", 30)
+        if probe.get("exit_code") != 0:
+            raise ValueError("Remote path already exists or cannot be checked; pass overwrite=true to replace it.")
+    return _run_scp(host, local, remote_path, upload=True, timeout=timeout)
 
 
-@gated({"network", "ssh", "filesystem"}, classify=existing_dest_classify("local_path"))
+_download_dest_classify = existing_dest_classify("local_path")
+
+
+def _ssh_download_classify(params: dict[str, Any]) -> tuple[set[str], str]:
+    _pinned("scp")
+    return _download_dest_classify(params)
+
+
+class _DownloadFailed(Exception):
+    def __init__(self, result: dict[str, Any]) -> None:
+        super().__init__("DOWNLOAD_FAILED")
+        self.result = result
+
+
+@gated({"network", "ssh", "filesystem"}, classify=_ssh_download_classify, cancellable=True)
 def ssh_download(host: str, remote_path: str, local_path: str, overwrite: bool = False, timeout: int = 600,
                  approval_id: str | None = None) -> dict[str, Any]:
     """Copy one file from an allowlisted SSH host into the owner's scope. Replacing an existing local file
-    (overwrite=true) needs an operator approval and the File Deletion switch."""
-    from .scope import fs_path
-    fs_path(local_path, write=True)
-    return v1.ssh_download(host, remote_path, local_path, overwrite, timeout)
+    (overwrite=true) needs an operator approval and the File Deletion switch. PM-S1-10-R2: the file is
+    downloaded into a unique temp file beside the destination and published without overwrite unless the
+    replacement was approved (a destination that appears meanwhile -> DESTINATION_EXISTS)."""
+    dest = fs_path(local_path, write=True)
+    check_remote_path(remote_path)
+    op = current_op()
+    replace = bool(overwrite) and op is not None and op.risk == "destructive"
+    if os.path.lexists(dest) and not (replace and dest.is_file() and not is_link(dest)):
+        raise ValueError("DESTINATION_EXISTS")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp, fh = temp_beside(dest)
+    fh.close()
+    try:
+        checkpoint()
+        res = _run_scp(host, tmp, remote_path, upload=False, timeout=timeout)
+        if res.get("exit_code") != 0:
+            raise _DownloadFailed(res)
+        if is_link(tmp) or not tmp.is_file():
+            raise ValueError("CHANGED_DURING_OPERATION")
+    except _DownloadFailed as failed:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        return failed.result
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    publish(tmp, dest, replace=replace)
+    return {**res, "local_path": str(dest)}
 
 
 TOOLS = [net_diagnostics, ssh_hosts_list, ssh_run, ssh_upload, ssh_download]

@@ -92,23 +92,159 @@ def _last_hash(path: Path) -> str:
     return hashlib.sha256(lines[-1]).hexdigest() if lines else ZERO_HASH
 
 
+def _intent_file(path: Path) -> Path:
+    """Durable rotation intent (PM-S1-25-R2): written and fsynced before the corrupt log is renamed."""
+    return path.with_name(path.stem + ".rotation-intent.json")
+
+
+def _genesis_file(path: Path) -> Path:
+    """Evidence that a chain existed at this path: a missing/empty log is then never a silent new chain."""
+    return path.with_name(path.stem + ".genesis")
+
+
+def _write_synced(path: Path, data: bytes) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+# In-memory verified checkpoint per log path (PM-S1-25-R2): the whole chain is verified once per process
+# (and again whenever the file identity changes or it shrinks below the checkpoint); afterwards only the
+# bytes appended after the checkpoint are verified. Guarded by _LOCK.
+#   path -> (identity, offset after the last verified complete line, its hash, start offset of that line)
+_CHECKPOINT: dict[str, tuple[tuple[int, int], int, str, int]] = {}
+
+
+def _scan(path: Path, offset: int, prev: str, last_start: int) -> tuple[int, str, int, str]:
+    """Verify every record from byte ``offset`` on, ``prev`` being the hash of the record before it. Returns
+    (checkpoint offset, checkpoint hash, checkpoint line start, head hash); a torn last line that still
+    parses counts for the head but never moves the checkpoint. Raises AUDIT_CHAIN_CORRUPT."""
+    cp_offset, cp_hash, cp_start = offset, prev, last_start
+    pos = offset
+    with path.open("rb") as fh:
+        fh.seek(offset)
+        for raw in fh:
+            start = pos
+            pos += len(raw)
+            complete = raw.endswith(b"\n")
+            line = raw.strip()
+            if line:
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    raise AuditError("AUDIT_CHAIN_CORRUPT") from None
+                if not isinstance(entry, dict) or entry.get("prev") != prev:
+                    raise AuditError("AUDIT_CHAIN_CORRUPT")
+                prev = hashlib.sha256(line).hexdigest()
+                if complete:
+                    cp_start = start
+            if complete:
+                cp_offset, cp_hash = pos, prev
+    return cp_offset, cp_hash, cp_start, prev
+
+
 def _verified_head(path: Path) -> str:
-    """Hash of the chain head after a cheap integrity check of the head: the last line parses as a record
-    and its ``prev`` is the hash of the line before it (or the zero hash for the first record). Raises
-    AuditError("AUDIT_CHAIN_CORRUPT") otherwise: nothing is appended to a broken chain (callers fail closed;
-    the owner repairs it with ``python -m pdc_ext.owner audit-rotate``)."""
-    lines = _tail_lines(path, 2)
-    if not lines:
-        return ZERO_HASH
-    last = lines[-1]
+    """Hash of the chain head after verifying the WHOLE chain (incrementally from the in-memory checkpoint
+    after the first full pass). Raises AuditError("AUDIT_CHAIN_CORRUPT") on any broken link, on a pending
+    rotation that cannot be finished, and on a missing/empty log where a chain existed before: nothing is
+    appended to a broken chain (callers fail closed; the owner repairs it with
+    ``python -m pdc_ext.owner audit-rotate``)."""
+    _finish_rotation(path)
+    key = str(path)
     try:
-        entry = json.loads(last)
-    except ValueError:
-        raise AuditError("AUDIT_CHAIN_CORRUPT") from None
-    expected = hashlib.sha256(lines[-2]).hexdigest() if len(lines) == 2 else ZERO_HASH
-    if not isinstance(entry, dict) or entry.get("prev") != expected:
+        st = path.stat()
+    except FileNotFoundError:
+        _CHECKPOINT.pop(key, None)
+        if _genesis_file(path).exists():
+            raise AuditError("AUDIT_CHAIN_CORRUPT") from None
+        return ZERO_HASH
+    if st.st_size == 0:
+        _CHECKPOINT.pop(key, None)
+        if _genesis_file(path).exists():
+            raise AuditError("AUDIT_CHAIN_CORRUPT")
+        return ZERO_HASH
+    ident = (st.st_dev, st.st_ino)
+    cp = _CHECKPOINT.get(key)
+    if cp is not None and cp[0] == ident and st.st_size < cp[1]:
+        # The log is append-only: the same file shrinking below verified bytes is a truncation. The checkpoint
+        # is kept, so every later call in this process stays refused until the owner rotates the log.
         raise AuditError("AUDIT_CHAIN_CORRUPT")
-    return hashlib.sha256(last).hexdigest()
+    if cp is not None and cp[0] == ident:
+        _, offset, prev, last_start = cp
+        if offset > last_start >= 0 and prev != ZERO_HASH:  # the checkpoint line itself is still intact
+            with path.open("rb") as fh:
+                fh.seek(last_start)
+                if hashlib.sha256(fh.read(offset - last_start).strip()).hexdigest() != prev:
+                    _CHECKPOINT.pop(key, None)
+                    raise AuditError("AUDIT_CHAIN_CORRUPT")
+    else:
+        offset, prev, last_start = 0, ZERO_HASH, -1
+    try:
+        cp_offset, cp_hash, cp_start, head = _scan(path, offset, prev, last_start)
+    except AuditError:
+        _CHECKPOINT.pop(key, None)
+        raise
+    _CHECKPOINT[key] = (ident, cp_offset, cp_hash, cp_start)
+    return head
+
+
+def _first_record(path: Path) -> dict[str, Any] | None:
+    try:
+        with path.open("rb") as fh:
+            for raw in fh:
+                if raw.strip():
+                    entry = json.loads(raw)
+                    return entry if isinstance(entry, dict) else None
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _append_line(path: Path, line: str) -> None:
+    with path.open("ab") as fh:
+        fh.write((line + "\n").encode("utf-8"))
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _rotated_line(actor: str, rotated_to: str | None, old_hash: str, **extra: Any) -> str:
+    entry = {"ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+             "event": "audit.rotated", "status": "OK", "actor": actor, "prev": ZERO_HASH}
+    return _serialize(entry, {"rotated_to": rotated_to, "old_last_hash": old_hash, **extra})
+
+
+def _finish_rotation(path: Path) -> None:
+    """Crash recovery of :func:`rotate_corrupt` (caller holds the locks). With an intent file present:
+    renamed but no new chain yet -> write the ``audit.rotated`` record now; rename never happened -> drop
+    the stale intent; anything inconsistent -> AUDIT_CHAIN_CORRUPT."""
+    intent_path = _intent_file(path)
+    if not intent_path.exists():
+        return
+    try:
+        intent = json.loads(intent_path.read_bytes())
+        target = path.with_name(str(intent["rotated_to"])) if intent.get("rotated_to") else None
+        old_hash = str(intent["old_last_hash"])
+        actor = str(intent.get("actor") or "owner-console")
+    except (OSError, ValueError, KeyError, TypeError):
+        raise AuditError("AUDIT_CHAIN_CORRUPT") from None
+    active = path.is_file() and path.stat().st_size > 0
+    renamed = target is None or target.exists()
+    if not active:
+        if not renamed:
+            raise AuditError("AUDIT_CHAIN_CORRUPT")  # neither the old log nor the new chain: evidence lost
+        _CHECKPOINT.pop(str(path), None)
+        _append_line(path, _rotated_line(actor, target.name if target else None, old_hash, completed="recovery"))
+    elif renamed:
+        first = _first_record(path)
+        if not (first and first.get("event") == "audit.rotated"
+                and isinstance(first.get("details"), dict)
+                and first["details"].get("old_last_hash") == old_hash):
+            raise AuditError("AUDIT_CHAIN_CORRUPT")
+    # else: the rename never happened; the corrupt log is still in place and the intent is stale.
+    intent_path.unlink()
 
 
 LOCK_TIMEOUT_S = 5.0
@@ -175,27 +311,33 @@ def record(event: str, status: str, actor: str = "mcp", **details: Any) -> None:
                     "prev": _verified_head(path),
                 }
                 line = _serialize(entry, redact(details))
-                with path.open("ab") as fh:
-                    fh.write((line + "\n").encode("utf-8"))
-                    fh.flush()
-                    os.fsync(fh.fileno())
+                _append_line(path, line)
+                if not _genesis_file(path).exists():
+                    with contextlib.suppress(OSError):  # the record is written; the marker is retried next time
+                        _write_synced(_genesis_file(path), b"chain\n")
     except OSError as exc:
         raise AuditError(f"AUDIT_WRITE_FAILED:{type(exc).__name__}") from exc
 
 
 def head_ok() -> bool:
-    """True when the chain head passes the integrity check that :func:`record` applies."""
+    """True when the whole chain passes the integrity check that :func:`record` applies."""
     try:
-        _verified_head(audit_file())
+        with _LOCK:
+            path = audit_file()
+            with _process_lock(path):
+                _verified_head(path)
         return True
     except (AuditError, OSError):
         return False
 
 
 def rotate_corrupt(actor: str = "owner-console") -> dict[str, Any]:
-    """Owner recovery for AUDIT_CHAIN_CORRUPT: the broken log is renamed (kept, never deleted) to
+    """Owner recovery for AUDIT_CHAIN_CORRUPT (any broken link in the whole chain, or a missing/empty log
+    where a chain existed): the broken log is renamed (kept, never deleted) to
     ``ext-audit.corrupt-<UTC>.jsonl`` and a new chain starts with an ``audit.rotated`` record that names it
-    and carries the old file's last-line hash. Refused while the head is intact."""
+    and carries the old file's last-line hash. A durable intent file written before the rename lets a crash
+    half-way be finished on the next use instead of starting a silent new chain. Refused while the chain is
+    intact."""
     with _LOCK:
         path = audit_file()
         with _process_lock(path):
@@ -205,19 +347,29 @@ def rotate_corrupt(actor: str = "owner-console") -> dict[str, Any]:
             except AuditError as exc:
                 if str(exc) != "AUDIT_CHAIN_CORRUPT":
                     raise
+            _CHECKPOINT.pop(str(path), None)
+            intent_path = _intent_file(path)
+            if intent_path.exists():  # an unfinishable earlier intent: keep it as evidence beside the log
+                os.replace(intent_path, intent_path.with_name(
+                    intent_path.name + f".stale-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}"))
+            exists = path.is_file() and path.stat().st_size > 0
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            target = path.with_name(f"ext-audit.corrupt-{stamp}.jsonl")
-            old_last = _tail_lines(path, 1)
+            target = path.with_name(f"ext-audit.corrupt-{stamp}.jsonl") if exists else None
+            old_last = _tail_lines(path, 1) if exists else []
             old_hash = hashlib.sha256(old_last[-1]).hexdigest() if old_last else ZERO_HASH
-            os.replace(path, target)
-            entry = {"ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
-                     "event": "audit.rotated", "status": "OK", "actor": actor, "prev": ZERO_HASH}
-            line = _serialize(entry, {"rotated_to": target.name, "old_last_hash": old_hash})
-            with path.open("ab") as fh:
-                fh.write((line + "\n").encode("utf-8"))
-                fh.flush()
-                os.fsync(fh.fileno())
-    return {"rotated_to": str(target), "old_last_hash": old_hash}
+            _write_synced(intent_path, json.dumps(
+                {"rotated_to": target.name if target else None, "old_last_hash": old_hash,
+                 "actor": str(actor)[:100]}, sort_keys=True).encode("utf-8"))
+            if target is not None:
+                os.replace(path, target)
+            elif path.exists():
+                os.replace(path, path.with_name(f"ext-audit.empty-{stamp}.jsonl"))
+            _append_line(path, _rotated_line(actor, target.name if target else None, old_hash,
+                                             **({} if exists else {"reason": "active_log_missing_or_empty"})))
+            intent_path.unlink()
+            if not _genesis_file(path).exists():
+                _write_synced(_genesis_file(path), b"chain\n")
+    return {"rotated_to": str(target) if target else None, "old_last_hash": old_hash}
 
 
 def max_control_epoch() -> int:

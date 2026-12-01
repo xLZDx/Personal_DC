@@ -117,6 +117,7 @@ def test_pm18_failing_callback_failed_then_retried_latch_stays(owner_store):
         calls.append(1)
         if len(calls) == 1:
             raise RuntimeError("first kill failed")
+        return True  # PM-S1-18-R2: only a verified stop result confirms
 
     box = {}
     _bg_tool(_uniq("cxretry"), cb, lambda: False, box)()
@@ -319,9 +320,11 @@ from pdc_ext import mod_net  # noqa: E402
 
 @pytest.fixture
 def ssh_calls(monkeypatch):
+    # PM-S1-05-R2: ssh tools run the pinned ssh.exe/scp.exe through mod_net._run_ssh/_run_scp.
     calls = []
-    monkeypatch.setattr(mod_net.v1, "ssh_run", lambda *a, **k: calls.append(("run", a)) or {"exit_code": 0})
-    monkeypatch.setattr(mod_net.v1, "ssh_upload", lambda *a, **k: calls.append(("upload", a)) or {"ok": True})
+    monkeypatch.setattr(mod_net, "_pinned", lambda name: rf"C:\pinned\{name}.exe")
+    monkeypatch.setattr(mod_net, "_run_ssh", lambda *a, **k: calls.append(("run", a)) or {"exit_code": 0})
+    monkeypatch.setattr(mod_net, "_run_scp", lambda *a, **k: calls.append(("upload", a)) or {"exit_code": 0})
     return calls
 
 
@@ -360,9 +363,10 @@ def test_pm26_ssh_upload_overwrite_needs_approval_bound_to_target(owner_store, w
     assert "/srv/app/payload.txt" in text and "box" in text
     assert hashlib.sha256(b"data").hexdigest() in text
     assert ssh_calls == []
+    # PM-S1-26-R2: every upload is destructive (the remote no-replace check cannot be made atomic).
     res2 = mod_net.ssh_upload("box", str(f), "/srv/app/payload.txt", overwrite=False)
-    assert res2.get("status") not in ("APPROVAL_REQUIRED", "REFUSED"), res2
-    assert ssh_calls == [("upload", ("box", str(f.resolve()), "/srv/app/payload.txt", False, 600))]
+    assert res2["status"] == "APPROVAL_REQUIRED", res2
+    assert ssh_calls == []
 
 
 def test_pm26_ssh_upload_overwrite_refused_when_file_deletion_off(owner_store, workdir, ssh_calls):
@@ -511,7 +515,7 @@ def _svc(**extra) -> dict:
     ({"cap_add": ["SYS_ADMIN"]}, "cap_add"),
     ({"volumes": [{"type": "bind", "source": r"C:\Windows\System32", "target": "/x"}]}, "bind"),
     ({"volumes": [{"type": "bind", "source": "/var/run/docker.sock", "target": "/s"}]}, "bind"),
-    ({"build": {"context": r"C:\Windows"}}, "build_context"),
+    ({"build": {"context": r"C:\Windows"}}, "build"),  # PM-S1-07-R2: BUILD_INPUTS_NOT_BOUND for up
 ])
 def test_pm07_compose_config_problems_refuse(owner_store, cfg_extra, needle):
     bad = mod_dev.compose_config_problems(_svc(**cfg_extra))
@@ -566,11 +570,13 @@ def test_pm07_compose_up_clean_config_needs_approval(owner_store, monkeypatch, w
 # ======================================================================== PM-S1-08 trust manifest
 @needs_git
 def test_pm08_trusted_project_needs_recorded_unchanged_manifest(owner_store, workdir):
+    # PM-S1-08-R2: there is no approval-free project code any more; a recorded, unchanged trust manifest of a
+    # trusted project still classifies "unmediated" (operator approval).
     repo = _repo(workdir, "proj")
     owner_store.set_scope("trusted_projects", [str(repo)], actor="owner", passphrase=PASSPHRASE)
     assert mod_dev._project_code_classify({"project": str(repo)})[1] == "unmediated"  # no record yet
     mod_dev.record_trust_manifest(str(repo))
-    assert mod_dev._project_code_classify({"project": str(repo)})[1] == "project_code"
+    assert mod_dev._project_code_classify({"project": str(repo)})[1] == "unmediated"
     (repo / "a.txt").write_text("changed by agent\n", encoding="utf-8")
     assert mod_dev._project_code_classify({"project": str(repo)})[1] == "unmediated"
     (repo / "a.txt").write_text("one\n", encoding="utf-8")
@@ -727,7 +733,7 @@ def _devices(monkeypatch, model: str = "PixelA", serial: str = "SER1"):
 
 
 def test_pm12_device_path_linked_outside_scope_refused(owner_store, monkeypatch):
-    root = "/sdcard/Download/pdc_test"
+    root = "/storage/emulated/0/Download/pdc_test"
 
     def fake_sh(serial, cmd, timeout=30):
         return f"R=/storage/emulated/0/Download/pdc_test\nP={root}/a.txt\nC=/data/system/secret.db\n"
@@ -738,7 +744,7 @@ def test_pm12_device_path_linked_outside_scope_refused(owner_store, monkeypatch)
 
 
 def test_pm12_device_path_canonical_inside_scope_ok(owner_store, monkeypatch):
-    root = "/sdcard/Download/pdc_test"
+    root = "/storage/emulated/0/Download/pdc_test"
     monkeypatch.setattr(mod_android, "_sh", lambda s, c, timeout=30:
                         f"R=/storage/emulated/0/Download/pdc_test\nP={root}/a.txt\n"
                         "C=/storage/emulated/0/Download/pdc_test/a.txt\n")
@@ -769,13 +775,13 @@ def test_pm13_approval_binds_concrete_serial_and_model(owner_store, monkeypatch,
     monkeypatch.setattr(mod_android, "_pull_new", lambda *a, **k: pulled.append(a))
     f = workdir / "existing.txt"
     f.write_text("original", encoding="utf-8")
-    res = mod_android.adb_pull("/sdcard/Download/pdc_test/a.txt", str(f), overwrite=True)  # empty serial
+    res = mod_android.adb_pull("/storage/emulated/0/Download/pdc_test/a.txt", str(f), overwrite=True)  # empty serial
     assert res["status"] == "APPROVAL_REQUIRED", res
     text = _pending_text(res["approval_id"])
     assert "SER1" in text and "PixelA" in text
     grant_approval(res["approval_id"], 900, grantor="test")
     _devices(monkeypatch, model="PixelB")  # another phone with the same serial now
-    res2 = mod_android.adb_pull("/sdcard/Download/pdc_test/a.txt", str(f), overwrite=True,
+    res2 = mod_android.adb_pull("/storage/emulated/0/Download/pdc_test/a.txt", str(f), overwrite=True,
                                 approval_id=res["approval_id"])
     assert res2["status"] == "REFUSED", res2
     assert pulled == []
@@ -785,7 +791,7 @@ def test_pm13_approval_binds_concrete_serial_and_model(owner_store, monkeypatch,
 def test_pm13_empty_serial_with_two_devices_refused(owner_store, monkeypatch, workdir):
     monkeypatch.setattr(mod_android, "list_devices", lambda: [
         {"serial": "A1", "state": "device", "model": "m"}, {"serial": "B2", "state": "device", "model": "m"}])
-    res = mod_android.adb_pull("/sdcard/Download/pdc_test/a.txt", str(workdir / "new.txt"))
+    res = mod_android.adb_pull("/storage/emulated/0/Download/pdc_test/a.txt", str(workdir / "new.txt"))
     assert res["status"] == "REFUSED" and res["code"].startswith("SERIAL_REQUIRED"), res
 
 
@@ -899,7 +905,9 @@ def test_pm17_reconcile_stops_recovered_running_processes(monkeypatch):
     monkeypatch.setattr(process_tools, "ensure_recovered", lambda: None)
     monkeypatch.setattr(process_tools, "_REGISTRY", reg)
     monkeypatch.setattr(mod_terminal, "stop_managed",
-                        lambda m, reason: stopped.append(m.meta["id"]) or {"status": "STOPPED"})
+                        # PM-S1-17/18-R2: STOPPED counts only when the managed process reached a terminal state
+                        lambda m, reason: stopped.append(m.meta["id"]) or m.meta.update(state="exited")
+                        or {"status": "STOPPED"})
     assert "exited" in mod_terminal.TERMINAL and "running" not in mod_terminal.TERMINAL
     res = mod_terminal.reconcile_orphans()
     assert sorted(stopped) == ["a", "d"], stopped
@@ -1044,7 +1052,7 @@ def test_pm27_protected_inventory_contents(owner_store, monkeypatch):
          "CommandLine": "python -m personal_dc.server"},
         {"ProcessId": 8000, "ParentProcessId": 1, "ExecutablePath": r"C:\Windows\notepad.exe", "CommandLine": ""},
         {"ProcessId": 9000, "ParentProcessId": 1, "ExecutablePath": r"C:\x\backend.exe", "CommandLine": ""},
-    ], "listeners": [9000]}
+    ], "listeners": [9000], "listeners_ok": True}  # PM-S1-27-R2: enumeration must report success
     monkeypatch.setattr(mod_system, "ps_json", lambda *a, **k: inv)
     prot = mod_system.protected_pids()
     assert {5000, 4000, 6000, 7000, 9000, os.getpid()} <= prot, prot

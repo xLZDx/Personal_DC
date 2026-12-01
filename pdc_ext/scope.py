@@ -9,6 +9,7 @@ import shutil
 import site
 import stat
 import sys
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -103,10 +104,18 @@ def entry_ok(path: Path | str, *, write: bool = False) -> bool:
     return True
 
 
-def scoped_walk(base: Path, *, max_depth: int | None = None, skip_names: tuple[str, ...] = ()):
+# PM-S1-03-R2: one process-wide lock serializes the extension's own filesystem namespace mutations (move,
+# rename, copy, archive create/extract, delete) so two extension operations cannot swap names under each other.
+NAMESPACE_LOCK = threading.RLock()
+
+
+def scoped_walk(base: Path, *, max_depth: int | None = None, skip_names: tuple[str, ...] = (),
+                write: bool = False, identities: dict[Path, os.stat_result] | None = None):
     """Walk ``base`` (already checked with ``fs_path``) without following links. Yields
     ``(directory, files, refused)`` where every listed file and every descended directory passed
-    :func:`entry_ok`; ``refused`` counts the entries skipped by the policy or because they are links."""
+    :func:`entry_ok` (with ``write`` for a move/delete source); ``refused`` counts the entries skipped by the
+    policy or because they are links. ``identities`` (optional) receives each listed file's ``os.lstat`` taken
+    BEFORE its validation, so a consumer can prove with :func:`open_verified` that it opens the same file."""
     stack: list[tuple[Path, int]] = [(Path(base), 0)]
     while stack:
         directory, depth = stack.pop()
@@ -123,7 +132,12 @@ def scoped_walk(base: Path, *, max_depth: int | None = None, skip_names: tuple[s
             p = Path(e.path)
             if e.name in skip_names:
                 continue
-            if not entry_ok(p):
+            try:
+                pre = os.lstat(p)
+            except OSError:
+                refused += 1
+                continue
+            if not entry_ok(p, write=write):
                 refused += 1
                 continue
             try:
@@ -132,6 +146,8 @@ def scoped_walk(base: Path, *, max_depth: int | None = None, skip_names: tuple[s
                         subdirs.append(p)
                 elif e.is_file(follow_symlinks=False):
                     files.append(p)
+                    if identities is not None:
+                        identities[p] = pre
                 else:
                     refused += 1
             except OSError:
@@ -152,22 +168,29 @@ def temp_beside(dest: Path) -> tuple[Path, Any]:
     raise OSError("TEMP_NAME_COLLISION")
 
 
+def rename_new(src: Path | str, dest: Path | str) -> None:
+    """No-replace rename (file or directory): Windows ``os.rename`` is MoveFileEx without
+    MOVEFILE_REPLACE_EXISTING and fails when ``dest`` exists -> ``DESTINATION_EXISTS``. Refused on other
+    platforms, where ``os.rename`` silently replaces (fail closed)."""
+    if os.name != "nt":
+        raise OSError("NO_REPLACE_RENAME_UNAVAILABLE")
+    try:
+        os.rename(src, dest)
+    except FileExistsError:
+        raise ValueError("DESTINATION_EXISTS") from None
+
+
 def publish_new(tmp: Path, dest: Path) -> None:
     """Atomically publish ``tmp`` as ``dest`` only when ``dest`` does not exist (routine writes never
-    overwrite). ``os.link`` fails if the name exists; without hard links an exclusive placeholder reserves
-    the name first. ``tmp`` is gone afterwards in every outcome."""
+    overwrite). ``os.link`` fails if the name exists; without hard links (PM-S1-10-R2) a no-replace rename
+    publishes it, which also fails if the name exists. ``tmp`` is gone afterwards in every outcome."""
     try:
         try:
             os.link(tmp, dest)
         except FileExistsError:
             raise ValueError("DESTINATION_EXISTS") from None
         except OSError:
-            try:
-                fd = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0))
-            except FileExistsError:
-                raise ValueError("DESTINATION_EXISTS") from None
-            os.close(fd)
-            os.replace(tmp, dest)  # replaces only our own empty placeholder
+            rename_new(tmp, dest)
     finally:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
@@ -199,12 +222,47 @@ def write_bytes_new(dest: Path, data: bytes, *, replace: bool = False) -> None:
     publish(tmp, dest, replace=replace)
 
 
-def copy_file_new(src: Path, dest: Path, *, replace: bool = False, checkpoint: Any = None) -> None:
-    """Copy ``src`` to ``dest`` via a temp file in the destination folder; never overwrites unless
-    ``replace`` (approved destructive path)."""
-    tmp, fh = temp_beside(dest)
+def _is_plain_file(st: os.stat_result) -> bool:
+    return stat.S_ISREG(st.st_mode) and not (getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def lstat_identity(path: Path | str) -> os.stat_result:
+    """``os.lstat`` of a validated source file; refuses a link/reparse point or a non-regular file."""
+    st = os.lstat(path)
+    if not _is_plain_file(st):
+        raise ValueError(f"CHANGED_DURING_OPERATION:{path}")
+    return st
+
+
+def open_verified(path: Path | str, expected: os.stat_result):
+    """PM-S1-03-R2: open a file that was validated earlier and prove it is still the same object: the opened
+    handle's identity (st_ino, st_dev) must equal the ``os.lstat`` taken at validation, and the name must not
+    have become a link. An unverifiable identity (st_ino 0) is refused too. Returns a binary file object."""
+    fh = open(path, "rb")
     try:
-        with fh, open(src, "rb") as inp:
+        got = os.fstat(fh.fileno())
+        if (not _is_plain_file(expected) or not expected.st_ino or is_link(path)
+                or (got.st_ino, got.st_dev) != (expected.st_ino, expected.st_dev)):
+            raise ValueError(f"CHANGED_DURING_OPERATION:{path}")
+    except BaseException:
+        fh.close()
+        raise
+    return fh
+
+
+def copy_file_new(src: Path, dest: Path, *, replace: bool = False, checkpoint: Any = None,
+                  src_identity: os.stat_result | None = None) -> None:
+    """Copy ``src`` to ``dest`` via a temp file in the destination folder; never overwrites unless
+    ``replace`` (approved destructive path). With ``src_identity`` the source is opened by
+    :func:`open_verified` (same file as validated, else CHANGED_DURING_OPERATION)."""
+    inp = open_verified(src, src_identity) if src_identity is not None else open(src, "rb")
+    try:
+        tmp, fh = temp_beside(dest)
+    except BaseException:
+        inp.close()
+        raise
+    try:
+        with fh, inp:
             for i, block in enumerate(iter(lambda: inp.read(1 << 20), b"")):
                 if checkpoint is not None and i % 64 == 0:
                     checkpoint()

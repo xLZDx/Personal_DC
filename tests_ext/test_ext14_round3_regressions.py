@@ -264,8 +264,10 @@ from pdc_ext.scope import existing_dest_classify  # noqa: E402
 
 @pytest.fixture
 def v1_calls(monkeypatch):
+    # PM-S1-05-R2: ssh_download runs the pinned scp.exe through mod_net._run_scp (no longer v1.ssh_download).
     calls: list = []
-    monkeypatch.setattr(mod_net.v1, "ssh_download", lambda *a, **k: calls.append(a) or {"status": "OK"})
+    monkeypatch.setattr(mod_net, "_pinned", lambda name: rf"C:\pinned\{name}.exe")
+    monkeypatch.setattr(mod_net, "_run_scp", lambda *a, **k: calls.append(a) or {"exit_code": 0})
     return calls
 
 
@@ -847,7 +849,7 @@ def _drop_ops(*ops) -> None:
 # ---- R5.1 a cancel that raises inside a sweep worker is counted, audited and re-armed for the next sweep
 def test_r5_1_cancel_raises_in_sweep_worker_cancel_replaced(owner_store, monkeypatch):
     name, box, ran = _uniq("bgcxl"), {}, []
-    _bg_tool(name, lambda: ran.append(1), lambda: False, box)()
+    _bg_tool(name, lambda: ran.append(1) or True, lambda: False, box)()  # PM-S1-18-R2: verified stop result
     job = box["job"]
     real_cancel = GATE.cancel
     calls = {"n": 0}
@@ -887,7 +889,7 @@ def test_r5_1_cancel_raises_in_sweep_worker_cancel_replaced(owner_store, monkeyp
 
 def test_r5_1_cancel_raises_via_audit_in_sweep_worker(owner_store, monkeypatch):
     name, box, ran = _uniq("bgcxa"), {}, []
-    _bg_tool(name, lambda: ran.append(1), lambda: False, box)()
+    _bg_tool(name, lambda: ran.append(1) or True, lambda: False, box)()  # PM-S1-18-R2: verified stop result
     job = box["job"]
     real_record = audit.record
     state = {"failed": False}
@@ -959,10 +961,11 @@ def test_r5_2_done_check_failure_does_not_delay_emergency_stop_cancel(owner_stor
     def slow_cb():
         a_start.append(time.monotonic())
         time.sleep(3)
+        return True  # PM-S1-18-R2: verified stop result
 
     ba, bb = {}, {}
     _bg_tool(_uniq("bgbad"), slow_cb, bad_done, ba)()
-    _bg_tool(_uniq("bgest"), lambda: b_start.append(time.monotonic()), lambda: False, bb)()
+    _bg_tool(_uniq("bgest"), lambda: b_start.append(time.monotonic()) or True, lambda: False, bb)()
     try:
         owner_store.emergency_stop(actor="tray")
         t0 = time.monotonic()

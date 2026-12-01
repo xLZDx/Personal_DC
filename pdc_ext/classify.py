@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Any
 
 from .proc import which
 
@@ -239,10 +240,18 @@ GIT_NO_CREDENTIAL = ("-c", "credential.helper=")
 # Keys the overrides above neutralize: they do not make a repository risky for a hardened call.
 _GIT_NEUTRALIZED = ("core.hookspath", "core.fsmonitor", "diff.external", "core.pager", "core.editor",
                     "sequence.editor", "commit.gpgsign", "tag.gpgsign", "core.askpass", "alias.")
-# Non-program system settings forwarded with -c when the system config is skipped (line endings, TLS...).
-_GIT_SYSTEM_SAFE = ("core.autocrlf", "core.eol", "core.safecrlf", "core.symlinks", "core.longpaths",
-                    "core.fscache", "core.filemode", "core.ignorecase", "core.checkstat", "http.sslbackend",
-                    "http.sslcainfo", "init.defaultbranch")
+# PM-S1-02-R2: no hardened call reads the global or system config (GIT_CONFIG_GLOBAL=NUL, GIT_CONFIG_NOSYSTEM=1):
+# the user-profile .gitconfig is agent-writable. Only these NON-executable settings are forwarded from them with
+# -c, each value validated: identity (global, plain strings), line endings, long paths, and the safe.directory
+# entries that cover the target repository.
+_GIT_IDENTITY_KEYS = ("user.name", "user.email")
+_GIT_FORWARD_VALUES = {"core.autocrlf": {"true", "false", "input"}, "core.longpaths": {"true", "false"}}
+_GIT_FORWARD_CACHE: dict[str, Any] = {}
+# Git Credential Manager inside the pinned Git for Windows install (git_push only).
+_GCM_CANDIDATES = (("mingw64", "bin", "git-credential-manager.exe"),
+                   ("mingw64", "libexec", "git-core", "git-credential-manager.exe"),
+                   ("mingw64", "bin", "git-credential-manager-core.exe"),
+                   ("mingw64", "libexec", "git-core", "git-credential-manager-core.exe"))
 
 
 def _git_listing(exe: str, cwd: Path, env: dict[str, str], *args: str) -> str | None:
@@ -252,6 +261,76 @@ def _git_listing(exe: str, cwd: Path, env: dict[str, str], *args: str) -> str | 
     if res["exit_code"] != 0 or res["timed_out"] or res["stdout_truncated"]:
         return None
     return res["stdout"]
+
+
+def _plain_value(value: str) -> bool:
+    return 0 < len(value) <= 256 and not any(ch in value for ch in "\r\n\x00")
+
+
+def _scope_values(exe: str, scope: str) -> list[tuple[str, str]]:
+    """``git config --<scope> --list -z`` of the pinned git, run outside any repository (reading files only;
+    nothing is launched). A missing file or an unreadable listing yields nothing (no setting is forwarded)."""
+    env = {"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1"} if scope == "global" else \
+        {"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_GLOBAL": os.devnull}
+    out = _git_listing(exe, Path(exe).parent, env, "config", f"--{scope}", "--list", "-z") or ""
+    pairs = []
+    for entry in out.split("\x00"):
+        key, sep, value = entry.partition("\n")
+        if key.strip():
+            pairs.append((key.strip().casefold(), value if sep else "true"))
+    return pairs
+
+
+def _forwarded_settings(exe: str) -> dict[str, Any]:
+    """Read once per process: identity (global only), line endings, long paths (system, then global wins) and
+    safe.directory values, each validated as a plain non-executable value."""
+    cached = _GIT_FORWARD_CACHE.get(exe)
+    if cached is not None:
+        return cached
+    fwd: dict[str, Any] = {"values": {}, "safe": []}
+    for scope in ("system", "global"):
+        for key, value in _scope_values(exe, scope):
+            if key in _GIT_IDENTITY_KEYS:
+                if scope == "global" and _plain_value(value):
+                    fwd["values"][key] = value
+            elif key in _GIT_FORWARD_VALUES:
+                if value.strip().casefold() in _GIT_FORWARD_VALUES[key]:
+                    fwd["values"][key] = value.strip().casefold()
+            elif key == "safe.directory" and _plain_value(value) and len(fwd["safe"]) < 200:
+                fwd["safe"].append(value)
+    _GIT_FORWARD_CACHE[exe] = fwd
+    return fwd
+
+
+def _safe_dirs_for(cwd: Path, values: list[str]) -> list[str]:
+    """safe.directory entries that cover ``cwd`` (the entry itself, an ancestor of it, or ``*``)."""
+    here = os.path.normcase(os.path.abspath(str(cwd))).replace("\\", "/").rstrip("/")
+    keep = []
+    for value in values:
+        if value == "*":
+            keep.append(value)
+            continue
+        base = value[:-2] if value.endswith("/*") else value
+        try:
+            norm = os.path.normcase(os.path.abspath(base)).replace("\\", "/").rstrip("/")
+        except (ValueError, OSError):
+            continue
+        if norm and (here == norm or here.startswith(norm + "/")):
+            keep.append(value)
+    return keep
+
+
+def git_credential_manager(exe: str | None = None) -> str | None:
+    """Absolute path of Git Credential Manager inside the pinned git install, or None."""
+    exe = exe or trusted_tool("git")
+    if not exe:
+        return None
+    root = Path(exe).parent.parent  # <Git>\cmd\git.exe -> <Git>
+    for parts in _GCM_CANDIDATES:
+        cand = root.joinpath(*parts)
+        if cand.is_file():
+            return str(cand)
+    return None
 
 
 def git_hardened(cwd: Path | str, *, network: bool = False) -> tuple[list[str], dict[str, str]]:
@@ -264,9 +343,12 @@ def git_hardened(cwd: Path | str, *, network: bool = False) -> tuple[list[str], 
       do not neutralize (filter.*, diff.*.textconv, core.sshCommand, include.path, url.*, credential.* ...);
     * any ``GIT_*`` containment code of dc_v2 (work tree / git dir outside scope, reparse points, alternates).
 
-    Routine calls skip the system config (GIT_CONFIG_NOSYSTEM=1, safe non-program keys forwarded) and blank the
-    credential helper. ``network=True`` (git push, approval-gated) keeps the system/global credential helper but
-    only from administrator/user-owned config files (dc_v2 trusted origins), never from the repository."""
+    No call reads the global or system config (PM-S1-02-R2: GIT_CONFIG_GLOBAL=NUL, GIT_CONFIG_NOSYSTEM=1); only
+    user.name, user.email, core.autocrlf, core.longpaths and the safe.directory entries covering ``cwd`` are
+    forwarded with -c. Every call first blanks the credential helper (dropping any helper defined earlier, the
+    repository's included). ``network=True`` (git push, approval-gated) then sets it to the pinned Git Credential
+    Manager by absolute path when the install has one (``git_credential_manager``), otherwise it stays blank and
+    an authenticated push fails."""
     from dc_v2.winops.git_policy import config_risk_from_listing, trusted_config_origins
     from dc_v2.winops.process_tools import _git_containment_risk, build_env
 
@@ -274,16 +356,19 @@ def git_hardened(cwd: Path | str, *, network: bool = False) -> tuple[list[str], 
     if not exe:
         raise ValueError("TOOL_NOT_PINNED:git")
     cwd = Path(cwd)
-    env = {"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
+    env = {"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never", "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_CONFIG_GLOBAL": os.devnull}
     prefix = [exe, *GIT_HARDEN]
-    if not network:
-        system = _git_listing(exe, cwd, env, "config", "--system", "--list") or ""
-        for line in system.splitlines():
-            key, sep, value = line.partition("=")
-            if sep and key.strip().casefold() in _GIT_SYSTEM_SAFE and len(value) < 500:
-                prefix += ["-c", f"{key.strip()}={value}"]
-        env["GIT_CONFIG_NOSYSTEM"] = "1"
-        prefix += list(GIT_NO_CREDENTIAL)
+    fwd = _forwarded_settings(exe)
+    for key, value in sorted(fwd["values"].items()):
+        prefix += ["-c", f"{key}={value}"]
+    for value in _safe_dirs_for(cwd, fwd["safe"]):
+        prefix += ["-c", f"safe.directory={value}"]
+    prefix += list(GIT_NO_CREDENTIAL)
+    if network:
+        gcm = git_credential_manager(exe)
+        if gcm:  # "!" form: the quoted absolute path survives git's shell invocation (spaces in Program Files)
+            prefix += ["-c", 'credential.helper=!"' + gcm.replace("\\", "/") + '"']
     listing = _git_listing(exe, cwd, env, "config", "--list", "--show-scope", "--show-origin")
     if listing is None:
         raise ValueError("GIT_CONFIG_UNREADABLE")

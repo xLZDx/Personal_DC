@@ -1,7 +1,7 @@
 """Initialize or drive a TEST control state for live acceptance (never the owner's real state).
 
     $env:PDC_EXT_STATE_DIR = "D:\\tmp\\pdc_ext_live"
-    python scripts_v2/ext_test_state.py init|status|module <key> on|off|all on|off|estop|clear-estop|grant <g> on|off|trust <path>
+    python scripts_v2/ext_test_state.py init|status|module <key> on|off|all on|off|estop|clear-estop|grant <g> on|off|trust <path>|scope <name> <v>...
 
 Refuses unless PDC_EXT_STATE_DIR is set and lies under D:\\tmp (the owner's state in
 %LOCALAPPDATA%\\Personal_DC_Ext is only ever initialized by the owner with ``python -m pdc_ext.owner init``).
@@ -59,6 +59,8 @@ def main(a: list[str]) -> int:
         out = s.set_scope("trusted_projects", cur + [a[1]], ACTOR, passphrase())
         from pdc_ext.mod_dev import record_trust_manifest
         out = {"scope": out, "trust_manifest": record_trust_manifest(a[1])}
+    elif cmd == "scope":  # replace one scope list, e.g. scope android_device_dirs /storage/emulated/0/Download/pdc_test
+        out = s.set_scope(a[1], a[2:], ACTOR, passphrase())
     elif cmd == "approve":  # test-only: grant an approval request in the TEST state dir
         from dc_v2.winops.common import grant_approval
         out = grant_approval(a[1], 900, grantor="test-harness")

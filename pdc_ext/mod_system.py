@@ -38,45 +38,77 @@ def process_inspect(pid: int) -> dict[str, Any]:
 
 
 # PM-S1-27: one inventory query: every process (pid, parent, image, command line) plus the owners of the
-# Personal DC listeners. Fails closed: no inventory -> no kill.
+# Personal DC listeners. Fails closed: no inventory -> no kill. PM-S1-27-R2: the listener enumeration runs with
+# -ErrorAction Stop and reports ``listeners_ok``; only "no matching object" (CIM ObjectNotFound) is a successful
+# empty result, any other failure makes the whole inventory unavailable.
 _INVENTORY_PS = r"""
-$p = Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, ExecutablePath, CommandLine
-$l = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
-  Where-Object { $_.LocalPort -in @(%PORTS%) } | Select-Object -ExpandProperty OwningProcess)
-[ordered]@{ procs = @($p); listeners = @($l) } | ConvertTo-Json -Depth 3 -Compress
+$ErrorActionPreference = 'Stop'
+$p = @(Get-CimInstance Win32_Process -ErrorAction Stop |
+  Select-Object ProcessId, ParentProcessId, Name, ExecutablePath, CommandLine)
+$lok = $false; $lerr = ''; $l = @()
+try {
+  $l = @(Get-NetTCPConnection -State Listen -ErrorAction Stop |
+    Where-Object { $_.LocalPort -in @(%PORTS%) } | Select-Object -ExpandProperty OwningProcess)
+  $lok = $true
+} catch {
+  if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { $l = @(); $lok = $true }
+  else { $lerr = [string]$_.Exception.Message }
+}
+[ordered]@{ procs = @($p); listeners = @($l); listeners_ok = $lok; listeners_error = $lerr } |
+  ConvertTo-Json -Depth 3 -Compress
 """
 PROTECTED_IMAGE_MARKERS = ("tunnel-client",)
 PROTECTED_CMDLINE_MARKERS = ("pdc_ext", "personal_dc.server")
+# Interpreter images that may host a Personal DC supervisor: protected when the command line cannot be read.
+SUPERVISOR_HOST_IMAGES = ("python.exe", "pythonw.exe", "py.exe", "pyw.exe")
 
 
 def protected_pids() -> set[int]:
     """Processes process_kill never touches, plus every ancestor of one (killing an ancestor's tree would kill
     it): this backend, the owners of the production (18765) and extension (18790) listeners, tunnel clients,
     extension server/tray processes (command line contains ``pdc_ext``) and production backends (command line
-    contains ``personal_dc.server``). Raises ValueError("PROTECTED_INVENTORY_UNAVAILABLE") when it cannot be
-    built."""
+    contains ``personal_dc.server``; a python image whose command line is unreadable counts as one). Raises
+    ValueError("PROTECTED_INVENTORY_UNAVAILABLE") when it cannot be built completely: the listener enumeration
+    failed (``listeners_ok`` not true), a row is malformed, or an ancestor walk does not terminate."""
     script = _INVENTORY_PS.replace("%PORTS%", f"{int(PRODUCTION_PORT)},{int(DEFAULT_PORT)}")
     try:
         inv = ps_json(script, timeout=60) or {}
+        if not isinstance(inv, dict) or inv.get("listeners_ok") is not True:
+            raise ValueError("listener enumeration failed")
         rows = inv.get("procs") or []
-        listeners = {int(x) for x in (inv.get("listeners") or []) if x}
+        if isinstance(rows, dict):  # ConvertTo-Json may collapse a one-element array
+            rows = [rows]
+        raw_listeners = inv.get("listeners") or []
+        if not isinstance(raw_listeners, list):
+            raw_listeners = [raw_listeners]
+        listeners = {int(x) for x in raw_listeners if x}
     except Exception:
         raise ValueError("PROTECTED_INVENTORY_UNAVAILABLE") from None
     if not rows:
         raise ValueError("PROTECTED_INVENTORY_UNAVAILABLE")
     parent: dict[int, int] = {}
     seeds = {0, 4, os.getpid()} | listeners
-    for row in rows:
-        pid = int(row.get("ProcessId") or 0)
-        parent[pid] = int(row.get("ParentProcessId") or 0)
-        image = str(row.get("ExecutablePath") or "").casefold()
-        cmd = str(row.get("CommandLine") or "").casefold()
-        if any(m in image for m in PROTECTED_IMAGE_MARKERS) or any(m in cmd for m in PROTECTED_CMDLINE_MARKERS):
-            seeds.add(pid)
+    try:
+        for row in rows:
+            pid = int(row.get("ProcessId") or 0)
+            parent[pid] = int(row.get("ParentProcessId") or 0)
+            path = str(row.get("ExecutablePath") or "")
+            image = path.casefold()
+            name = str(row.get("Name") or path.replace("/", "\\").rsplit("\\", 1)[-1]).casefold()
+            raw_cmd = row.get("CommandLine")
+            cmd = str(raw_cmd or "").casefold()
+            if (any(m in image or m in name for m in PROTECTED_IMAGE_MARKERS)
+                    or any(m in cmd for m in PROTECTED_CMDLINE_MARKERS)
+                    or (name in SUPERVISOR_HOST_IMAGES and not cmd.strip())):
+                seeds.add(pid)
+    except (AttributeError, TypeError, ValueError):
+        raise ValueError("PROTECTED_INVENTORY_UNAVAILABLE") from None
     out: set[int] = set()
     for pid in seeds:
         seen = 0
-        while pid not in out and seen < 64:
+        while pid not in out:
+            if seen >= 4096:  # a walk that never ends: the ancestry is not verifiable
+                raise ValueError("PROTECTED_INVENTORY_UNAVAILABLE")
             out.add(pid)
             nxt = parent.get(pid)
             if nxt is None or nxt in (0, pid):
@@ -117,9 +149,16 @@ def process_kill(pid: int, approval_id: str | None = None) -> dict[str, Any]:
     if op is not None and (op.params.get("pid_created") != created
                            or str(op.params.get("pid_image", "")).casefold() != image.casefold()):
         raise PermissionError("PROCESS_IDENTITY_CHANGED_SINCE_APPROVAL")
-    if pid in protected_pids():  # re-checked: a protected process may have appeared in the tree meanwhile
+    # PM-S1-27-R2: the descendants are listed BEFORE the protected inventory is taken, so every one of them is
+    # classified by it; none may be protected, and the tree must not have grown by the time of the kill
+    # (a descendant that the inventory never saw is unverified -> refused).
+    before = {d for d, _ in procs.descendants(pid, created)}
+    protected = protected_pids()  # re-checked: a protected process may have appeared in the tree meanwhile
+    if pid in protected or before & protected:
         raise ValueError("PROTECTED_PROCESS")
     checkpoint()
+    if {d for d, _ in procs.descendants(pid, created)} - before:
+        raise ValueError("PROTECTED_DESCENDANT_UNVERIFIED")
     return {"pid": pid, "created": created, "image": image, "terminated": procs.terminate_tree(pid, created)}
 
 

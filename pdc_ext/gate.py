@@ -6,9 +6,10 @@ Every extension MCP tool is wrapped by :func:`gated`. Per call (design sections 
 2. risk classes ``destructive``/``elevated``/``security``/``unmediated``/``project_code`` and routine ops whose
    standing grant is off need a one-time operator approval bound to the parameters and the state ``epoch``;
    ``unmediated`` and ``project_code`` are refused outright unless every module is ON;
-3. after approval consumption and the admit audit, ``Gate.precall`` re-checks the state against the
-   generation (seq, epoch) captured at admission right before the tool runs (ADMISSION_STALE otherwise);
-   tools call ``checkpoint()`` / ``Gate.checkpoint(op)`` before irreversible side effects;
+3. the generation (seq, epoch) is captured before the classifier runs and admission requires it unchanged
+   (else one re-classification); after approval consumption and the admit audit, ``Gate.precall`` re-checks
+   the state against that generation right before the tool runs (ADMISSION_STALE otherwise); tools call
+   ``checkpoint()`` / ``Gate.checkpoint(op)`` (same strict generation check) before irreversible side effects;
 4. the watcher (0.5 s) cancels every running operation whose modules were switched off, or all of them on
    Emergency Stop or an invalid/missing state. Cancellation callbacks are attached by the runners; a
    callback failure or timeout leaves the op cancelled and its callbacks are retried (``Op.cancel_state``).
@@ -50,9 +51,34 @@ CANCEL_NONE = ""
 CANCEL_REQUESTED = "REQUESTED"    # latch set, callbacks not started yet
 CANCEL_PENDING = "PENDING"        # callbacks running (one attempt in progress)
 CANCEL_FAILED = "FAILED"          # an attempt ended with a callback error or timeout: the sweep retries it
-CANCEL_CONFIRMED = "CONFIRMED"    # every registered callback completed without error
+CANCEL_CONFIRMED = "CONFIRMED"    # every registered callback returned a verified stop result
 CANCEL_FAILED_FINAL = "FAILED_FINAL"  # CANCEL_MAX_ATTEMPTS attempts failed: audited CANCEL_FAILED, watcher error
 CANCEL_MAX_ATTEMPTS = 5
+CANCEL_UNSETTLED = (CANCEL_REQUESTED, CANCEL_PENDING, CANCEL_FAILED)
+CANCEL_OK_STATUSES = frozenset({"STOPPED", "ALREADY_EXITED"})
+
+# PM-S1-14-R2: modules (static + parents) of the tool whose classifier is running in this context. A
+# subprocess started by ``proc.run`` without a current op is registered as an inspection bound to them.
+_CLASSIFYING: contextvars.ContextVar["frozenset[str] | None"] = contextvars.ContextVar("pdc_ext_classifying",
+                                                                                      default=None)
+
+
+def cancel_confirmed(result: Any) -> bool:
+    """PM-S1-18-R2: a cancel callback is confirmed only by an explicit, verified stop result: ``True``; a dict
+    with ``ok`` True or ``status`` in CANCEL_OK_STATUSES; or a raw process result that exited 0 without a
+    timeout. Anything else (None, False, STOP_INCOMPLETE, a non-zero exit) is a failed attempt (retried)."""
+    if result is True:
+        return True
+    if isinstance(result, dict):
+        if result.get("ok") is True:
+            return True
+        st = result.get("status")
+        if isinstance(st, str):
+            return st.upper() in CANCEL_OK_STATUSES
+        code = result.get("exit_code")
+        return (isinstance(code, int) and not isinstance(code, bool) and code == 0
+                and result.get("timed_out") is False)
+    return False
 
 
 @dataclass
@@ -75,7 +101,10 @@ class Op:
     cancel_state: str = CANCEL_NONE
     cancel_attempts: int = 0
     fail_error: str | None = None  # done_check failure waiting for a confirmed cancel before finishing
-    _callbacks: list[Callable[[], None]] = field(default_factory=list)
+    # PM-S1-18-R2: finish() of a call whose cancel is not settled yet: (status, keep_status, details) kept
+    # until the sweep sees CONFIRMED or FAILED_FINAL; the op stays registered (under the watcher) meanwhile.
+    deferred_finish: tuple[str, bool, dict[str, Any]] | None = None
+    _callbacks: list[Callable[[], Any]] = field(default_factory=list)
     _cb_ok: set[int] = field(default_factory=set)  # indexes of callbacks that completed without error
     _cb_threads: dict[int, threading.Thread] = field(default_factory=dict)
     _event: threading.Event = field(default_factory=threading.Event)
@@ -84,22 +113,26 @@ class Op:
     def cancelled(self) -> bool:
         return self._event.is_set()
 
-    def on_cancel(self, cb: Callable[[], None]) -> None:
+    def on_cancel(self, cb: Callable[[], Any]) -> None:
+        """Register a cancel callback. It must return a verified stop result (see :func:`cancel_confirmed`);
+        any other return or an exception leaves it unconfirmed and the sweep retries it."""
         with GATE.lock:
             self._callbacks.append(cb)
             index = len(self._callbacks) - 1
             run_now = self.cancelled
         if run_now:  # registered after the cancel: run it now; a failure is retried by the sweep
             try:
-                cb()
+                ok = cancel_confirmed(cb())
+                err = None if ok else "CANCEL_UNCONFIRMED: callback returned no verified stop result"
             except Exception as exc:
-                self.cancel_errors.append(f"{type(exc).__name__}: {exc}"[:300])
-                with GATE.lock:
+                ok, err = False, f"{type(exc).__name__}: {exc}"[:300]
+            with GATE.lock:
+                if ok:
+                    self._cb_ok.add(index)
+                else:
+                    self.cancel_errors.append(err or "CANCEL_UNCONFIRMED")
                     if self.cancel_state not in (CANCEL_PENDING, CANCEL_FAILED_FINAL):
                         self.cancel_state = CANCEL_FAILED
-            else:
-                with GATE.lock:
-                    self._cb_ok.add(index)
 
     def checkpoint(self) -> None:
         """Raise if cancelled or if the state no longer allows this operation (before a side effect)."""
@@ -124,18 +157,23 @@ def _safe(cb: Callable[[], None]) -> None:
 CANCEL_CALLBACK_JOIN_S = 2.0
 
 
-def _start_cancel_callback(op: "Op", cb: Callable[[], None], index: int | None = None) -> threading.Thread:
+def _start_cancel_callback(op: "Op", cb: Callable[[], Any], index: int | None = None) -> threading.Thread:
     """Start one cancel callback in its own daemon thread (a hung callback cannot stall the watcher or the
-    other callbacks); errors are recorded on the op, a clean return marks the callback confirmed."""
+    other callbacks); errors are recorded on the op. Only a verified stop result (:func:`cancel_confirmed`)
+    marks the callback confirmed; a normal return without one is a failed attempt (retried)."""
     def target() -> None:
         try:
-            cb()
+            result = cb()
         except Exception as exc:
             op.cancel_errors.append(f"{type(exc).__name__}: {exc}"[:300])
-        else:
-            if index is not None:
-                with GATE.lock:
-                    op._cb_ok.add(index)
+            return
+        if not cancel_confirmed(result):
+            status = result.get("status") if isinstance(result, dict) else type(result).__name__
+            op.cancel_errors.append(f"CANCEL_UNCONFIRMED: {status}"[:300])
+            return
+        if index is not None:
+            with GATE.lock:
+                op._cb_ok.add(index)
 
     t = threading.Thread(target=target, name=f"pdc-ext-cancel-{op.id}", daemon=True)
     if index is not None:
@@ -206,10 +244,32 @@ def verify_bound_hash(key: str, path: Any) -> str:
     return actual
 
 
+@dataclass
+class Inspection:
+    """PM-S1-14-R2: a ``proc.run`` child started without a current op (a classifier probe such as aapt, adb
+    device discovery or ``docker compose config``). ``modules`` is the classifying tool's module set (None
+    when not started by a classifier: e.g. a cleanup run inside a cancel callback, which is tracked and
+    audited but not killed by the sweep, so a stop action is never stopped itself)."""
+    id: str
+    argv0: str
+    modules: frozenset[str] | None
+    started: float
+    terminate: Callable[[], Any]
+    reason: str = ""
+    attempts: int = 0
+    confirmed: bool = False
+    _event: threading.Event = field(default_factory=threading.Event)
+
+    @property
+    def cancelled(self) -> bool:
+        return self._event.is_set()
+
+
 class Gate:
     def __init__(self) -> None:
         self.lock = threading.RLock()
         self.ops: dict[str, Op] = {}
+        self.inspections: dict[str, Inspection] = {}
         self.recent: list[dict[str, Any]] = []
         self._watcher: threading.Thread | None = None
         self._stop = threading.Event()
@@ -272,10 +332,13 @@ class Gate:
 
     def checkpoint(self, op: Op) -> None:
         """Execution-boundary check for tools, right before an irreversible side effect: raises Cancelled if
-        the op is cancelled or the current state no longer allows it (the op is then cancelled)."""
+        the op is cancelled or the current state no longer allows it (the op is then cancelled).
+
+        PM-S1-06-R2: strict - any control-state change since the generation the op was classified and
+        admitted under (seq or epoch) cancels it (ADMISSION_STALE), not only module switches and the epoch."""
         if op.cancelled:
             raise Cancelled(f"OPERATION_CANCELLED:{op.reason}")
-        refusal = self.recheck(op)
+        refusal = self.recheck(op, strict=True)
         if refusal:
             self.cancel(op, refusal["code"])
             raise Cancelled(f"OPERATION_CANCELLED:{refusal['code']}")
@@ -295,7 +358,12 @@ class Gate:
 
     # ------------------------------------------------------------- admission
     def admit(self, tool: str, modules: set[str], risk: str, params: dict[str, Any],
-              approval_id: str | None, grant: str | None, cancellable: bool) -> Op | dict[str, Any]:
+              approval_id: str | None, grant: str | None, cancellable: bool, *,
+              generation: tuple[int, int] | None = None) -> Op | dict[str, Any]:
+        """``generation`` (PM-S1-06-R2): the (seq, epoch) the classification of ``modules``/``risk`` was
+        derived from. If the state moved since, the admission is refused ADMISSION_STALE with
+        ``stage="classification"`` (the caller re-classifies once); the op is bound to that generation, so
+        precall()/checkpoint() detect any later change."""
         mods = with_parents(set(modules))
         op = Op(id="op-" + uuid.uuid4().hex[:12], tool=tool, modules=mods, risk=risk,
                 started=time.time(), cancellable=cancellable)
@@ -305,13 +373,18 @@ class Gate:
             s, refusal = self._read_state()
             if refusal is None:
                 refusal = self._evaluate(s, mods, risk)
+            if refusal is None and generation is not None and tuple(generation) != (s["seq"], s["epoch"]):
+                refusal = self._refusal("ADMISSION_STALE", stage="classification",
+                                        admitted_generation=list(generation),
+                                        current_generation=[s["seq"], s["epoch"]])
             if refusal is None:
                 epoch = s["epoch"]
                 grants = s["grants"]
                 op.generation = (s["seq"], s["epoch"])
         if refusal is not None:
             self._drop(op)
-            self._audit_safe("refuse", refusal["code"], tool=tool, modules=sorted(mods))
+            self._audit_safe("refuse", refusal["code"], tool=tool, modules=sorted(mods),
+                             stage=refusal.get("stage"))
             return refusal
         needs_approval = risk in APPROVAL_RISKS or (grant is not None and not grants.get(grant, False))
         op.grant = grant
@@ -366,6 +439,14 @@ class Gate:
     def finish(self, op: Op, status: str, *, keep_status: bool = False, **details: Any) -> None:
         final = status if (keep_status or not op.cancelled) else "CANCELLED"
         with self.lock:
+            # PM-S1-18-R2: a call whose cancellation is not settled (REQUESTED/PENDING/FAILED) stays registered
+            # under the watcher, which retries its callbacks and finishes it on CONFIRMED or FAILED_FINAL.
+            # (A background job is finished by its done_check, which itself verifies the job has ended.)
+            if not op.background and op.cancelled and op.cancel_state in CANCEL_UNSETTLED \
+                    and op.id in self.ops:
+                op.deferred_finish = (status, keep_status, dict(details))
+                return
+            op.deferred_finish = None
             self.ops.pop(op.id, None)
             self.recent.insert(0, {**op.public(), "result": final,
                                    "ended": datetime.now(timezone.utc).isoformat(timespec="seconds")})
@@ -439,7 +520,57 @@ class Gate:
                          callback_errors=list(op.cancel_errors) or None)
         return final
 
-    def adopt_background(self, parent: Op, label: str, cancel_cb: Callable[[], None],
+    # ---------------------------------------------------------- inspections
+    def register_inspection(self, argv0: str, terminate: Callable[[], Any]) -> Inspection:
+        """PM-S1-14-R2: register an op-less ``proc.run`` child (before it is resumed). Inside a classifier
+        it is bound to the classifying tool's modules: if the state already refuses them it is cancelled at
+        once; later the sweep terminates it on Emergency Stop, invalid state or module OFF."""
+        insp = Inspection(id="insp-" + uuid.uuid4().hex[:12], argv0=argv0, modules=_CLASSIFYING.get(),
+                          started=time.time(), terminate=terminate)
+        refusal = None
+        with self.lock:
+            self.inspections[insp.id] = insp
+            if insp.modules is not None:
+                s, refusal = self._read_state()
+                if refusal is None:
+                    refusal = self._evaluate(s, insp.modules, "routine")
+        kind = "inspection" if insp.modules is not None else "unbound"
+        self._audit_safe("inspection", "START", id=insp.id, kind=kind, argv0=argv0,
+                         modules=sorted(insp.modules) if insp.modules is not None else None)
+        if refusal is not None:
+            self.cancel_inspection(insp, refusal["code"])
+        return insp
+
+    def cancel_inspection(self, insp: Inspection, reason: str) -> bool:
+        """Set the inspection's latch and terminate its process tree (one verified attempt)."""
+        with self.lock:
+            if insp.confirmed:
+                return True
+            if not insp.cancelled:
+                insp.reason = reason
+                insp._event.set()
+            insp.attempts += 1
+            attempt = insp.attempts
+        try:
+            ok = cancel_confirmed(insp.terminate())
+            err = None if ok else "CANCEL_UNCONFIRMED"
+        except Exception as exc:
+            ok, err = False, f"{type(exc).__name__}: {exc}"[:300]
+        with self.lock:
+            insp.confirmed = ok
+            if not ok and attempt >= CANCEL_MAX_ATTEMPTS:
+                self.watcher_errors += 1
+                self.watcher_last_error = f"cancel {insp.id}: not confirmed after {attempt} attempts"
+        self._audit_safe("inspection", "CANCELLED" if ok else "CANCEL_FAILED", id=insp.id, argv0=insp.argv0,
+                         reason=insp.reason, attempt=attempt, error=err)
+        return ok
+
+    def unregister_inspection(self, insp: Inspection, status: str) -> None:
+        with self.lock:
+            self.inspections.pop(insp.id, None)
+        self._audit_safe("inspection", status, id=insp.id, argv0=insp.argv0, reason=insp.reason or None)
+
+    def adopt_background(self, parent: Op, label: str, cancel_cb: Callable[[], Any],
                          done_check: Callable[[], Any]) -> Op:
         """Keep a job that outlives its tool call (async command, session, recording) under the watcher."""
         op = Op(id="job-" + uuid.uuid4().hex[:12], tool=f"{parent.tool}:{label}", modules=parent.modules,
@@ -466,7 +597,22 @@ class Gate:
         to_finish: list[tuple[Op, str]] = []
         to_fail: list[tuple[Op, str]] = []
         to_finish_failed: list[tuple[Op, str]] = []
+        to_finish_deferred: list[Op] = []
+        to_kill_insp: list[tuple[Inspection, str]] = []
         with self.lock:
+            # PM-S1-14-R2: classifier inspections die with Emergency Stop, an invalid state or module OFF;
+            # an unconfirmed kill is retried up to CANCEL_MAX_ATTEMPTS.
+            bound = [i for i in self.inspections.values() if i.modules is not None and not i.confirmed]
+            if bound:
+                s, refusal = self._read_state()
+                for insp in bound:
+                    if insp.cancelled:
+                        if insp.attempts < CANCEL_MAX_ATTEMPTS:
+                            to_kill_insp.append((insp, insp.reason))
+                        continue
+                    code = refusal or self._evaluate(s, insp.modules, "routine")
+                    if code:
+                        to_kill_insp.append((insp, code["code"]))
             for op in list(self.ops.values()):
                 if op.background and op.done_check is not None:
                     try:
@@ -489,6 +635,9 @@ class Gate:
                     elif op.fail_error is not None and op.cancel_state in (CANCEL_CONFIRMED,
                                                                           CANCEL_FAILED_FINAL):
                         to_finish_failed.append((op, op.fail_error))
+                    elif op.deferred_finish is not None and op.cancel_state in (CANCEL_CONFIRMED,
+                                                                               CANCEL_FAILED_FINAL):
+                        to_finish_deferred.append(op)
                     continue
                 refusal = self.recheck(op)
                 if refusal:
@@ -511,11 +660,23 @@ class Gate:
                                     daemon=True) for job in jobs]
         for w in workers:
             w.start()
+        for insp, code in to_kill_insp:  # a Job termination is one kernel call: no worker thread needed
+            try:
+                self.cancel_inspection(insp, code)
+            except Exception as exc:
+                with self.lock:
+                    self.watcher_errors += 1
+                    self.watcher_last_error = f"cancel {insp.id}: {type(exc).__name__}: {exc}"[:300]
         # Lifecycle audits of completed jobs only after every cancel worker is running.
         for op, status in to_finish:
             self.finish(op, "CANCELLED" if op.cancelled else status)
         for op, err in to_finish_failed:
             self.finish(op, "FAILED", keep_status=True, error=err)
+        for op in to_finish_deferred:
+            deferred = op.deferred_finish
+            if deferred is not None:
+                status, keep_status, details = deferred
+                self.finish(op, status, keep_status=keep_status, **details)
         deadline = time.monotonic() + CANCEL_CALLBACK_JOIN_S + 0.5
         for w in workers:
             w.join(max(0.0, deadline - time.monotonic()))
@@ -544,7 +705,10 @@ class Gate:
                     "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     "watcher_errors": self.watcher_errors, "watcher_last_error": self.watcher_last_error,
                     "control": store().status(),
-                    "running": [o.public() for o in self.ops.values()], "recent": self.recent[:20]}
+                    "running": [o.public() for o in self.ops.values()], "recent": self.recent[:20],
+                    "inspections": [{"id": i.id, "argv0": i.argv0, "cancelled": i.cancelled,
+                                     "running_s": round(time.time() - i.started, 1)}
+                                    for i in self.inspections.values()]}
 
     def _write_status(self) -> None:
         path = state_root() / "run" / "status.json"
@@ -612,24 +776,41 @@ def gated(modules: set[str] | frozenset[str], risk: str = "routine", *, grant: s
         def wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
             bound = sig.bind(*args, **kwargs)
             bound.apply_defaults()
-            params = dict(bound.arguments)
-            extra, eff_risk = (set(), risk)
-            # State, static modules and Emergency Stop first: a classifier never runs (touches files,
-            # resolves executables) while the module is off or the state is invalid.
-            pre = GATE.check_state(with_parents(set(modules)), risk if classify is None else "routine")
-            if pre is not None:
-                GATE._audit_safe("refuse", pre["code"], tool=tool, modules=sorted(modules), stage="pre_classify")
-                return pre
-            if classify is not None:
-                try:
-                    extra, eff_risk = classify(params)
-                except Exception as exc:
-                    code = str(exc) if isinstance(exc, ValueError) and str(exc) else \
-                        f"CLASSIFY_FAILED:{type(exc).__name__}"
-                    GATE._audit_safe("refuse", code, tool=tool, modules=sorted(modules), stage="classify")
-                    return {"status": "REFUSED", "code": code}
-            admitted = GATE.admit(tool, set(modules) | set(extra), eff_risk, params,
-                                  params.get("approval_id"), grant, cancellable)
+            static = with_parents(set(modules))
+            # PM-S1-06-R2: the classification and the admission are bound to one control generation. It is
+            # captured BEFORE the classifier runs; if the state moved while it ran, admission refuses
+            # ADMISSION_STALE(stage=classification) and the call is classified once more; a second move
+            # refuses the call. The op keeps that generation, so precall()/checkpoint() see later changes.
+            for attempt in range(2):
+                params = dict(bound.arguments)
+                extra, eff_risk = (set(), risk)
+                # State, static modules and Emergency Stop first: a classifier never runs (touches files,
+                # resolves executables) while the module is off or the state is invalid.
+                s, pre = GATE._read_state()
+                if pre is None:
+                    pre = GATE._evaluate(s, static, risk if classify is None else "routine")
+                if pre is not None:
+                    GATE._audit_safe("refuse", pre["code"], tool=tool, modules=sorted(modules),
+                                     stage="pre_classify")
+                    return pre
+                generation = (s["seq"], s["epoch"]) if classify is not None else None
+                if classify is not None:
+                    token = _CLASSIFYING.set(static)
+                    try:
+                        extra, eff_risk = classify(params)
+                    except Exception as exc:
+                        code = str(exc) if isinstance(exc, ValueError) and str(exc) else \
+                            f"CLASSIFY_FAILED:{type(exc).__name__}"
+                        GATE._audit_safe("refuse", code, tool=tool, modules=sorted(modules), stage="classify")
+                        return {"status": "REFUSED", "code": code}
+                    finally:
+                        _CLASSIFYING.reset(token)
+                admitted = GATE.admit(tool, set(modules) | set(extra), eff_risk, params,
+                                      params.get("approval_id"), grant, cancellable, generation=generation)
+                if (attempt == 0 and isinstance(admitted, dict) and admitted.get("code") == "ADMISSION_STALE"
+                        and admitted.get("stage") == "classification"):
+                    continue  # the state moved during classification: classify again against the new state
+                break
             if isinstance(admitted, dict):
                 return admitted
             op = admitted

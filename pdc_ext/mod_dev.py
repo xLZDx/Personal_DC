@@ -1,16 +1,18 @@
 """Development Tools module and its sub-switches Git, Docker, WSL and Flutter.
 
 Every tool executable is the owner-pinned one (``classify.trusted_tool``); there is no PATH fallback.
-Git runs through one hardened policy (``classify.git_hardened``): no hooks, fsmonitor, external diff, pager or
-credential helper, and a repository whose config can launch programs is refused. git_commit and git_push need an
-operator approval.
+Git runs through one hardened policy (``classify.git_hardened``): no global/system config, no hooks, fsmonitor,
+external diff, pager or credential helper, and a repository whose config can launch programs is refused.
+git_commit and git_push need an operator approval.
 
-Project-authored code (Flutter tests, integration tests, Gradle builds) is not mediated: it runs without a
-per-call approval only for an owner-trusted project (``scopes.trusted_projects``) whose current content manifest
-matches the one recorded when the owner trusted it (``record_trust_manifest``), and only while every module is
-ON; anything else needs an operator approval bound to the content manifest. Docker compose up/down are
-unmediated: approval + every module ON; the effective configuration is validated (no privileged/host access,
-binds and build contexts inside scope) and the exact approved configuration is what runs.
+Project-authored code (Flutter tests, integration tests, Gradle builds) is not mediated: EVERY run needs an
+operator approval and every module ON (PM-S1-08-R2: there is no approval-free project code, trusted project or
+not). The approval binds the content manifest of ALL project files (ignored, untracked and build output
+included; only ``.git`` skipped), the validated test target and, for integration tests, the concrete device;
+the manifest is re-checked right before the process starts. Docker compose up/down are unmediated: approval +
+every module ON; the effective configuration is validated (no privileged/host access, no external volumes or
+networks, binds inside scope with no protected path below them, no ``build:`` for up) and the exact approved
+configuration is what runs.
 """
 from __future__ import annotations
 
@@ -26,11 +28,11 @@ from pathlib import Path
 from typing import Any
 
 from . import proc, state_root
-from .classify import git_hardened, require_tool, trusted_tool
-from .control import store
+from .classify import git_credential_manager, git_hardened, require_tool, trusted_tool
+from .control import _under, store
 from .gate import GATE, checkpoint, current_op, file_sha256, gated, verify_bound_hash
 from .modules import with_parents
-from .scope import fs_path, trusted_project
+from .scope import entry_ok, fs_path, is_link, trusted_project
 
 from personal_dc.projects import project_path
 
@@ -165,7 +167,9 @@ REMOTE_RE = re.compile(r"^[A-Za-z0-9._\-]{1,60}$")
 
 @gated({"devtools", "git", "network"}, risk="elevated", classify=_git_classify("elevated", network=True))
 def git_push(project: str, remote: str = "origin", branch: str = "HEAD", approval_id: str | None = None) -> dict[str, Any]:
-    """Normal git push of a configured remote name (no force, no deletes); always needs an operator approval."""
+    """Normal git push of a configured remote name (no force, no deletes); always needs an operator approval.
+    Credentials come only from the pinned Git Credential Manager (``credential_helper`` in the result); without
+    it the helper is blank and an authenticated push fails."""
     if not REMOTE_RE.match(remote or "") or (branch != "HEAD" and (
             not re.fullmatch(r"[A-Za-z0-9._/\-]{1,120}", branch or "") or branch.startswith(("-", "/"))
             or ".." in branch)):
@@ -176,7 +180,10 @@ def git_push(project: str, remote: str = "origin", branch: str = "HEAD", approva
         return names
     if remote not in (names.get("stdout") or "").split():
         raise ValueError("REMOTE_NOT_CONFIGURED")
-    return _git(p, ["push", remote, branch], timeout=300, network=True)
+    res = _git(p, ["push", remote, branch], timeout=300, network=True)
+    if isinstance(res, dict) and res.get("status") != "REFUSED":
+        res["credential_helper"] = git_credential_manager() or "NONE_BLANK_HELPER"
+    return res
 
 
 # ------------------------------------------------------------------------ docker
@@ -234,8 +241,49 @@ def _scoped(raw: Any, *, write: bool) -> str | None:
     return None
 
 
-def compose_config_problems(cfg: dict[str, Any]) -> list[str]:
-    """Validate the effective ``docker compose config`` output (PM-S1-07). Empty list = acceptable."""
+BIND_MAX_ENTRIES = 5000
+
+
+def _protected_roots() -> list[str]:
+    """Locations no bind may contain: the extension state, the v2 state / ~/.claude / ~/.ssh / v1 state."""
+    from dc_v2.winops.common import _state_protected
+
+    return [str(state_root()), *(str(x) for x in _state_protected())]
+
+
+def _bind_problem(raw: Any, *, write: bool) -> str | None:
+    """PM-S1-07-R2: None when the bind source is in scope AND nothing below it is protected (extension state,
+    secrets/credentials of the v1 denylist, links, and for writable binds the protected code). A folder is
+    walked entry by entry (no links followed); a walk that cannot finish within ``BIND_MAX_ENTRIES`` refuses."""
+    why = _scoped(raw, write=write)
+    if why:
+        return why
+    try:
+        root = fs_path(raw, write=write)
+        if any(_under(prot, [str(root)]) for prot in _protected_roots()):
+            return "PROTECTED_PATH_BELOW"
+        if not root.is_dir():
+            return None  # a file (checked by fs_path) or a folder Docker creates empty
+        stack, seen = [root], 0
+        while stack:
+            with os.scandir(stack.pop()) as it:
+                for entry in it:
+                    seen += 1
+                    if seen > BIND_MAX_ENTRIES:
+                        return "BIND_SOURCE_TOO_LARGE_TO_VERIFY"
+                    child = Path(entry.path)
+                    if not entry_ok(child, write=write):
+                        return "PROTECTED_PATH_BELOW:" + str(child.relative_to(root))[:120]
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(child)
+    except Exception as exc:  # cannot determine -> refuse
+        return f"BIND_UNVERIFIABLE:{type(exc).__name__}"
+    return None
+
+
+def compose_config_problems(cfg: dict[str, Any], *, allow_build: bool = False) -> list[str]:
+    """Validate the effective ``docker compose config`` output (PM-S1-07). Empty list = acceptable.
+    ``build:`` is refused unless ``allow_build`` (compose down only: nothing is built)."""
     bad: list[str] = []
     services = cfg.get("services")
     if not isinstance(services, dict) or not services:
@@ -258,7 +306,7 @@ def compose_config_problems(cfg: dict[str, Any]) -> list[str]:
                 continue
             kind = vol.get("type")
             if kind == "bind":
-                why = _scoped(vol.get("source"), write=not vol.get("read_only"))
+                why = _bind_problem(vol.get("source"), write=not vol.get("read_only"))
                 if why:
                     bad.append(f"{name}:bind:{vol.get('source')}:{why}")
             elif kind == "volume":
@@ -268,7 +316,9 @@ def compose_config_problems(cfg: dict[str, Any]) -> list[str]:
             elif kind != "tmpfs":
                 bad.append(f"{name}:volume_type:{kind}")
         build = svc.get("build")
-        if build is not None:
+        if build is not None and not allow_build:
+            bad.append(f"{name}:build:BUILD_INPUTS_NOT_BOUND")
+        elif build is not None:
             if not isinstance(build, dict):
                 bad.append(f"{name}:build:UNPARSED")
             else:
@@ -284,10 +334,18 @@ def compose_config_problems(cfg: dict[str, Any]) -> list[str]:
                 if isinstance(df, str) and (os.path.isabs(df) or _WIN_ABS.match(df)) and _scoped(df, write=False):
                     bad.append(f"{name}:build:dockerfile_outside_scope")
     for vname, vol in named_volumes.items():
-        if isinstance(vol, dict) and ((vol.get("driver") not in (None, "", "local")) or vol.get("driver_opts")):
+        if vol is not None and not isinstance(vol, dict):
+            bad.append(f"volume:{vname}:UNPARSED")
+        elif isinstance(vol, dict) and vol.get("external"):
+            bad.append(f"volume:{vname}:external")  # its real configuration is not inspected
+        elif isinstance(vol, dict) and ((vol.get("driver") not in (None, "", "local")) or vol.get("driver_opts")):
             bad.append(f"volume:{vname}:driver")
     for nname, net in (cfg.get("networks") or {}).items():
-        if isinstance(net, dict) and net.get("driver") not in (None, "", "bridge"):
+        if net is not None and not isinstance(net, dict):
+            bad.append(f"network:{nname}:UNPARSED")
+        elif isinstance(net, dict) and net.get("external"):
+            bad.append(f"network:{nname}:external")
+        elif isinstance(net, dict) and net.get("driver") not in (None, "", "bridge"):
             bad.append(f"network:{nname}:driver={net.get('driver')}")
     for section in ("configs", "secrets"):
         for cname, item in (cfg.get(section) or {}).items():
@@ -304,7 +362,13 @@ def _compose_store() -> Path:
     return path
 
 
-def _compose_classify(params: dict[str, Any]) -> tuple[set[str], str]:
+def _compose_classifier(*, allow_build: bool):
+    def classify(params: dict[str, Any]) -> tuple[set[str], str]:
+        return _compose_classify(params, allow_build=allow_build)
+    return classify
+
+
+def _compose_classify(params: dict[str, Any], *, allow_build: bool = False) -> tuple[set[str], str]:
     """Admission first (pure), then the effective config: validated, written to a private file under the
     extension state, and bound by SHA-256 into the approval digest."""
     _admit_all_on(COMPOSE_MODULES)
@@ -318,7 +382,7 @@ def _compose_classify(params: dict[str, Any]) -> tuple[set[str], str]:
         raise ValueError("COMPOSE_CONFIG_FAILED") from None
     if not isinstance(cfg, dict):
         raise ValueError("COMPOSE_CONFIG_FAILED")
-    bad = compose_config_problems(cfg)
+    bad = compose_config_problems(cfg, allow_build=allow_build)
     if bad:
         raise ValueError("COMPOSE_CONFIG_REFUSED:" + ";".join(bad)[:400])
     name = str(cfg.get("name") or "")
@@ -351,84 +415,64 @@ def _compose_run(project_dir: str, action: list[str], timeout: float) -> dict[st
                    timeout=timeout, cwd=str(store_dir))
 
 
-@gated({"devtools", "docker"}, classify=_compose_classify)
+@gated({"devtools", "docker"}, classify=_compose_classifier(allow_build=False))
 def docker_compose_up(project_dir: str, approval_id: str | None = None) -> dict[str, Any]:
-    """docker compose up -d. Unmediated: operator approval bound to the SHA-256 of the validated effective
-    configuration, every module ON; exactly that configuration runs. Privileged/host-namespace services,
-    devices, added capabilities and binds or build contexts outside scope are refused. Containers keep running
-    after an Emergency Stop until docker_compose_down."""
-    return _compose_run(project_dir, ["up", "-d"], 900)
+    """docker compose up -d --no-build. Unmediated: operator approval bound to the SHA-256 of the validated
+    effective configuration, every module ON; exactly that configuration runs. Privileged/host-namespace
+    services, devices, added capabilities, external volumes/networks, services with ``build:`` (images only),
+    binds outside scope and binds with a protected path below them are refused. Containers keep running after
+    an Emergency Stop until docker_compose_down."""
+    return _compose_run(project_dir, ["up", "-d", "--no-build"], 900)
 
 
-@gated({"devtools", "docker"}, classify=_compose_classify)
+@gated({"devtools", "docker"}, classify=_compose_classifier(allow_build=True))
 def docker_compose_down(project_dir: str, approval_id: str | None = None) -> dict[str, Any]:
     """docker compose down for a project folder (same approval rule as up; volumes are kept)."""
     return _compose_run(project_dir, ["down"], 600)
 
 
 # ----------------------------------------------------------- project trust manifests (PM-S1-08)
-MANIFEST_SKIP_DIRS = {".git", "build", ".dart_tool", "node_modules", ".gradle", ".idea", ".vs", ".pub-cache"}
-# Ignored-by-git files that redirect what a build loads; hashed even when git ignores them.
-MANIFEST_REDIRECT_FILES = (".dart_tool/package_config.json", "android/local.properties", "local.properties",
-                           ".packages", "pubspec.lock", "android/gradle.properties", "gradle.properties")
-MANIFEST_MAX_FILES = 20_000
-MANIFEST_MAX_BYTES = 512 * 1024 * 1024
+# PM-S1-08-R2: ALL files are hashed - git-ignored, untracked, caches and build output included (a planted
+# ignored test, a .dart_tool redirect or a cached kernel would otherwise run unbound). Only the git metadata
+# folder is skipped: project tools never execute from it (hooks are off for every hardened git call).
+MANIFEST_SKIP_DIRS = {".git"}
+MANIFEST_MAX_FILES = 50_000
+MANIFEST_MAX_BYTES = 2 * 1024 * 1024 * 1024
 
 
 def _hash_file(h: Any, root: Path, rel: str, budget: list[int]) -> bool:
     path = root / rel
     try:
-        if path.is_symlink():
+        if is_link(path):
             return False  # a linked file's content can change outside the project: no manifest
         if not path.is_file():
-            return True
+            return False  # a device, pipe or a file that vanished mid-walk: no manifest
         size = path.stat().st_size
+        budget[0] -= 1
+        budget[1] -= size
+        if budget[0] < 0 or budget[1] < 0:
+            return False
+        digest = file_sha256(path)
     except OSError:
         return False
-    budget[0] -= 1
-    budget[1] -= size
-    if budget[0] < 0 or budget[1] < 0:
-        return False
-    h.update(rel.replace("\\", "/").encode("utf-8", "replace") + b"\0" + file_sha256(path).encode() + b"\0")
+    h.update(rel.replace("\\", "/").encode("utf-8", "replace") + b"\0" + digest.encode() + b"\0")
     return True
 
 
 def project_manifest(p: Path) -> str | None:
-    """Content manifest of a project, or None when it cannot be computed safely/within bounds.
-
-    git work tree: HEAD + ``status --porcelain`` (untracked included) + content of every changed/untracked file
-    + the build-redirecting ignored files above (hardened git; a repository whose config runs programs has no
-    manifest). Otherwise: SHA-256 over every file outside the build/output folders (no links followed)."""
+    """Content manifest of a project: SHA-256 over the relative path and content of EVERY file below ``p``
+    (ignored/untracked/build output included, only ``.git`` skipped, no links followed). None - and so a
+    refusal - when a link/junction is met, a folder cannot be read, or the count/size limit is exceeded."""
     h = hashlib.sha256()
+    h.update(b"all\0")
     budget = [MANIFEST_MAX_FILES, MANIFEST_MAX_BYTES]
-    if (p / ".git").exists():
-        try:
-            prefix, env = git_hardened(p)
-        except ValueError:
-            return None
-        head = proc.run(prefix + ["rev-parse", "--verify", "HEAD"], cwd=str(p), env=env, timeout=30,
-                        env_drop_prefixes=("GIT_",))
-        status = proc.run(prefix + ["status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd=str(p),
-                          env=env, timeout=120, max_out=200_000, env_drop_prefixes=("GIT_",))
-        if head["exit_code"] != 0 or status["exit_code"] != 0 or status["stdout_truncated"]:
-            return None
-        h.update(b"git\0" + head["stdout"].strip().encode() + b"\0" + status["stdout"].encode("utf-8", "replace"))
-        for token in status["stdout"].split("\0"):
-            rel = token[3:] if len(token) > 3 and token[2] == " " else token
-            if rel and not _hash_file(h, p, rel, budget):
-                return None
-        for rel in MANIFEST_REDIRECT_FILES:
-            if not _hash_file(h, p, rel, budget):
-                return None
-        return "git:" + h.hexdigest()
-    h.update(b"tree\0")
+    errors: list[OSError] = []
     rels: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(p, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(p, followlinks=False, onerror=errors.append):
         here = Path(dirpath)
         keep = []
         for dname in dirnames:
-            full = here / dname
-            if full.is_symlink() or getattr(os.path, "isjunction", lambda _x: False)(full):
+            if is_link(here / dname):
                 return None  # a linked folder can change content outside the project
             if dname not in MANIFEST_SKIP_DIRS:
                 keep.append(dname)
@@ -437,10 +481,12 @@ def project_manifest(p: Path) -> str | None:
             rels.append(str((here / fname).relative_to(p)))
             if len(rels) > MANIFEST_MAX_FILES:
                 return None
-    for rel in sorted(rels) + [r for r in MANIFEST_REDIRECT_FILES if r.split("/")[0] in MANIFEST_SKIP_DIRS]:
+    if errors:
+        return None  # an unreadable folder would hide its content
+    for rel in sorted(rels):
         if not _hash_file(h, p, rel, budget):
             return None
-    return "tree:" + h.hexdigest()
+    return "all:" + h.hexdigest()
 
 
 def _trust_db() -> Path:
@@ -451,18 +497,11 @@ def _trust_key(p: Path | str) -> str:
     return os.path.normcase(os.path.abspath(str(p))).rstrip("\\/")
 
 
-def _recorded_manifest(p: Path) -> str | None:
-    try:
-        db = json.loads(_trust_db().read_text(encoding="utf-8"))
-        return (db.get(_trust_key(p)) or {}).get("manifest")
-    except (OSError, ValueError, AttributeError):
-        return None
-
-
 def record_trust_manifest(project: str) -> dict[str, Any]:
     """OWNER SIDE ONLY (tray / owner console), right after the owner adds ``project`` to
-    ``scopes.trusted_projects``: records the project's current content manifest. Without a record, or when the
-    content changed since, project code of that project needs an operator approval again. Not an MCP tool."""
+    ``scopes.trusted_projects``: records the project's current content manifest for the owner's records. Since
+    PM-S1-08-R2 the record grants nothing: project code of every project, trusted or not, needs an operator
+    approval bound to the manifest computed at call time. Not an MCP tool."""
     p = Path(_trust_key(project))
     if not trusted_project(p):
         raise ValueError("PROJECT_NOT_TRUSTED")
@@ -487,12 +526,23 @@ def record_trust_manifest(project: str) -> dict[str, Any]:
 
 
 def _verify_manifest(p: Path) -> None:
-    """Right before project code starts: the content is still what was trusted / approved."""
+    """Right before project code starts: the content is still what was approved. No bound manifest (no
+    admitted op, or none recorded in its params) refuses: project code never runs unverified."""
     op = current_op()
     expected = op.params.get("project_manifest") if op is not None else None
-    if expected is not None and project_manifest(p) != expected:
+    if not expected:
+        raise PermissionError("CONTENT_UNVERIFIED")
+    if project_manifest(p) != expected:
         raise PermissionError("CONTENT_CHANGED_SINCE_APPROVAL:project_manifest")
     checkpoint()
+
+
+def _bound_param(key: str) -> Any:
+    """A value the classifier validated and bound into the approval digest (never the raw call argument)."""
+    op = current_op()
+    if op is None or key not in op.params:
+        raise PermissionError(f"PARAM_NOT_BOUND:{key}")
+    return op.params[key]
 
 
 # --------------------------------------------------------------------------- wsl
@@ -536,42 +586,85 @@ def flutter_devices() -> dict[str, Any]:
     return {"devices": devices, "exit_code": res["exit_code"], "stderr": res["stderr"][:1000]}
 
 
-def _project_code_classify(params: dict[str, Any], extra: frozenset[str] = frozenset()) -> tuple[set[str], str]:
-    """Admission (every module ON) first, then the content manifest: routine project code only for a trusted
-    project whose manifest equals the one recorded at trust time; otherwise an approval bound to the manifest."""
+TARGET_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_./\-]{0,199}$")
+
+
+def _bind_target(p: Path, raw: Any, *, allow_dir: bool) -> str:
+    """The test target as a project-relative POSIX path: an existing file (or, for integration tests, a folder)
+    inside the project, checked with ``fs_path``. Empty stays empty (Flutter's default ``test`` folder, which
+    the manifest covers)."""
+    if raw in (None, ""):
+        return ""
+    if not isinstance(raw, str) or "\x00" in raw or len(raw) > 400:
+        raise ValueError("INVALID_TARGET")
+    cand = Path(raw) if Path(raw).is_absolute() else p / raw
+    safe = fs_path(str(cand))
+    try:
+        rel = safe.relative_to(p)
+    except ValueError:
+        raise ValueError("TARGET_OUTSIDE_PROJECT") from None
+    if not rel.parts or is_link(safe):
+        raise ValueError("INVALID_TARGET")
+    if not (safe.is_file() or (allow_dir and safe.is_dir())):
+        raise ValueError("TARGET_NOT_A_FILE" if not allow_dir else "TARGET_NOT_FOUND")
+    text = rel.as_posix()
+    if not TARGET_RE.match(text) or ".." in rel.parts:
+        raise ValueError("INVALID_TARGET")
+    return text
+
+
+def _project_code_classify(params: dict[str, Any], extra: frozenset[str] = frozenset(), *,
+                           target_dir_ok: bool = False) -> tuple[set[str], str]:
+    """Admission (every module ON) first, then the bound inputs. PM-S1-08-R2: project code ALWAYS needs an
+    operator approval (``unmediated``; trusted projects included); the approval digest binds the validated
+    target and the all-files content manifest. No computable manifest refuses."""
     p = fs_path(params.get("project") or "")
     _admit_all_on({"devtools", "flutter", "filesystem"} | set(extra))
+    if "target" in params:
+        params["target"] = _bind_target(p, params.get("target"), allow_dir=target_dir_ok)
     manifest = project_manifest(p)
+    if not manifest:
+        raise ValueError("PROJECT_MANIFEST_UNAVAILABLE")
     params["project_manifest"] = manifest
-    if trusted_project(p) and manifest is not None and _recorded_manifest(p) == manifest:
-        return set(extra), "project_code"
     return set(extra), "unmediated"
 
 
 @gated({"devtools", "flutter", "filesystem"}, classify=_project_code_classify, cancellable=True)
 def flutter_test(project: str, target: str = "", timeout_s: int = 900, approval_id: str | None = None) -> dict[str, Any]:
-    """flutter test in a project folder (project code runs: trusted project with unchanged content manifest +
-    every module ON, otherwise an approval)."""
+    """flutter test in a project folder. Project code runs: every call needs an operator approval (every module
+    ON) bound to the content manifest of all project files and to ``target`` (empty, or a test file inside the
+    project)."""
     p = fs_path(project)
-    args = ["test", "--reporter", "expanded"] + ([target] if target else [])
+    bound_target = _bound_param("target")
+    args = ["test", "--reporter", "expanded"] + ([bound_target] if bound_target else [])
     _verify_manifest(p)
     return _flutter(args, cwd=str(p), timeout=max(30, min(int(timeout_s), 3600)))
 
 
 def _it_classify(params: dict[str, Any]) -> tuple[set[str], str]:
-    return _project_code_classify(params, frozenset({"android"}))
+    """Project-code classification, then the concrete device (serial + model, PM-S1-13-R2) bound into the
+    approval digest; ``mod_android._serial`` re-checks it at execution (DEVICE_CHANGED_SINCE_ADMISSION)."""
+    from .mod_android import _bind_device
+
+    extra, risk = _project_code_classify(params, frozenset({"android"}), target_dir_ok=True)
+    _bind_device(params)  # no device / several without a serial -> refused
+    if not params.get("serial") or not params.get("device_model"):
+        raise ValueError("DEVICE_IDENTITY_UNAVAILABLE")
+    return extra, risk
 
 
 @gated({"devtools", "flutter", "android", "filesystem"}, classify=_it_classify, cancellable=True)
 def flutter_integration_test(project: str, serial: str, target: str = "integration_test",
                              timeout_s: int = 1800, approval_id: str | None = None) -> dict[str, Any]:
-    """Run Flutter integration tests on one explicitly selected Android device (``serial`` from adb_devices).
-    Needs devtools + flutter + android; trusted project + every module ON, otherwise an approval."""
+    """Run Flutter integration tests on one Android device (``serial`` from adb_devices). Needs devtools +
+    flutter + android, every module ON and an operator approval per call bound to the device (serial + model),
+    the target (file or folder inside the project) and the all-files content manifest."""
     from .mod_android import _serial, adb_exe
 
     s = _serial(serial)
     p = fs_path(project)
-    if not re.match(r"^[A-Za-z0-9_./\-]{1,200}$", target) or ".." in target:
+    target = _bound_param("target")
+    if not target:
         raise ValueError("INVALID_TARGET")
     op = current_op()
     pkg = None
@@ -595,7 +688,8 @@ def flutter_integration_test(project: str, serial: str, target: str = "integrati
 @gated({"devtools", "flutter", "filesystem"}, classify=_project_code_classify, cancellable=True)
 def flutter_build_apk(project: str, mode: str = "debug", timeout_s: int = 1800,
                       approval_id: str | None = None) -> dict[str, Any]:
-    """flutter build apk (--debug or --release) in a project folder; returns the APK path(s)."""
+    """flutter build apk (--debug or --release) in a project folder; returns the APK path(s). Project code runs
+    (Gradle): every call needs an operator approval bound to the all-files content manifest, every module ON."""
     if mode not in ("debug", "release", "profile"):
         raise ValueError("INVALID_MODE")
     p = fs_path(project)
