@@ -160,4 +160,4 @@ the pinned Git installation.
 
 An invalid or foreign process record (startup refuses with `SWEEP_RECORD_INVALID`, `SWEEP_ID_MISMATCH` or, when the recorded Windows owner is missing or is not the current user, `PROCESS_OWNER_MISSING`, `PROCESS_OWNER_MISMATCH` or `PROCESS_OWNER_UNVERIFIABLE`, with the record name) is handled the same way: the
 record under `v2state\procs\<command id>\meta.json` is never pruned while it is invalid. Verify (or terminate) the processes it names, copy the record folder
-aside as evidence, then repair or remove it and start the backend again.
+aside as evidence, then repair or remove it and start the backend again. A registry entry whose process record is rejected for ownership is never terminated automatically (`REGISTRY_ENTRY_NOT_OWNED`): the owner verifies the listed process by hand.

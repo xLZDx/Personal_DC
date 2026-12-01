@@ -206,3 +206,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the task demanded testing every module in ON/OFF states; for nine rounds the tests were per-finding regressions, and the operator had to ask where the module tests were. No explicit 14-switch matrix existed.
 - **Root cause**: coverage was driven by reviewer findings, not by the requirement list. Layer that caught it: operator.
 - Rule next time: derive one test file per explicit requirement list from the task text at the start, and map each requirement to a test in the evidence document.
+
+## 2026-12-02 -- A guard must be applied at every source of the guarded data, not at the first one found
+- **Kind**: SHORTCOMING
+- **Facts**: round 9 added the owner check to the in-memory record and to the sweep; GPT-PM round 10 found two other sources of termination identities (the re-read durable record and registry entries from an earlier run) that bypassed it.
+- **Root cause**: the fix was scoped to the call the reviewer named; the sources of the identities were not listed. Same class as the round-5 and round-7 lessons. Layer that caught it: GPT-PM.
+- Rule next time: when adding a check on data that feeds a destructive action, list every source of that data (memory, disk, registry, retry state) and add one test per source before committing.

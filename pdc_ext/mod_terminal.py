@@ -188,7 +188,13 @@ def _stop_verified(managed: Any, reason: str) -> dict[str, Any]:
     if owner_problem is not None:  # PM-S1-18-R9: before any registration, termination or legacy call
         return {"id": mid, "state": managed.meta.get("state"), "status": "STOP_INCOMPLETE",
                 "stop_incomplete": owner_problem}
-    snapshot = _union(_identities(managed.meta), _identities(_reread_meta(managed)))
+    durable0 = _reread_meta(managed)
+    if durable0 is not None:  # PM-S1-18-R10: the durable record is a second identity source; same owner guard
+        owner_problem = _owner_problem(durable0)
+        if owner_problem is not None:
+            return {"id": mid, "state": managed.meta.get("state"), "status": "STOP_INCOMPLETE",
+                    "stop_incomplete": owner_problem}
+    snapshot = _union(_identities(managed.meta), _identities(durable0))
     # PM-S1-18-R6: identities go into the extension-owned durable registry BEFORE the legacy stop (which may
     # drop an unqueryable orphan from dc_v2's metadata) and leave it only when the probe proves them gone.
     reg_error: str | None = None
@@ -633,13 +639,14 @@ def reconcile_orphans() -> dict[str, Any]:
 
     stopped: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
+    rejected: set[Any] = set()  # ids whose record failed the ownership / id validation (PM-S1-18-R10)
     try:  # PM-S1-18-R7: register every unresolved store record BEFORE dc_v2 recovery / retention can prune it
-        swept = _register_store(failed)
+        swept = _register_store(failed, rejected)
     except Exception as exc:
         swept = False
         failed.append({"record": "procs", "status": "UNVERIFIABLE", "error": f"SWEEP_FAILED:{type(exc).__name__}"})
     try:  # PM-S1-18-R6: registered identities first, even when dc_v2 no longer lists them or the record is gone
-        _reconcile_registry(stopped, failed)
+        _reconcile_registry(stopped, failed, rejected)
     except Exception as exc:
         failed.append({"record": "unresolved-procs.json", "status": "UNVERIFIABLE",
                        "error": f"REGISTRY_FAILED:{type(exc).__name__}"})
@@ -683,7 +690,7 @@ def reconcile_orphans() -> dict[str, Any]:
     return {"stopped": stopped, "failed": failed}
 
 
-def _register_store(failed: list[dict[str, Any]]) -> bool:
+def _register_store(failed: list[dict[str, Any]], rejected: set[Any] | None = None) -> bool:
     """PM-S1-18-R7: registration-first sweep over the managed-process store (read directly from disk, same walk
     as ``_reconcile_store``). Every record that is not a verified-clean terminal record has its identities (root,
     recorded orphans) put into the durable registry before dc_v2's recovery or retention can discard them.
@@ -729,6 +736,8 @@ def _register_store(failed: list[dict[str, Any]]) -> bool:
         owner_problem = _owner_problem(meta) if owned else None  # PM-S1-18-R9: the legacy Windows-owner guard
         if owner_problem is not None:
             owned = False
+        if not owned and rejected is not None:  # PM-S1-18-R10: no registry-based termination for this id
+            rejected.add(directory.name)
         if problem is not None or not owned:
             ok = False
             failed.append({"record": f"{directory.name}/meta.json", "status": "UNVERIFIABLE",
@@ -747,7 +756,8 @@ def _register_store(failed: list[dict[str, Any]]) -> bool:
     return ok
 
 
-def _reconcile_registry(stopped: list[dict[str, Any]], failed: list[dict[str, Any]]) -> None:
+def _reconcile_registry(stopped: list[dict[str, Any]], failed: list[dict[str, Any]],
+                        rejected: set[Any] | None = None) -> None:
     """Terminate by identity every registered identity not proven gone, re-probe, and drop the proven ones.
     Unresolved ones (id and pid only) and a corrupt registry go to ``failed`` (startup is refused)."""
     try:
@@ -756,6 +766,9 @@ def _reconcile_registry(stopped: list[dict[str, Any]], failed: list[dict[str, An
         failed.append({"record": "unresolved-procs.json", "status": "UNVERIFIABLE", "error": str(exc)})
         return
     for mid, rows in data.items():
+        if rejected and mid in rejected:  # PM-S1-18-R10: ownership rejected: never terminate automatically
+            failed.append({"id": mid, "status": "UNVERIFIABLE", "error": "REGISTRY_ENTRY_NOT_OWNED"})
+            continue
         try:
             if any(_probe(p, c) not in _GONE for p, c, _e, _r in rows):
                 _terminate_identities(_union(rows))
