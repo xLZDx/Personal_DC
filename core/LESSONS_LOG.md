@@ -134,3 +134,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: review rounds 2-6 found 4 + 1 + 2 + 1 + 0 BLOCKER/MAJOR; each round only re-checked the previous fixes, and the last round found only MINORs. 256 named functional tests, 30/30 live smoke, live bypass attempts and both phones stayed green through every round.
 - **Root cause**: why it worked: each fix round was small, re-tested by functional-test-reviewer, re-checked by the reviewer who raised it, and committed separately so every verdict is bound to a commit.
 - Rule next time: after a large review, run narrow fix-check rounds by the raising reviewer only, and stop when a round returns no BLOCKER/MAJOR.
+
+## 2026-12-01 -- Traceability rows written from memory overstated test coverage
+- **Kind**: SHORTCOMING
+- **Facts**: two of five traceability rows named tests that do not cover the module (desktop in test_ext13, mod_system in test_ext03); code-reviewer found it by searching the test files.
+- **Root cause**: I wrote the rows from the regression reports instead of grepping the test files. Layer that caught it: code-reviewer.
+- Rule next time: every "tests:" claim in a document is checked with a grep for the module import in the named test file before commit.

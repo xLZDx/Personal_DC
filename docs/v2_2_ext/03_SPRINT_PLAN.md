@@ -35,8 +35,8 @@ The code of these stories landed in commits that named another story of the spri
 
 | ID | Code commits | Tests | Live evidence |
 |---|---|---|---|
-| EXT-04 | da60685 (mod_terminal, proc, classify), 8c459d6, 205ad09, dea931f, 336fa92, f6bb0e3 | tests_ext/test_ext04_terminal.py (33), test_ext13/test_ext14 terminal and classify sections | smoke terminal_* cases 30/30; bypass attempts in 07_TEST_EVIDENCE.md §5 |
-| EXT-06 | 8c459d6 (mod_fs, scope), 205ad09, dea931f, 336fa92 | tests_ext/test_ext06_filesystem.py (14), test_ext13/test_ext14 scope, overwrite and recycle sections | smoke fs_* cases; protected-code and state-dir refusals |
-| EXT-07 | 8c459d6 (mod_desktop), fe91d7e (panel refusal), 205ad09, dea931f | test_ext13/test_ext14 desktop sections (chords, shell windows, desktop_input_apps, FOREGROUND_CHANGED) | smoke desktop_windows, desktop_screenshot (both monitors), clipboard_read; win / ctrl+shift+esc refused live |
-| EXT-08 | 8c459d6 (mod_system) | gate approval rules in test_ext03_gate.py | smoke hardware_inventory, registry_read, registry_sam_refused, scheduled_tasks, startup_items, process_kill_needs_approval |
-| EXT-10 | da60685 (server, BearerGuard), 205ad09, dea931f (rate limits) | test_ext13/test_ext14 BearerGuard sections | raw-noauth 401/401/200; 97 tools listed; production PIDs 34940/53740 unchanged |
+| EXT-04 | da60685 (mod_terminal, proc, classify), 8c459d6, 205ad09, dea931f, 336fa92, f6bb0e3 | tests_ext/test_ext04_terminal.py (33 collected incl. parametrized), test_ext13/test_ext14 terminal and classify sections | smoke terminal_* cases 30/30; bypass attempts in 07_TEST_EVIDENCE.md §5 |
+| EXT-06 | 8c459d6 (mod_fs, scope), 205ad09, dea931f, 336fa92 | tests_ext/test_ext06_filesystem.py (14 collected incl. parametrized), test_ext13/test_ext14 scope, overwrite and recycle sections | smoke fs_* cases; protected-code and state-dir refusals |
+| EXT-07 | 8c459d6 (mod_desktop), fe91d7e (panel refusal), 205ad09, dea931f | tests_ext/test_ext14_round3_regressions.py desktop section only (chords, shell windows, desktop_input_apps, FOREGROUND_CHANGED); no desktop tests in test_ext13 | smoke desktop_windows, desktop_screenshot (both monitors), clipboard_read; win / ctrl+shift+esc refused live |
+| EXT-08 | 8c459d6 (mod_system) | no module-level unit test of mod_system (gate approval rules are tested generically in test_ext03_gate.py with probe tools); evidence is the live smoke only | smoke hardware_inventory, registry_read, registry_sam_refused, scheduled_tasks, startup_items, process_kill_needs_approval |
+| EXT-10 | da60685 (server, BearerGuard), 8c459d6, 205ad09, dea931f (rate limits) | test_ext13/test_ext14 BearerGuard sections | raw-noauth 401/401/200; 97 tools listed; production PIDs 34940/53740 unchanged |
