@@ -194,3 +194,15 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the round-7 sweep registered what it could parse and moved on; a record with one valid and one malformed identity was therefore treated as handled and retention deleted it (GPT-PM round 8). The test covered only fully unparseable JSON.
 - **Root cause**: "found at least one identity" was used as the success condition instead of "the record is fully valid". Layer that caught it: GPT-PM.
 - Rule next time: a guard before a destructive step passes only when the whole object is verified; partial results go to the failure list. Add a test with a mixed valid/invalid object for every guard that parses input.
+
+## 2026-12-02 -- A re-implemented guard must copy every check of the original guard
+- **Kind**: SHORTCOMING
+- **Facts**: the extension sweep reproduced the legacy record-id check but not the legacy Windows-owner check, so GPT-PM round 9 found that a foreign-account record could be imported and terminated before the legacy guard ran.
+- **Root cause**: the legacy `stop_managed` guards were not listed when the sweep was written; each round copied only the check the reviewer named. Layer that caught it: GPT-PM.
+- Rule next time: when a wrapper takes over an action of a legacy function, list every precondition of that function first and add one test per precondition on the new path.
+
+## 2026-12-02 -- A required test matrix must exist as a file, not only as scattered regressions
+- **Kind**: SHORTCOMING
+- **Facts**: the task demanded testing every module in ON/OFF states; for nine rounds the tests were per-finding regressions, and the operator had to ask where the module tests were. No explicit 14-switch matrix existed.
+- **Root cause**: coverage was driven by reviewer findings, not by the requirement list. Layer that caught it: operator.
+- Rule next time: derive one test file per explicit requirement list from the task text at the start, and map each requirement to a test in the evidence document.

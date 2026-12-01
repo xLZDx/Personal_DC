@@ -23,6 +23,7 @@ from pdc_ext.control import ControlError, ControlStore
 from pdc_ext.gate import GATE, Op, current_op, gated
 from pdc_ext.modules import KEYS
 
+from dc_v2.winops import procs
 from dc_v2.winops.common import approvals_dir, grant_approval
 
 from tests_ext.conftest import PASSPHRASE, audit_lines
@@ -894,7 +895,8 @@ def test_pm16_session_running_root_not_done():
 class _Managed:
     def __init__(self, mid, state, recovered):
         self.meta = {"id": mid, "pid": 40000 + len(mid), "created": 5, "job_name": None, "state": state,
-                     "recovered": recovered}
+                     "recovered": recovered,
+                     "owner": procs.current_user()}  # PM-S1-18-R9: records need an owner to be stopped
 
 
 def test_pm17_reconcile_stops_recovered_running_processes(monkeypatch):

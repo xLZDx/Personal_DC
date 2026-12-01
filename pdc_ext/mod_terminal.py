@@ -161,6 +161,20 @@ def _identities_problem(ids: list[tuple[int, int, str | None, bool]]) -> str | N
     return None
 
 
+def _owner_problem(meta: Any) -> str | None:
+    """PM-S1-18-R9: the legacy ownership guard (dc_v2 process_tools.stop_managed): the record's Windows owner must
+    be the current user. A missing, unreadable or foreign owner means no identity of that record is imported,
+    registered or terminated by the extension."""
+    owner = meta.get("owner") if isinstance(meta, dict) else None
+    if not isinstance(owner, str) or not owner:
+        return "PROCESS_OWNER_MISSING"
+    try:
+        me = procs.current_user()
+    except Exception:
+        return "PROCESS_OWNER_UNVERIFIABLE"
+    return None if owner == me else "PROCESS_OWNER_MISMATCH"
+
+
 def _stop_verified(managed: Any, reason: str) -> dict[str, Any]:
     """PM-S1-18-R2 cancel callback: stop_managed with an explicit verified result. STOPPED / ALREADY_EXITED
     only when the managed process reached a terminal state and dc_v2 reported no incomplete stop; otherwise
@@ -170,6 +184,10 @@ def _stop_verified(managed: Any, reason: str) -> dict[str, Any]:
     the final verification probes the union of that snapshot and the re-read durable record, so a stop that
     drops or rewrites an identity cannot hide a survivor; an unreadable durable record is never a success."""
     mid = managed.meta.get("id")
+    owner_problem = _owner_problem(managed.meta)
+    if owner_problem is not None:  # PM-S1-18-R9: before any registration, termination or legacy call
+        return {"id": mid, "state": managed.meta.get("state"), "status": "STOP_INCOMPLETE",
+                "stop_incomplete": owner_problem}
     snapshot = _union(_identities(managed.meta), _identities(_reread_meta(managed)))
     # PM-S1-18-R6: identities go into the extension-owned durable registry BEFORE the legacy stop (which may
     # drop an unqueryable orphan from dc_v2's metadata) and leave it only when the probe proves them gone.
@@ -708,10 +726,13 @@ def _register_store(failed: list[dict[str, Any]]) -> bool:
         except Exception as exc:
             problem = f"RECORD_CHECK_FAILED:{type(exc).__name__}"
         owned = meta.get("id") == directory.name
+        owner_problem = _owner_problem(meta) if owned else None  # PM-S1-18-R9: the legacy Windows-owner guard
+        if owner_problem is not None:
+            owned = False
         if problem is not None or not owned:
             ok = False
             failed.append({"record": f"{directory.name}/meta.json", "status": "UNVERIFIABLE",
-                           "error": ("SWEEP_ID_MISMATCH" if not owned else "SWEEP_RECORD_INVALID")})
+                           "error": (owner_problem or "SWEEP_ID_MISMATCH") if not owned else "SWEEP_RECORD_INVALID"})
         ids = _identities(meta) if owned else []
         if not ids:
             if problem is None and owned:
