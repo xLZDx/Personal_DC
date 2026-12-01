@@ -344,10 +344,11 @@ class ControlStore:
             audit.record("control.update", "OK", actor=actor, seq=new["seq"], epoch=new["epoch"],
                          restricting=restricting, permitting=permitting)
             self._write_state(new)
+            result = self.status()  # read under the lock: callers see their own write, not a later one
         if newly_stopped:
             denied = deny_pending_approvals()
             audit.record("control.emergency_stop", "OK", actor=actor, approvals_denied=denied)
-        return self.status()
+        return result
 
     # ------------------------------------------------------------ convenience
     def set_module(self, key: str, on: bool, actor: str, passphrase: str | None = None) -> dict[str, Any]:

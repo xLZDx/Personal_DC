@@ -68,3 +68,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the first tray start raised `AttributeError: module 'win32con' has no attribute 'IDI_SHIELD'` in the icon thread; the panel window still opened, so only the log showed it.
 - **Root cause**: I assumed every Win32 constant is exported by win32con. Layer that caught it: live start of the tray with its log read back.
 - Rule next time: read the background log of every new GUI process right after start; use numeric Win32 constants when pywin32 does not export them.
+
+## 2026-12-01 -- Functional tests 103/103 and two client/state defects
+- **Kind**: SUCCESS
+- **Facts**: functional-test-reviewer wrote 103 tests from EXT-02/03/04/06 criteria (tests_ext/test_ext02_control_state.py, test_ext03_gate.py, test_ext04_terminal.py, test_ext06_filesystem.py), 103 passed in 88 s, no code bug; it noted `ControlStore.update` read the returned status after releasing the lock (fixed). The live MCP client timed out (httpx 30 s default) on a Gradle build while the server-side op kept running and stayed visible in status.json.
+- **Root cause**: why it worked: tests were derived from the criteria and design section 7, isolated in a temp state dir. The client defect: I kept the mcp client default timeout for long tools.
+- Rule next time: long tools (builds, integration tests) are called with a client timeout that covers the tool's own timeout.

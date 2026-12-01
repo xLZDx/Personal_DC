@@ -33,7 +33,8 @@ async def session_call(fn):
     from mcp import ClientSession
     from mcp.client.streamable_http import streamablehttp_client
 
-    async with streamablehttp_client(URL, headers={"Authorization": f"Bearer {token()}"}) as (r, w, _):
+    async with streamablehttp_client(URL, headers={"Authorization": f"Bearer {token()}"}, timeout=3600,
+                                    sse_read_timeout=3600) as (r, w, _):
         async with ClientSession(r, w) as session:
             await session.initialize()
             return await fn(session)
