@@ -157,3 +157,7 @@ the pinned Git installation.
 3. List the processes it names (the file is JSON: `{"v":1,"ids":{"<command id>":[{"pid":...,"created":...,"exe":...,"root":...}]}}`). If it is unreadable, find the processes by image and command line of the extension's commands (for example in Task Manager or `Get-CimInstance Win32_Process`).
 4. Verify that each one is gone, or terminate it manually.
 5. Create a fresh file containing `{"v":1,"ids":{}}` and start the backend.
+
+An invalid or foreign process record (startup refuses with `SWEEP_RECORD_INVALID` or `SWEEP_ID_MISMATCH` and the record name) is handled the same way: the
+record under `v2state\procs\<command id>\meta.json` is never pruned while it is invalid. Verify (or terminate) the processes it names, copy the record folder
+aside as evidence, then repair or remove it and start the backend again.

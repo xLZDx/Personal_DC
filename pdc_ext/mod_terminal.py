@@ -699,12 +699,23 @@ def _register_store(failed: list[dict[str, Any]]) -> bool:
             clean = False
         if clean:
             continue
-        ids = _identities(meta)
+        # PM-S1-18-R8: a record that fails the schema or does not belong to its directory is never "handled" by
+        # partial registration: the sweep FAILS (retention is skipped, startup refused) so the record stays on
+        # disk for the owner. Ownership is checked first: identities of a record whose id differs from its
+        # directory name are NOT imported for automatic termination.
+        try:
+            problem = _record_problem(meta)
+        except Exception as exc:
+            problem = f"RECORD_CHECK_FAILED:{type(exc).__name__}"
+        owned = meta.get("id") == directory.name
+        if problem is not None or not owned:
+            ok = False
+            failed.append({"record": f"{directory.name}/meta.json", "status": "UNVERIFIABLE",
+                           "error": ("SWEEP_ID_MISMATCH" if not owned else "SWEEP_RECORD_INVALID")})
+        ids = _identities(meta) if owned else []
         if not ids:
-            if _record_problem(meta) is not None:  # identity cannot be parsed and cannot be shown absent
-                ok = False
-                failed.append({"record": f"{directory.name}/meta.json", "status": "UNVERIFIABLE",
-                               "error": "SWEEP_NO_IDENTITY"})
+            if problem is None and owned:
+                pass  # valid record with no identity left to register (nothing alive is recorded)
             continue
         try:
             unresolved.add(directory.name, ids)

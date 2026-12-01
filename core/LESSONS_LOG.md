@@ -188,3 +188,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: round 6 added the durable registry only to the path the reviewer named; GPT-PM round 7 then found three other call sites (failed registry write, `command_cancel`, startup retention) that could still erase the evidence first.
 - **Root cause**: the invariant "register before any destructive legacy call" was implemented per path; no one listed all calls of the legacy functions. Same class as the round-5 lesson; the grep was skipped again. Layer that caught it: GPT-PM.
 - Rule next time: state the invariant as "no call to X unless Y first", grep every call of X in the same change, and cover each with a test that spies the order (an AST test that X is only called from the guarded helper).
+
+## 2026-12-02 -- Partial success of a guard must not authorise the destructive step
+- **Kind**: SHORTCOMING
+- **Facts**: the round-7 sweep registered what it could parse and moved on; a record with one valid and one malformed identity was therefore treated as handled and retention deleted it (GPT-PM round 8). The test covered only fully unparseable JSON.
+- **Root cause**: "found at least one identity" was used as the success condition instead of "the record is fully valid". Layer that caught it: GPT-PM.
+- Rule next time: a guard before a destructive step passes only when the whole object is verified; partial results go to the failure list. Add a test with a mixed valid/invalid object for every guard that parses input.
