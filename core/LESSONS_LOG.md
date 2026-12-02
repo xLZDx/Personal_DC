@@ -432,3 +432,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: constructing `httpx.Client` took about 0.5 s on this host (TLS trust store load), which consumed sub-second test deadlines; six new tests failed until the fake used `verify=False`.
 - **Root cause**: the deadline is computed before the client is built. Layer: functional-test-reviewer.
 - Rule next time: start the deadline clock after the expensive setup or construct the client once per process; test deadlines should not depend on setup cost.
+
+## 2026-12-03 -- Closing a socket client from another thread is not a deadline
+- **Kind**: FAILURE
+- **Facts**: the second attempt at the bridge deadline used a watchdog thread calling `client.close()` on a synchronous client; GPT-PM rejected it because a blocked read is not guaranteed to be interrupted and the evidence measured more than the call.
+- **Root cause**: I reused the cancel path for a time bound without checking what actually unblocks a read on Windows, and the test asserted a loose bound around setup as well. Layer that caught it: GPT-PM.
+- Rule next time: a hard time bound needs a transport with deadline-driven cancellation, and the test measures the call itself with a monotonic clock including a blocked-headers case on the target OS.

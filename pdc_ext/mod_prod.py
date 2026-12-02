@@ -13,9 +13,11 @@ connect/read time and response size, no stack traces or secrets in results.
 """
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import json
 import os
+import sys
 import threading
 import time
 from typing import Any
@@ -35,6 +37,7 @@ READ_TIMEOUT_S = 30.0          # default per-call read timeout
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_MESSAGE_CHARS = 400
 DEADLINE_MARGIN_S = 5.0        # total call deadline = per-tool read timeout + this margin
+CLEANUP_S = 0.5                # hard bound on unwinding a cancelled exchange and closing the client
 MAX_CONCURRENT_CALLS = 4
 _SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_CALLS)
 PROTOCOL_VERSION = "2025-03-26"
@@ -82,15 +85,15 @@ def _unknown(code: str) -> dict[str, Any]:
             "message": "The call may have executed on the production side; verify its effect before any retry."}
 
 
-def _post(client: httpx.Client, url: str, body: dict[str, Any], timeout: httpx.Timeout,
-          deadline: float) -> tuple[int, Any]:
+async def _post(client: httpx.AsyncClient, url: str, body: dict[str, Any], timeout: httpx.Timeout,
+                deadline: float) -> tuple[int, Any]:
     """One JSON-RPC POST; returns (http status, decoded message or None). Raises httpx errors / ValueError /
-    _DeadlineExceeded (also checked per chunk; the watchdog in ``_call_production`` closes the client at the deadline)."""
+    _DeadlineExceeded (checked per chunk; a blocked phase is cancelled by ``_supervise`` at the deadline)."""
     headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
                "MCP-Protocol-Version": PROTOCOL_VERSION}
-    with client.stream("POST", url, json=body, headers=headers, timeout=timeout) as resp:
+    async with client.stream("POST", url, json=body, headers=headers, timeout=timeout) as resp:
         raw = bytearray()
-        for chunk in resp.iter_bytes():
+        async for chunk in resp.aiter_bytes():
             if time.monotonic() > deadline:
                 raise _DeadlineExceeded()
             raw += chunk
@@ -111,10 +114,39 @@ def _post(client: httpx.Client, url: str, body: dict[str, Any], timeout: httpx.T
     return status, json.loads(text)
 
 
+def _new_loop() -> asyncio.AbstractEventLoop:
+    """A private loop for one bridged call. On Windows explicitly the Proactor loop: cancelling a task there
+    cancels the pending overlapped socket operation, whatever event loop policy the process has."""
+    if sys.platform == "win32":
+        return asyncio.ProactorEventLoop()
+    return asyncio.new_event_loop()
+
+
+async def _supervise(task: asyncio.Task[Any], client: httpx.AsyncClient, deadline: float) -> bool:
+    """Wait for the exchange until the total deadline, then cancel it; close the client. Returns True when the
+    deadline expired. Every wait here is bounded: ``asyncio.wait`` (unlike ``wait_for``) does not itself wait
+    for a cancelled task that is slow to unwind, so such a task is abandoned with the loop."""
+    done, _ = await asyncio.wait({task}, timeout=max(0.0, deadline - time.monotonic()))
+    expired = not done
+    end = time.monotonic() + CLEANUP_S
+    if expired:
+        task.cancel()
+        await asyncio.wait({task}, timeout=CLEANUP_S)
+    for step in (client.aclose, asyncio.get_running_loop().shutdown_asyncgens):
+        closer = asyncio.ensure_future(step())
+        finished, _ = await asyncio.wait({closer}, timeout=max(0.0, end - time.monotonic()))
+        if not finished:
+            closer.cancel()
+        elif not closer.cancelled():
+            closer.exception()  # retrieved and dropped: a cleanup error never changes the call outcome
+    return expired
+
+
 def call_production(tool: str, arguments: dict[str, Any], read_timeout_s: float = READ_TIMEOUT_S) -> dict[str, Any]:
     """initialize + tools/call against production. Failures become UPSTREAM_DOWN (nothing was sent),
     UPSTREAM_OUTCOME_UNKNOWN (the tools/call was sent: it may have run), UPSTREAM_ERROR or UPSTREAM_BUSY.
-    Only a gate cancellation (Cancelled) propagates."""
+    Only a gate cancellation (Cancelled) propagates. Synchronous: it runs its own event loop, so the calling
+    thread must not have a running one (the server calls tools through ``asyncio.to_thread``)."""
     if not _SLOTS.acquire(blocking=False):
         return {"status": "UPSTREAM_BUSY", "code": "BRIDGE_BUSY"}
     try:
@@ -128,11 +160,12 @@ def _call_production(tool: str, arguments: dict[str, Any], read_timeout_s: float
         url = prod_url()
     except ValueError:
         return _down("PROD_URL_REFUSED")
+    if asyncio._get_running_loop() is not None:  # a second loop cannot run here, and waiting would deadlock
+        return _down("EVENT_LOOP_RUNNING")
     deadline = time.monotonic() + read_timeout_s + DEADLINE_MARGIN_S
     sent = False  # True once the tools/call POST may have reached production
-    expired = threading.Event()  # set by the watchdog when the total deadline passed
-    lock = threading.Lock()
-    finished = False  # guarded by ``lock``: a watchdog firing after the call ended is a no-op
+    stopped = False  # True once the gate asked to cancel this call
+    lock = threading.Lock()  # orders ``sent`` against ``stopped``; never held across ``checkpoint()``
 
     def timeout_for() -> httpx.Timeout:
         left = deadline - time.monotonic()
@@ -141,47 +174,64 @@ def _call_production(tool: str, arguments: dict[str, Any], read_timeout_s: float
         return httpx.Timeout(connect=min(CONNECT_TIMEOUT_S, left), read=min(read_timeout_s, left),
                              write=min(CONNECT_TIMEOUT_S, left), pool=min(CONNECT_TIMEOUT_S, left))
 
-    timer: threading.Timer | None = None
-    try:
-        with httpx.Client(trust_env=False, follow_redirects=False) as client:
-            def watchdog() -> None:
-                with lock:
-                    if finished:
-                        return
-                    expired.set()
-                try:
-                    client.close()  # aborts a blocked connect/write/header/body phase of the in-flight request
-                except Exception:
-                    pass
-
-            timer = threading.Timer(max(0.0, deadline - time.monotonic()), watchdog)
-            timer.daemon = True
-            timer.start()
-            op = current_op()
-            # Emergency Stop / module OFF / open-mode OFF closes the connection mid-call, but only for a
-            # cancellable tool; a non-cancellable one is left to finish within its total deadline.
-            if op is not None and op.cancellable:
-                def close_client() -> Any:
-                    client.close()
-                    if sent:  # tools/call already sent: production keeps running, the stop is not verified
-                        return {"status": "STOP_INCOMPLETE"}
-                    return True
-                op.on_cancel(close_client)
-            status, msg = _post(client, url, {
-                "jsonrpc": "2.0", "id": 1, "method": "initialize",
-                "params": {"protocolVersion": PROTOCOL_VERSION, "capabilities": {},
-                           "clientInfo": {"name": "pdc-ext-bridge", "version": "1"}}}, timeout_for(), deadline)
-            if status != 200 or not isinstance(msg, dict) or "result" not in msg:
-                return _down(f"HTTP_{status}" if status != 200 else "BAD_INITIALIZE")
-            checkpoint()  # a stop that arrived during initialize cancels the call before it is sent
+    async def exchange(client: httpx.AsyncClient) -> tuple[dict[str, Any] | None, int, Any]:
+        """Returns (early result or None, http status, message of tools/call)."""
+        nonlocal sent
+        status, msg = await _post(client, url, {
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": PROTOCOL_VERSION, "capabilities": {},
+                       "clientInfo": {"name": "pdc-ext-bridge", "version": "1"}}}, timeout_for(), deadline)
+        if status != 200 or not isinstance(msg, dict) or "result" not in msg:
+            return _down(f"HTTP_{status}" if status != 200 else "BAD_INITIALIZE"), status, None
+        checkpoint()  # a stop that arrived during initialize cancels the call before it is sent
+        with lock:
+            if stopped:  # the stop was already confirmed as "nothing sent": keep that true
+                raise asyncio.CancelledError()
             sent = True
-            status, msg = _post(client, url, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                                              "params": {"name": tool, "arguments": arguments}},
-                                timeout_for(), deadline)
+        status, msg = await _post(client, url, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                                "params": {"name": tool, "arguments": arguments}},
+                                  timeout_for(), deadline)
+        return None, status, msg
+
+    loop: asyncio.AbstractEventLoop | None = None
+    try:
+        loop = _new_loop()
+        # prod_url() admits only plain http on loopback, so TLS is never used: verify=False skips loading the
+        # trust store, which would otherwise consume part of the deadline.
+        client = httpx.AsyncClient(trust_env=False, follow_redirects=False, verify=False)
+        task = loop.create_task(exchange(client))  # copies this thread's context: current_op() resolves inside
+        op = current_op()
+        # Emergency Stop / module OFF / open-mode OFF cancels the pending socket operation mid-call, but only for
+        # a cancellable tool; a non-cancellable one is left to finish within its total deadline.
+        if op is not None and op.cancellable:
+            running_loop = loop
+
+            def cancel_call() -> Any:  # runs in a gate thread, or inline in this one
+                nonlocal stopped
+                with lock:
+                    stopped = True
+                    was_sent = sent
+                try:
+                    running_loop.call_soon_threadsafe(task.cancel)
+                except RuntimeError:  # the loop is already closed: the call has ended
+                    pass
+                if was_sent:  # tools/call already sent: production keeps running, the stop is not verified
+                    return {"status": "STOP_INCOMPLETE"}
+                return True
+            op.on_cancel(cancel_call)
+        expired = loop.run_until_complete(_supervise(task, client, deadline))
+        if expired and (not task.done() or task.cancelled()
+                        or not isinstance(task.exception(), (type(None), Cancelled))):
+            raise _DeadlineExceeded()
+        if task.cancelled():  # cancelled by the gate callback
+            return _unknown("HTTP_ERROR_AFTER_SEND") if sent else _down("HTTP_ERROR")
+        early, status, msg = task.result()
+        if early is not None:
+            return early
     except Cancelled:
         raise
     except Exception as exc:
-        if expired.is_set() or isinstance(exc, (httpx.TimeoutException, _DeadlineExceeded)):
+        if isinstance(exc, (httpx.TimeoutException, _DeadlineExceeded)) or time.monotonic() >= deadline:
             return _unknown("TIMEOUT_AFTER_SEND") if sent else _down("TIMEOUT")
         if isinstance(exc, httpx.ConnectError):
             return _down("CONNECT_FAILED")
@@ -192,10 +242,11 @@ def _call_production(tool: str, arguments: dict[str, Any], read_timeout_s: float
             return _unknown(code + "_AFTER_SEND") if sent else _down(code)
         return _unknown("BRIDGE_FAILED_AFTER_SEND") if sent else _down("BRIDGE_FAILED")
     finally:
-        with lock:
-            finished = True
-        if timer is not None:
-            timer.cancel()
+        if loop is not None:
+            try:
+                loop.close()  # does not wait for executor threads or abandoned tasks
+            except Exception:
+                pass
     if status != 200:
         return _unknown(f"HTTP_{status}_AFTER_SEND")
     if not isinstance(msg, dict):
