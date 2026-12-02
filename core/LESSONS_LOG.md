@@ -1,0 +1,256 @@
+# Lessons log
+
+Append-only history of mistakes, shortcomings and successful decisions.
+
+## 2026-10-20 -- wip snapshot without disturbing a running service
+
+- **Kind:** SUCCESS
+- **Facts:** the snapshot branch was created in place (no checkout of other content), so the running `personal_dc.server` and its tunnel kept working.
+- **Rule for next time:** list running processes whose command line points into the folder before any checkout or merge in it.
+
+## 2026-10-23 -- Sustained health probe before supervisor restart
+
+- **Kind:** SHORTCOMING
+- **Facts:** `logs/autostart-20261023.log` has 14 `supervised_runtime_failure` events in one day, six followed by `owned_process_stop_timeout` and `supervisor_fatal`. The supervisor restarted the whole stack on one failed 5 s probe.
+- **Root cause:** the supervised loop treated a single probe failure as an outage, and a forced stop waited only 5 s. Author-level design gap; the existing Pester suite covered the single probe but not restart sensitivity, so tests did not catch it.
+- **Caught by:** operator report of a ChatGPT HTTP 429, then log analysis. Cause of each individual probe failure is still unproven (backend logs of those windows were rotated by the restarts).
+- **Rule for next time:** a restart that drops live connections needs a multi-sample failure criterion and a stop wait longer than the worst observed exit time. Keep backend logs across supervisor restarts so the first failure stays diagnosable.
+
+## 2026-10-23 -- Restarting the supervisor: Stop-ScheduledTask did not stop it
+
+- **Kind:** SHORTCOMING
+- **Facts:** after `Stop-ScheduledTask Personal_DC_V2_Tunnel` the task state was `Ready` but the old supervisor (PowerShell PID 15544, started 17:48 by the recovery task) kept running; the next `Start-ScheduledTask` logged `duplicate_instance_refused`. The old supervisor then restarted its children and the tunnel missed its 45 s readiness window once (`supervised_runtime_failure` at 18:04:35). Stopping PID 15544 and starting the task again gave a new supervisor (PID 43360, 18:05:11, after the script edit) with `tunnel_ready` at 18:05:28.
+- **Root cause:** the supervisor can be started by the recovery task outside the main task's instance, so the main task's state does not show it. Author assumption not verified before the restart.
+- **Rule for next time:** to apply a supervisor script change, find the real `start-autostart.ps1` PowerShell process, stop it, then start the task; confirm the new process creation time is later than the script file's modification time.
+
+## 2026-11-01 -- Gateway stability: blocking sync tools, tight startup deadlines, SSH tools
+
+- **Kind:** FAILURE
+- **Facts:** `logs/autostart-20261101.log` shows 15 `supervised_runtime_failure` events on 2026-11-01 (12:32-12:51 and 14:54-15:02 outages, backoff up to 300 s each). FastMCP 1.29 calls sync tools inline on the event loop (`FuncMetadata.call_fn_with_arg_validation`), so any slow tool blocks the MCP health probe. The backend needed ~30-65 s to bind while the machine was CPU-saturated (Norton `model_host.exe` at ~55% of 20 cores, 127 pwsh and 163 conhost processes) against a fixed 30 s deadline; the tunnel needed more than 45 s. `recover-autostart.ps1` logged 52 `recovery_failed` (0xE9 console buffer) under headless conhost.
+- **Root cause:** every deadline was tuned for an idle machine, sync tools shared the event loop with the probe, and a failed start escalated to a 300 s backoff, so each blip became a multi-minute outage that clients saw as errors/429. The 2026-10-23 fix only made the probe multi-sample.
+- **Caught by:** operator complaint ("keeps failing with 429"); layer that missed it: author (no load assumption) and tests (Pester covers single probes, not a saturated host).
+- **Rule for next time:** run blocking tools in worker threads (`_tool` wrapper in `personal_dc/server.py`), size startup deadlines for a loaded host (backend/tunnel 180 s, probe 15 s, backoff cap 30 s), raise child priority to AboveNormal, and set `$ProgressPreference = "SilentlyContinue"` in scripts that run under `conhost --headless`. Restart the supervisor by stopping the real `start-autostart.ps1` PowerShell process (see 2026-10-23), and never restart a production gateway repeatedly while the host is saturated: each restart cost minutes of downtime.
+- **Own mistake:** I restarted the supervisor three times in a row to apply successive deadline edits instead of batching the edits first; each restart took the gateway down for several minutes.
+- **Root cause (added):** both scheduled tasks were registered with Task Scheduler's default priority 7 (BelowNormal), so on the saturated host the supervisor itself needed minutes just to log `supervisor_starting`. Fixed live (priority 3 on `Personal_DC_V2_Tunnel` and `Personal_DC_V2_Tunnel_Recovery`) and in `scripts/install-autostart.ps1` (`-Priority 3`).
+
+## 2026-11-01 -- HTTP 429 on the ChatGPT app DC_MCP: a tunnel with no client
+- **Kind:** SHORTCOMING
+- **Facts:** the 2026-10-23 entry blamed the 429 on gateway-side effects of local flapping and never identified which tunnel returned it. The operator's tunnel list on 2026-11-01 showed a second Personal DC tunnel (`DC_MCP`, tunnel_6ac6060b...) that no local profile served.
+- **Root cause:** the consolidation on 2026-10-20 kept one tunnel profile (`personal-dc` -> `DC_MCP2`); the older ChatGPT app still pointed at the unserved tunnel. Layer that missed it: author (I inferred the cause from local logs for several rounds instead of asking for the ChatGPT-side tunnel/app list).
+- **Rule for next time:** for a 429/unreachable report, first map each ChatGPT app to its tunnel id and check a local client exists for every tunnel id; ask for the tunnel list screenshot at once.
+
+## 2026-11-01 -- Built a second tunnel before confirming the operator wanted the old app
+- **Kind:** SHORTCOMING
+- **Facts:** I attached a client to tunnel DC_MCP and committed it (00b090b); the operator then said they had already deleted that app and only use DC_MCP2.
+- **Root cause:** I treated "fix the 429" as "make every listed tunnel work" instead of asking which ChatGPT app the operator actually uses. Layer that missed it: author.
+- **Rule for next time:** when several apps/tunnels exist, confirm which one is in use before building anything for the others.
+
+## 2026-12-01 -- Backup restore check: wrong end-of-line setting and a leftover temp folder
+- **Kind**: SHORTCOMING
+- **Facts**: the first `backup_and_verify.py verify` forced `core.autocrlf=false` for the restore checkout, so 150 files differed only in CRLF/LF, and `shutil.rmtree(ignore_errors=True)` silently left the restore folder because git pack files are read-only on Windows.
+- **Root cause**: I assumed the repository used LF checkouts without reading `git config core.autocrlf` (true, system level), and I hid the delete error. Layer that caught it: author, from the verify report fields.
+- Rule next time: a restore check reproduces the original checkout settings (read them from the source repo) and never swallows cleanup errors; make the check fail on a tampered copy before trusting a PASS.
+
+## 2026-12-01 -- Cancelled ADB call reported as an adb failure
+- **Kind**: SHORTCOMING
+- **Facts**: live test: android was switched OFF 42 ms after `adb_screenrecord` was admitted; the watcher cancelled the operation 114 ms later and killed the child, but the call returned `ADB_FAILED:devices` instead of `CANCELLED`.
+- **Root cause**: `proc.run` left its wait loop when the killed child exited and never looked at the cancel flag afterwards; the gate wrapper turned the resulting error into a tool error. Layer that caught it: live acceptance run through the MCP client (audit timestamps showed the order).
+- Rule next time: after any wait on a cancellable child, check the cancel flag before interpreting the exit code, and map any error of an already-cancelled operation to CANCELLED.
+
+## 2026-12-01 -- Tool resolution and catalog classification defects found by the live smoke run
+- **Kind**: SHORTCOMING
+- **Facts**: first live smoke run 24/30: bare `whoami` resolved to Git's `usr\bin\whoami.EXE` (so it was treated as unknown and needed an approval), git read commands needed an approval because the repo has `core.hooksPath`, `flutter`/`docker` resolved to extension-less POSIX scripts (WinError 193), and `desktop_windows` failed because the EnumWindows callback returned False to stop early.
+- **Root cause**: I wrote the resolver and catalog without running them against this workstation's PATH and git config; the pywin32 EnumWindows contract (False = error) was not checked. Layer that caught it: live smoke run (scripts_v2/ext_smoke.py) through the MCP client.
+- Rule next time: resolve bare system tool names to System32 explicitly, prefer .exe/.bat/.cmd over extension-less files, and run every new tool once through the real client before writing it up.
+
+## 2026-12-01 -- Tray icon constant missing in pywin32
+- **Kind**: SHORTCOMING
+- **Facts**: the first tray start raised `AttributeError: module 'win32con' has no attribute 'IDI_SHIELD'` in the icon thread; the panel window still opened, so only the log showed it.
+- **Root cause**: I assumed every Win32 constant is exported by win32con. Layer that caught it: live start of the tray with its log read back.
+- Rule next time: read the background log of every new GUI process right after start; use numeric Win32 constants when pywin32 does not export them.
+
+## 2026-12-01 -- Functional tests 103/103 and two client/state defects
+- **Kind**: SUCCESS
+- **Facts**: functional-test-reviewer wrote 103 tests from EXT-02/03/04/06 criteria (tests_ext/test_ext02_control_state.py, test_ext03_gate.py, test_ext04_terminal.py, test_ext06_filesystem.py), 103 passed in 88 s, no code bug; it noted `ControlStore.update` read the returned status after releasing the lock (fixed). The live MCP client timed out (httpx 30 s default) on a Gradle build while the server-side op kept running and stayed visible in status.json.
+- **Root cause**: why it worked: tests were derived from the criteria and design section 7, isolated in a temp state dir. The client defect: I kept the mcp client default timeout for long tools.
+- Rule next time: long tools (builds, integration tests) are called with a client timeout that covers the tool's own timeout.
+
+## 2026-12-01 -- Review round 2 found real bypasses the author and the first tests missed
+- **Kind**: FAILURE
+- **Facts**: four reviewers found 4 BLOCKER and 17 MAJOR issues after 103 functional tests and a 30/30 live smoke were green: a renamed .bat ran as a catalog git command, file tools could write the extension's own code (imported lazily by the backend holding the keys), desktop input could open a console and self-approve, the "read-only" ADB shell allowed `cmd package uninstall` and `dumpsys battery set`, approvals bound a path but not the file content, and Emergency Stop failed when the audit write failed. All 32 fixes applied; 171 tests and the live bypass attempts pass.
+- **Root cause**: I classified by file name and command prefix instead of the resolved executable and full argument shape, treated the repository as a normal writable scope, and ordered audit before the state write. The first tests were written from the acceptance criteria, which did not name adversarial bypasses. Layer that caught it: agent review (security, code, reliability, silent-failure).
+- Rule next time: for any allowlist, test the adversarial forms first (renamed binary, extra subcommand words, `..`, shell metacharacters, swap after approval), deny writes to the running code and interpreter, and never let a logging failure block a safety stop.
+
+## 2026-12-01 -- Round-2 fixes left a planted-binary bypass and an unmediated desktop path
+- **Kind**: SHORTCOMING
+- **Facts**: the round-2 fix trusted any .exe inside "trusted" tool folders, but those folders are inside the default writable file scope, so an agent could plant `git.exe` there; desktop input refused only consoles, the Run dialog and win+r, leaving Task Manager "Run new task" and Start search. Round 3 write-protects the tool folders, ties each command to its folder, and makes desktop input routine only for owner-listed programs.
+- **Root cause**: I checked "where the binary lives" without checking "who can write there", and answered an unmediated capability with a block list. Layer that caught it: security-reviewer fix check (round 3), confirmed by code-reviewer for the desktop path.
+- Rule next time: a trust decision based on a path is only valid when that path is outside every writable scope; for a capability that can launch arbitrary programs, use an owner allowlist or per-call approval, never a block list.
+
+## 2026-12-01 -- A per-callback timeout made Emergency Stop slower than its criterion
+- **Kind**: SHORTCOMING
+- **Facts**: round 3 bounded each cancel callback at 2 s but still ran callbacks and ops one after another; the G5 test then measured 4.06 s from Emergency Stop to the cancelled job (criterion 2 s). Fixed by cancelling all ops in parallel with one shared deadline; two regression runs 250/250.
+- **Root cause**: a fix for "a hung callback stalls the watcher" was written per item instead of per batch, so timeouts added up. Layer that caught it: the existing functional test G5 in a full named-file run.
+- Rule next time: any timeout inside a loop over N items is a budget for the whole loop, not per item; run items in parallel against one deadline when a safety stop depends on them.
+
+## 2026-12-01 -- Moving work into threads moved its errors out of sight
+- **Kind**: SHORTCOMING
+- **Facts**: round-4 parallel cancellation ran GATE.cancel in bare threads; an exception there no longer reached the watcher's error counter and the op stayed marked cancelled with no callbacks run. silent-failure-hunter found it on the fix check; now each worker catches, counts, audits CANCEL_FAILED and re-arms the op (6 new tests, 256 pass).
+- **Root cause**: I parallelised the call without carrying over the error handling the serial path got from its caller. Layer that caught it: silent-failure-hunter (fix-check review).
+- Rule next time: when a call moves into a thread, give the thread target its own try/except that reports to the same counters and audit as the old caller, and restore any state set before the failure.
+
+## 2026-12-01 -- EXT-04 code committed under another story ID
+- **Kind**: SHORTCOMING
+- **Facts**: the ledger had EXT-04 as todo at sprint end although its code and tests existed, because the module was committed together with another story.
+- **Root cause**: I grouped several stories per commit and used one `Task:` trailer. Layer that caught it: ledger status at sprint close.
+- Rule next time: one story per commit, or commit each module with its own `Task:` trailer as soon as it is done.
+
+## 2026-12-01 -- EXT-06 code committed under another story ID
+- **Kind**: SHORTCOMING
+- **Facts**: the ledger had EXT-06 as todo at sprint end although its code and tests existed, because the module was committed together with another story.
+- **Root cause**: I grouped several stories per commit and used one `Task:` trailer. Layer that caught it: ledger status at sprint close.
+- Rule next time: one story per commit, or commit each module with its own `Task:` trailer as soon as it is done.
+
+## 2026-12-01 -- EXT-07 code committed under another story ID
+- **Kind**: SHORTCOMING
+- **Facts**: the ledger had EXT-07 as todo at sprint end although its code and tests existed, because the module was committed together with another story.
+- **Root cause**: I grouped several stories per commit and used one `Task:` trailer. Layer that caught it: ledger status at sprint close.
+- Rule next time: one story per commit, or commit each module with its own `Task:` trailer as soon as it is done.
+
+## 2026-12-01 -- EXT-08 code committed under another story ID
+- **Kind**: SHORTCOMING
+- **Facts**: the ledger had EXT-08 as todo at sprint end although its code and tests existed, because the module was committed together with another story.
+- **Root cause**: I grouped several stories per commit and used one `Task:` trailer. Layer that caught it: ledger status at sprint close.
+- Rule next time: one story per commit, or commit each module with its own `Task:` trailer as soon as it is done.
+
+## 2026-12-01 -- EXT-10 code committed under another story ID
+- **Kind**: SHORTCOMING
+- **Facts**: the ledger had EXT-10 as todo at sprint end although its code and tests existed, because the module was committed together with another story.
+- **Root cause**: I grouped several stories per commit and used one `Task:` trailer. Layer that caught it: ledger status at sprint close.
+- Rule next time: one story per commit, or commit each module with its own `Task:` trailer as soon as it is done.
+
+## 2026-12-01 -- Fix-check rounds converged after five passes
+- **Kind**: SUCCESS
+- **Facts**: review rounds 2-6 found 4 + 1 + 2 + 1 + 0 BLOCKER/MAJOR; each round only re-checked the previous fixes, and the last round found only MINORs. 256 named functional tests, 30/30 live smoke, live bypass attempts and both phones stayed green through every round.
+- **Root cause**: why it worked: each fix round was small, re-tested by functional-test-reviewer, re-checked by the reviewer who raised it, and committed separately so every verdict is bound to a commit.
+- Rule next time: after a large review, run narrow fix-check rounds by the raising reviewer only, and stop when a round returns no BLOCKER/MAJOR.
+
+## 2026-12-01 -- Traceability rows written from memory overstated test coverage
+- **Kind**: SHORTCOMING
+- **Facts**: two of five traceability rows named tests that do not cover the module (desktop in test_ext13, mod_system in test_ext03); code-reviewer found it by searching the test files.
+- **Root cause**: I wrote the rows from the regression reports instead of grepping the test files. Layer that caught it: code-reviewer.
+- Rule next time: every "tests:" claim in a document is checked with a grep for the module import in the named test file before commit.
+
+## 2026-12-01 -- External review found a missing common boundary that six local rounds did not
+- **Kind**: FAILURE
+- **Facts**: after six local review rounds GPT-PM round 1 still found 8 BLOCKER and 19 MAJOR issues; the root cause was architectural: each tool implemented its own subset of authorization, scope and cancellation (dedicated git/ssh/compose/android tools bypassed the checks the terminal path had). A live check after the fixes also found an Android 8 regression (`readlink -f`).
+- **Root cause**: the local fix-check rounds looked only at previous fixes, never at "is every entry point behind the same rule"; tests were per tool. Layer that caught it: GPT-PM adversarial sweep over the whole mechanism.
+- Rule next time: for a gate design, list every entry point that can start a process, write files or reach a device, and prove each goes through the same admission, scope and cancellation path before the first review round; re-run live device checks on the oldest supported OS after touching device shell code.
+
+## 2026-12-01 -- A fix-check round found that round-1 fixes closed the reported case but not its class
+- **Kind**: SHORTCOMING
+- **Facts**: GPT-PM round 2 reopened 16 findings: for example the pinned resolver existed but ssh/scp still went through the legacy runner, the trust manifest ignored git-ignored files, compose validation checked declared volumes but not their real content.
+- **Root cause**: each round-1 fix was written against the exact scenario in the finding; nobody grepped for the other call sites of the same mechanism. Layer that caught it: GPT-PM round 2.
+- Rule next time: after fixing a finding, grep the repository for every other user of the same unsafe primitive (bare executable names, status-based manifests, declared-only validation) and fix or list them before the fix check.
+
+## 2026-12-01 -- Git Bash rewrote device paths in a live command
+- **Kind**: SHORTCOMING
+- **Facts**: `ext_test_state.py scope android_device_dirs /storage/...` run from Git Bash stored `C:/Program Files/Git/storage/...`; the product refused every transfer with DEVICE_PATH_OUTSIDE_SCOPE (correct), and the cause was found by reading the stored scope. The scope setter also accepts a value that is not an absolute device path.
+- **Root cause**: MSYS path conversion of arguments starting with `/`. Layer that caught it: live check.
+- Rule next time: set `MSYS_NO_PATHCONV=1` for any shell command that passes POSIX-style device paths from Git Bash; the scope-value validation gap is backlog item 12.
+
+## 2026-12-01 -- A refusal raised before the final rename left the temp file behind
+- **Kind**: SHORTCOMING
+- **Facts**: `scope.publish(replace=True)` cleaned its temp file only on OSError, but the new pre-publication check raises ValueError/Cancelled; functional-test-reviewer's tests found it (4 failures) before GPT-PM did.
+- **Root cause**: the implementer added a new refusal inside an old `except OSError` block without checking which exceptions the new call raises. Layer that caught it: tests.
+- Rule next time: cleanup of a temp artifact belongs in `finally` / `except BaseException`; when a new call is added inside a try block, list the exception types it can raise.
+
+## 2026-12-01 -- A fail-closed inventory was flaky on the real machine because its output outgrew a cap
+- **Kind**: SHORTCOMING
+- **Facts**: after the round-4 fixes the live smoke failed twice (`process_kill` refused with PROTECTED_INVENTORY_UNAVAILABLE about half of the time); 663 unit tests were green. The PowerShell process list with full command lines was ~400 KB and was cut by the runner's output cap; direct runs of the same query passed, so the flake only showed through the server path.
+- **Root cause**: the round-2 inventory was written and tested with small fakes; nobody measured its real output size. Layer that caught it: live smoke, not tests or reviewers.
+- Rule next time: every external-command query that feeds a fail-closed decision gets a test with the real command, a size bound well below the runner cap and a measured margin; run the live smoke after every fix batch and never trust one green run of an intermittent path (run it twice).
+
+## 2026-12-01 -- Five external review rounds: each fix opened an adjacent gap of the same class
+- **Kind**: SHORTCOMING
+- **Facts**: findings per round 27, 16, 11, 6, 4; most late findings were incomplete coverage of an accepted mechanism (a reservation not held over every staging write, a probe not shared by every caller, a fallback that bypassed a new check), not new ideas.
+- **Root cause**: each fix was verified against its reported scenario; the new mechanism was not applied by a systematic sweep over every call site that creates a temp file, probes a process or reads durable state. Layer that caught it: GPT-PM fix checks.
+- Rule next time: when a fix introduces a shared primitive (reservation, probe, durable read), grep every call site of the old pattern in the same batch and list them in the disposition; a fallback to in-memory state is never evidence for a durability check.
+
+## 2026-12-02 -- Evidence kept in a store owned by the code under supervision gets erased by that code
+- **Kind**: SHORTCOMING
+- **Facts**: the round-5 fix kept the process identities for the final check in a per-call snapshot; the legacy stop removed an unverifiable orphan from the very records the snapshot was built from, so the second attempt had nothing to verify (found by GPT-PM round 6, not by our tests, which covered only the first attempt).
+- **Root cause**: the unresolved-identity evidence lived in the legacy component's data. Layer that caught it: GPT-PM fix check.
+- Rule next time: evidence that a supervised component may erase belongs in a store owned by the supervisor; a test for "retry after failure" must run the second attempt after the failing component has already mutated its records.
+
+## 2026-12-02 -- A durable-evidence rule needs a call-site sweep, not a fix per path
+- **Kind**: SHORTCOMING
+- **Facts**: round 6 added the durable registry only to the path the reviewer named; GPT-PM round 7 then found three other call sites (failed registry write, `command_cancel`, startup retention) that could still erase the evidence first.
+- **Root cause**: the invariant "register before any destructive legacy call" was implemented per path; no one listed all calls of the legacy functions. Same class as the round-5 lesson; the grep was skipped again. Layer that caught it: GPT-PM.
+- Rule next time: state the invariant as "no call to X unless Y first", grep every call of X in the same change, and cover each with a test that spies the order (an AST test that X is only called from the guarded helper).
+
+## 2026-12-02 -- Partial success of a guard must not authorise the destructive step
+- **Kind**: SHORTCOMING
+- **Facts**: the round-7 sweep registered what it could parse and moved on; a record with one valid and one malformed identity was therefore treated as handled and retention deleted it (GPT-PM round 8). The test covered only fully unparseable JSON.
+- **Root cause**: "found at least one identity" was used as the success condition instead of "the record is fully valid". Layer that caught it: GPT-PM.
+- Rule next time: a guard before a destructive step passes only when the whole object is verified; partial results go to the failure list. Add a test with a mixed valid/invalid object for every guard that parses input.
+
+## 2026-12-02 -- A re-implemented guard must copy every check of the original guard
+- **Kind**: SHORTCOMING
+- **Facts**: the extension sweep reproduced the legacy record-id check but not the legacy Windows-owner check, so GPT-PM round 9 found that a foreign-account record could be imported and terminated before the legacy guard ran.
+- **Root cause**: the legacy `stop_managed` guards were not listed when the sweep was written; each round copied only the check the reviewer named. Layer that caught it: GPT-PM.
+- Rule next time: when a wrapper takes over an action of a legacy function, list every precondition of that function first and add one test per precondition on the new path.
+
+## 2026-12-02 -- A required test matrix must exist as a file, not only as scattered regressions
+- **Kind**: SHORTCOMING
+- **Facts**: the task demanded testing every module in ON/OFF states; for nine rounds the tests were per-finding regressions, and the operator had to ask where the module tests were. No explicit 14-switch matrix existed.
+- **Root cause**: coverage was driven by reviewer findings, not by the requirement list. Layer that caught it: operator.
+- Rule next time: derive one test file per explicit requirement list from the task text at the start, and map each requirement to a test in the evidence document.
+
+## 2026-12-02 -- A guard must be applied at every source of the guarded data, not at the first one found
+- **Kind**: SHORTCOMING
+- **Facts**: round 9 added the owner check to the in-memory record and to the sweep; GPT-PM round 10 found two other sources of termination identities (the re-read durable record and registry entries from an earlier run) that bypassed it.
+- **Root cause**: the fix was scoped to the call the reviewer named; the sources of the identities were not listed. Same class as the round-5 and round-7 lessons. Layer that caught it: GPT-PM.
+- Rule next time: when adding a check on data that feeds a destructive action, list every source of that data (memory, disk, registry, retry state) and add one test per source before committing.
+
+## 2026-12-02 -- An early `continue` for the clean case is a bypass of every later guard
+- **Kind**: SHORTCOMING
+- **Facts**: the owner guard was added after the sweep's "verified-clean terminal record" shortcut, so a clean foreign-owner record skipped it while its registry entry still held a live orphan (GPT-PM round 11, fourth ownership round in a row).
+- **Root cause**: each round patched the branch the reviewer named instead of walking the whole function for every exit path. Layer that caught it: GPT-PM.
+- Rule next time: when a new guard is added to a loop body, list every `continue`/`return` before it and decide for each whether the guard must run first; test each exit path with the bad input.
+
+## 2026-12-02 -- After a bypass finding, enumerate all exits yourself before the next review
+- **Kind**: SUCCESS
+- **Facts**: after the round-11 finding the whole `_register_store` loop was walked for every `continue` and found one more unguarded exit (directory without meta.json), closed in the same batch with tests instead of waiting for another round.
+- **Why it worked**: the fix was driven by the list of exits, not by the reviewer's example.
+- Rule next time: on any bypass finding, enumerate all exits of the function and close every one in one commit.
+
+## 2026-12-02 -- Evidence preserved for one start must be preserved for the next start
+- **Kind**: SHORTCOMING
+- **Facts**: rounds 9-11 stopped automatic termination for ownership-rejected ids, but the legacy retention that ran afterwards could delete the rejected record, turning its registry entry into a registry-only identity at the next start (GPT-PM round 12). The tests spied retention and used records inside the retention period, so the sequence over two starts was never run.
+- **Root cause**: guard tested for one start only, and a destructive legacy step was replaced by a spy. Layer that caught it: GPT-PM.
+- Rule next time: for any "refuse and keep the evidence" rule, run the real destructive neighbour (retention, pruning) over two consecutive starts with an expired record, in an isolated state dir.
+
+## 2026-12-02 -- Gate a destructive step on proof of success, not on the absence of one named error
+- **Kind**: SHORTCOMING
+- **Facts**: the retention guard checked for the single error code REGISTRY_ENTRY_NOT_OWNED, so any other failure of the registry pass (unreadable registry) let retention delete the evidence (GPT-PM round 13).
+- **Root cause**: a deny-list of errors instead of a positive condition "every protective step completed". Layer that caught it: GPT-PM.
+- Rule next time: a destructive step runs only when every protective step reports success; compute one `all_protections_ok` flag and test each protective step failing on its own.
+
+## 2026-12-02 -- `exists()` style helpers hide access errors; use them only where absence is the safe answer
+- **Kind**: SHORTCOMING
+- **Facts**: `os.path.lexists` and `Path.is_dir` return False on access errors; the registry loader treated that as "no registry", the safe-looking empty answer that unlocks retention (GPT-PM round 14). The same pattern existed in the startup sweep.
+- **Root cause**: the helper was chosen for convenience; nobody asked what happens when it lies. Layer that caught it: GPT-PM.
+- Rule next time: in a protective path read or stat the file directly and treat only FileNotFoundError as absence; grep the module for `exists(`, `lexists(`, `is_file(`, `is_dir(` when adding a guard.
+
+## 2026-12-02 -- A set built by a loop is only usable if the loop completed
+- **Kind**: SHORTCOMING
+- **Facts**: `rejected` was filled while the store sweep ran; when the sweep aborted with an exception the set was partial, yet the registry pass used it as the list of ids NOT to terminate (found by the sprint reviewer after 15 GPT-PM rounds, not by GPT-PM).
+- **Root cause**: the failure path of the producer was not considered when its output became a safety allow-list input. Layer that caught it: sprint reviewer (silent-failure-hunter), which ran only after GPT-PM approval.
+- Rule next time: run the sprint reviewers before the first GPT-PM round, not after the last; any collection built incrementally must carry a "complete" flag that consumers check.
+
+## 2026-12-02 -- Check the push gates before the last review round, not after it
+- **Kind**: SHORTCOMING
+- **Facts**: the push gates (receipt review, no automatic CI trigger) were first met after GPT-PM had approved ee12ddd; the CI trigger inherited from main forced a new commit and one more review round.
+- **Root cause**: gates were read only when pushing. Layer that caught it: pre-push hook.
+- Rule next time: at sprint start list `.github/workflows` triggers and the push hooks, and fix them in the first sprint commit.

@@ -1,9 +1,8 @@
 name: CI
 
 on:
-  push:
-    branches: ["main"]
-  pull_request:
+  # Operator rule: automatic CI is switched off; run manually through workflow_dispatch only.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -29,7 +28,7 @@ jobs:
 
       - name: Compile
         shell: pwsh
-        run: python -m compileall -q personal_dc run_server.py
+        run: python -m compileall -q personal_dc dc_v2 scripts_v2 run_server.py
 
       - name: Test
         shell: pwsh

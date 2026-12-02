@@ -1,6 +1,7 @@
 param()
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"   # progress rendering needs a console buffer; headless conhost has none (0xE9)
 Add-Type -AssemblyName System.Security
 if (-not ("PersonalDC.ProcessJob" -as [type])) {
     Add-Type -TypeDefinition @'
@@ -131,7 +132,7 @@ function Test-McpHealth {
 
     try {
         $initialized = Invoke-RestMethod -Method Post -Uri $BackendUrl -Headers $headers `
-            -ContentType "application/json" -Body $initializeBody -TimeoutSec 5
+            -ContentType "application/json" -Body $initializeBody -TimeoutSec 15
         if (-not $initialized.result.protocolVersion) { return $false }
 
         $headers["MCP-Protocol-Version"] = [string]$initialized.result.protocolVersion
@@ -142,7 +143,7 @@ function Test-McpHealth {
             params = @{ name = "health"; arguments = @{} }
         } | ConvertTo-Json -Compress -Depth 6
         $response = Invoke-RestMethod -Method Post -Uri $BackendUrl -Headers $headers `
-            -ContentType "application/json" -Body $callBody -TimeoutSec 5
+            -ContentType "application/json" -Body $callBody -TimeoutSec 15
         if ($response.result.structuredContent.ok -eq $true) { return $true }
         if ($response.result.content.Count -gt 0 -and $response.result.content[0].text) {
             $content = $response.result.content[0].text | ConvertFrom-Json
@@ -155,10 +156,19 @@ function Test-McpHealth {
     return $false
 }
 
+function Test-McpHealthSustained {
+    # A single slow probe must not trigger a restart that drops live connections.
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        if (Test-McpHealth) { return $true }
+        if ($attempt -lt 5) { Start-Sleep -Seconds 3 }
+    }
+    return $false
+}
+
 function Test-TunnelReady {
     try {
-        $health = Invoke-WebRequest -UseBasicParsing -Uri ($TunnelHealthBase + "/healthz") -TimeoutSec 3
-        $ready = Invoke-WebRequest -UseBasicParsing -Uri ($TunnelHealthBase + "/readyz") -TimeoutSec 3
+        $health = Invoke-WebRequest -UseBasicParsing -Uri ($TunnelHealthBase + "/healthz") -TimeoutSec 10
+        $ready = Invoke-WebRequest -UseBasicParsing -Uri ($TunnelHealthBase + "/readyz") -TimeoutSec 10
         return ($health.Content.Trim() -eq "live" -and $ready.Content.Trim() -eq "ready")
     }
     catch {
@@ -172,7 +182,7 @@ function Stop-OwnedProcess($Process, [string]$Name) {
         $Process.Refresh()
         if (-not $Process.HasExited) {
             Stop-Process -Id $Process.Id -Force -ErrorAction Stop
-            $exited = $Process.WaitForExit(5000)
+            $exited = $Process.WaitForExit(15000)
             $Process.Refresh()
             if (-not $exited -or -not $Process.HasExited) {
                 try { Write-Event "ERROR" "owned_process_stop_timeout" @{ name = $Name; pid = $Process.Id } } catch { }
@@ -194,6 +204,9 @@ function Start-ManagedProcess([string]$FilePath, [string[]]$Arguments, [string]$
         -RedirectStandardOutput $Stdout -RedirectStandardError $Stderr
     try {
         [PersonalDC.ProcessJob]::Assign($JobHandle, $process.Handle)
+        # On a CPU-saturated workstation (an AV scanner can hold every core) a Normal-priority child starves and
+        # misses the startup deadlines; AboveNormal keeps the gateway responsive. Best effort only.
+        try { $process.PriorityClass = [Diagnostics.ProcessPriorityClass]::AboveNormal } catch { }
         return $process
     }
     catch {
@@ -202,6 +215,7 @@ function Start-ManagedProcess([string]$FilePath, [string[]]$Arguments, [string]$
     }
 }
 
+try { (Get-Process -Id $PID).PriorityClass = [Diagnostics.ProcessPriorityClass]::AboveNormal } catch { }
 try {
     Write-Event "INFO" "supervisor_starting" @{ repository = $Repo; task = "Personal_DC_V2_Tunnel" }
 
@@ -242,7 +256,7 @@ try {
             $BackendErr = Get-PersonalDCLogPath -Directory $LogDirectory -Stream "backend.stderr" -TimestampUtc ([DateTime]::UtcNow)
             $Backend = Start-ManagedProcess $Python @("-m", "personal_dc.server") $Repo $BackendOut $BackendErr
 
-            $backendDeadline = (Get-Date).AddSeconds(30)
+            $backendDeadline = (Get-Date).AddSeconds(180)
             $backendReady = $false
             do {
                 Start-Sleep -Milliseconds 500
@@ -250,7 +264,7 @@ try {
                 if ($Backend.HasExited) { throw "Personal DC backend exited during startup with code $($Backend.ExitCode)." }
                 $backendReady = Test-McpHealth
             } until ($backendReady -or (Get-Date) -ge $backendDeadline)
-            if (-not $backendReady) { throw "Personal DC Streamable HTTP initialize/health check did not succeed within 30 seconds." }
+            if (-not $backendReady) { throw "Personal DC Streamable HTTP initialize/health check did not succeed within 180 seconds." }
             Write-Event "INFO" "backend_ready" @{ endpoint = $BackendUrl; protocol = "streamable-http"; tool = "health" }
 
             $protected = [IO.File]::ReadAllBytes($SecretPath)
@@ -276,7 +290,7 @@ try {
             $Tunnel = Start-ManagedProcess $Client @("run", "--profile", "personal-dc") $Repo $TunnelOut $TunnelErr
             $env:CONTROL_PLANE_API_KEY = $null
 
-            $tunnelDeadline = (Get-Date).AddSeconds(45)
+            $tunnelDeadline = (Get-Date).AddSeconds(180)
             $tunnelReady = $false
             do {
                 Start-Sleep -Seconds 1
@@ -284,7 +298,7 @@ try {
                 if ($Tunnel.HasExited) { throw "Secure MCP Tunnel exited during startup with code $($Tunnel.ExitCode)." }
                 $tunnelReady = Test-TunnelReady
             } until ($tunnelReady -or (Get-Date) -ge $tunnelDeadline)
-            if (-not $tunnelReady) { throw "Secure MCP Tunnel did not report live and ready within 45 seconds." }
+            if (-not $tunnelReady) { throw "Secure MCP Tunnel did not report live and ready within 180 seconds." }
             Write-Event "INFO" "tunnel_ready" @{ health_endpoint = $TunnelHealthBase; profile = "personal-dc" }
             $healthySince = Get-Date
             $nextChildLogCleanupUtc = [DateTime]::UtcNow.AddMinutes(1)
@@ -309,7 +323,7 @@ try {
                 $Tunnel.Refresh()
                 if ($Backend.HasExited) { throw "Personal DC backend exited with code $($Backend.ExitCode)." }
                 if ($Tunnel.HasExited) { throw "Secure MCP Tunnel exited with code $($Tunnel.ExitCode)." }
-                if (-not (Test-McpHealth)) { throw "Personal DC MCP health check failed." }
+                if (-not (Test-McpHealthSustained)) { throw "Personal DC MCP health check failed." }
                 if (-not (Test-TunnelReady)) { throw "Secure MCP Tunnel health or readiness check failed." }
                 if (((Get-Date) - $healthySince).TotalMinutes -ge 5) {
                     $FailureCount = 0
@@ -341,7 +355,7 @@ try {
             continue
         }
 
-        $delay = [Math]::Min(300, [Math]::Pow(2, [Math]::Min($FailureCount, 8)) * 5)
+        $delay = [Math]::Min(30, [Math]::Pow(2, [Math]::Min($FailureCount, 8)) * 5)
         Write-Event "WARN" "restart_backoff" @{ consecutive_failures = $FailureCount; seconds = [int]$delay }
         Start-Sleep -Seconds ([int]$delay)
     }

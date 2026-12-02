@@ -21,6 +21,7 @@ $SupervisorSettings = New-ScheduledTaskSettingsSet `
     -MultipleInstances IgnoreNew `
     -AllowStartIfOnBatteries `
     -DontStopIfGoingOnBatteries `
+    -Priority 3 `
     -ExecutionTimeLimit ([TimeSpan]::Zero)
 
 $RecoveryAction = New-HiddenPowerShellTaskAction $RecoveryScript
@@ -44,6 +45,7 @@ $RecoverySettings = New-ScheduledTaskSettingsSet `
     -MultipleInstances Parallel `
     -AllowStartIfOnBatteries `
     -DontStopIfGoingOnBatteries `
+    -Priority 3 `
     -ExecutionTimeLimit (New-TimeSpan -Seconds 30)
 
 # Register the recovery task first. Its global mutex and state check make its

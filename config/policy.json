@@ -21,5 +21,22 @@
     "npm",
     "npm.cmd"
   ],
-  "blocked_command_patterns": []
+  "blocked_command_patterns": [],
+  "ssh_hosts": {
+    "vmi3591507": {"host": "167.86.75.163", "user": "root", "key": "~/.ssh/id_ed25519", "port": 22},
+    "vmi3515346": {"host": "169.58.193.106", "user": "root", "key": "~/.ssh/vmc_collector_vps", "port": 22},
+    "vmi3310527": {"host": "5.104.81.27", "user": "root", "key": "~/.ssh/trading_bot", "port": 22}
+  },
+  "ssh_blocked_command_patterns": [
+    "(^|[\\s;&|(`])(rm|rmdir|unlink|shred|truncate|wipefs|mkfs(\\.\\w+)?|fdisk|parted)(\\s|$)",
+    "\\bfind\\b.*\\s-delete\\b",
+    "\\bdd\\b.*\\bof=",
+    "(^|[\\s;&|(`])(shutdown|reboot|poweroff|halt|init\\s+[06])(\\s|$)",
+    "\\bsystemctl\\s+(poweroff|reboot|halt|kexec)\\b",
+    "\\bdocker\\s+(system\\s+prune|volume\\s+(rm|prune)|rm|rmi|container\\s+(rm|prune)|image\\s+(rm|prune))\\b",
+    "\\bgit\\s+(clean\\b|reset\\s+--hard|push\\b.*(--delete|--force|-f\\b))",
+    "(?i)\\b(drop|truncate)\\s+(table|database|schema)\\b",
+    ">\\s*/dev/(sd|nvme|vd)",
+    ":\\(\\)\\s*\\{"
+  ]
 }

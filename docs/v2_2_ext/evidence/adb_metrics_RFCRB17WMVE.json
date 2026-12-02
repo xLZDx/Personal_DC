@@ -1,0 +1,65 @@
+{
+ "isError": false,
+ "result": {
+  "serial": "RFCRB17WMVE",
+  "cpu_busy_pct": 3.5,
+  "loadavg": "13.44 13.60 14.23 1/5275 20246",
+  "memory": {
+   "total_mb": 7200,
+   "available_mb": 2784
+  },
+  "battery": {
+   "level_pct": 79,
+   "temperature_c": 29.3,
+   "status": "4",
+   "health": "2",
+   "plugged_usb": true,
+   "plugged_ac": false,
+   "voltage_mv": 4098
+  },
+  "temperatures": [
+   {
+    "name": "SUBBAT",
+    "type": 2,
+    "celsius": 0.0,
+    "status": 0
+   },
+   {
+    "name": "SUBBATRAW",
+    "type": 2,
+    "celsius": 0.0,
+    "status": 0
+   },
+   {
+    "name": "AP",
+    "type": 0,
+    "celsius": 29.0,
+    "status": 0
+   },
+   {
+    "name": "PA",
+    "type": 5,
+    "celsius": 29.1,
+    "status": 0
+   },
+   {
+    "name": "BAT",
+    "type": 2,
+    "celsius": 29.3,
+    "status": 0
+   },
+   {
+    "name": "USB",
+    "type": 4,
+    "celsius": 29.3,
+    "status": 0
+   },
+   {
+    "name": "SKIN",
+    "type": 3,
+    "celsius": 29.5,
+    "status": 0
+   }
+  ]
+ }
+}

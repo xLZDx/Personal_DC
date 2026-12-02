@@ -25,7 +25,7 @@ if ($parseErrors.Count -gt 0) {
 }
 
 # Load helper functions for isolated probes and fixture logging. Never execute the supervisor's startup loop.
-$helperNames = @('Write-Event', 'Redact-Message', 'Test-PortFree', 'Test-McpHealth', 'Test-TunnelReady')
+$helperNames = @('Write-Event', 'Redact-Message', 'Test-PortFree', 'Test-McpHealth', 'Test-McpHealthSustained', 'Test-TunnelReady')
 foreach ($functionAst in $ast.FindAll({
     param($node)
     $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
@@ -50,6 +50,20 @@ $script:PortGuardAst = $ast.FindAll({
         $node.Extent.Text -match 'Test-PortFree\s+\$port' -and
         $node.Extent.Text -match '18765' -and $node.Extent.Text -match '18080'
 }, $true) | Select-Object -First 1
+
+$script:HealthFailureIfAst = $ast.FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.IfStatementAst] -and
+        $node.Extent.Text -match 'Personal DC MCP health check failed\.'
+}, $true) | Select-Object -First 1
+$script:HealthFailureIfText = if ($script:HealthFailureIfAst) { $script:HealthFailureIfAst.Extent.Text } else { '' }
+
+$script:StopOwnedProcessAst = $ast.FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq 'Stop-OwnedProcess'
+}, $true) | Select-Object -First 1
+$script:StopOwnedProcessText = if ($script:StopOwnedProcessAst) { $script:StopOwnedProcessAst.Extent.Text } else { '' }
 
 $script:RuntimeFailureCatchAst = $ast.FindAll({
     param($node)
@@ -122,6 +136,43 @@ Describe 'Personal DC autostart recovery probes' {
 
         $script:InitializeHasProtocol = $false
         (Test-McpHealth) | Should Be $false
+    }
+
+    It 'sustained health returns true on the first successful attempt without sleeping' {
+        Mock Test-McpHealth { $true }
+        Mock Start-Sleep { }
+        (Test-McpHealthSustained) | Should Be $true
+        Assert-MockCalled Test-McpHealth -Exactly 1 -Scope It
+        Assert-MockCalled Start-Sleep -Exactly 0 -Scope It
+    }
+
+    It 'sustained health tolerates one failed probe and returns true on the second attempt' {
+        $script:SustainedAttempts = 0
+        Mock Test-McpHealth { $script:SustainedAttempts++; return ($script:SustainedAttempts -ge 2) }
+        Mock Start-Sleep { }
+        (Test-McpHealthSustained) | Should Be $true
+        Assert-MockCalled Test-McpHealth -Exactly 2 -Scope It
+        Assert-MockCalled Start-Sleep -Exactly 1 -Scope It
+    }
+
+    It 'sustained health returns false only after three failed probes with two sleeps between them' {
+        Mock Test-McpHealth { $false }
+        Mock Start-Sleep { }
+        (Test-McpHealthSustained) | Should Be $false
+        Assert-MockCalled Test-McpHealth -Exactly 3 -Scope It
+        Assert-MockCalled Start-Sleep -Exactly 2 -Scope It
+    }
+
+    It 'supervisor loop uses the sustained health check at the health failure site' {
+        $script:HealthFailureIfAst | Should Not Be $null
+        $script:HealthFailureIfText | Should Match 'Test-McpHealthSustained'
+        $script:HealthFailureIfText | Should Not Match 'Test-McpHealth(?!Sustained)'
+    }
+
+    It 'waits 15 seconds for an owned process to exit after stopping it' {
+        $script:StopOwnedProcessAst | Should Not Be $null
+        $script:StopOwnedProcessText | Should Match 'WaitForExit\(15000\)'
+        $script:StopOwnedProcessText | Should Not Match 'WaitForExit\(5000\)'
     }
 
     It 'requires both tunnel liveness and readiness endpoints' {
