@@ -330,3 +330,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Root cause**: each rewrite of a long procedure creates new wording gaps; a gap count that does not reach zero is expected for prose.
 - Rule next time: fix a procedure finding when it can cause an irreversible mistake; for wording gaps stop at 0 BLOCKER / 0 MAJOR, backlog the rest and disclose them in the review packet.
 
+## 2026-12-02 -- "If it throws, nothing changed" was written without reading the API's failure modes
+- **Kind**: SHORTCOMING
+- **Facts**: the procedure used [IO.File]::Replace with a $null backup and claimed a failure leaves the destination untouched; ReplaceFileW can fail with error 1176 and lose the destination when no backup is given. Found by GPT-PM in round 4, after two internal reviews had accepted the step.
+- **Root cause**: I assumed a replace primitive is all-or-nothing instead of reading its documented failure conditions, and the sprint reviewer checked the flow, not the API contract. Layer that caught it: GPT-PM.
+- Rule next time: for a runbook step that replaces or deletes a production file, read the failure table of the OS primitive, never write "nothing changed" after a failed call, and always inspect the real state (exists, hash) before the next action.
+
