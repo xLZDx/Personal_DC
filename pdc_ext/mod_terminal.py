@@ -705,6 +705,8 @@ def _register_store(failed: list[dict[str, Any]], rejected: set[Any] | None = No
                 continue
             meta_file = directory / "meta.json"
             if not os.path.lexists(meta_file):
+                if rejected is not None:  # PM-S1-18-R12: the owner of this id cannot be verified; its registry
+                    rejected.add(directory.name)  # entries are never terminated automatically
                 continue  # nothing recorded; retention ignores a directory without meta.json
             meta = read_json(meta_file, None) if meta_file.is_file() else None
         except Exception as exc:

@@ -218,3 +218,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the owner guard was added after the sweep's "verified-clean terminal record" shortcut, so a clean foreign-owner record skipped it while its registry entry still held a live orphan (GPT-PM round 11, fourth ownership round in a row).
 - **Root cause**: each round patched the branch the reviewer named instead of walking the whole function for every exit path. Layer that caught it: GPT-PM.
 - Rule next time: when a new guard is added to a loop body, list every `continue`/`return` before it and decide for each whether the guard must run first; test each exit path with the bad input.
+
+## 2026-12-02 -- After a bypass finding, enumerate all exits yourself before the next review
+- **Kind**: SUCCESS
+- **Facts**: after the round-11 finding the whole `_register_store` loop was walked for every `continue` and found one more unguarded exit (directory without meta.json), closed in the same batch with tests instead of waiting for another round.
+- **Why it worked**: the fix was driven by the list of exits, not by the reviewer's example.
+- Rule next time: on any bypass finding, enumerate all exits of the function and close every one in one commit.
