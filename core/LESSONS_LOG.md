@@ -242,3 +242,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: `os.path.lexists` and `Path.is_dir` return False on access errors; the registry loader treated that as "no registry", the safe-looking empty answer that unlocks retention (GPT-PM round 14). The same pattern existed in the startup sweep.
 - **Root cause**: the helper was chosen for convenience; nobody asked what happens when it lies. Layer that caught it: GPT-PM.
 - Rule next time: in a protective path read or stat the file directly and treat only FileNotFoundError as absence; grep the module for `exists(`, `lexists(`, `is_file(`, `is_dir(` when adding a guard.
+
+## 2026-12-02 -- A set built by a loop is only usable if the loop completed
+- **Kind**: SHORTCOMING
+- **Facts**: `rejected` was filled while the store sweep ran; when the sweep aborted with an exception the set was partial, yet the registry pass used it as the list of ids NOT to terminate (found by the sprint reviewer after 15 GPT-PM rounds, not by GPT-PM).
+- **Root cause**: the failure path of the producer was not considered when its output became a safety allow-list input. Layer that caught it: sprint reviewer (silent-failure-hunter), which ran only after GPT-PM approval.
+- Rule next time: run the sprint reviewers before the first GPT-PM round, not after the last; any collection built incrementally must carry a "complete" flag that consumers check.

@@ -640,15 +640,17 @@ def reconcile_orphans() -> dict[str, Any]:
 
     stopped: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
+    sweep_aborted = False
     rejected: set[Any] = set()  # ids whose record failed the ownership / id validation (PM-S1-18-R10)
     try:  # PM-S1-18-R7: register every unresolved store record BEFORE dc_v2 recovery / retention can prune it
         swept = _register_store(failed, rejected)
     except Exception as exc:
         swept = False
+        sweep_aborted = True  # `rejected` may be incomplete: the registry pass must not terminate anything
         failed.append({"record": "procs", "status": "UNVERIFIABLE", "error": f"SWEEP_FAILED:{type(exc).__name__}"})
     inspected = False  # PM-S1-18-R13: retention requires a COMPLETE, successful inspection of the registry
     try:  # PM-S1-18-R6: registered identities first, even when dc_v2 no longer lists them or the record is gone
-        inspected = _reconcile_registry(stopped, failed, rejected) is True  # explicit success only (R14 hardening)
+        inspected = _reconcile_registry(stopped, failed, rejected, terminate=not sweep_aborted) is True  # explicit success only (R14 hardening)
     except Exception as exc:
         failed.append({"record": "unresolved-procs.json", "status": "UNVERIFIABLE",
                        "error": f"REGISTRY_FAILED:{type(exc).__name__}"})
@@ -783,7 +785,7 @@ def _register_store(failed: list[dict[str, Any]], rejected: set[Any] | None = No
 
 
 def _reconcile_registry(stopped: list[dict[str, Any]], failed: list[dict[str, Any]],
-                        rejected: set[Any] | None = None) -> bool:
+                        rejected: set[Any] | None = None, terminate: bool = True) -> bool:
     """Terminate by identity every registered identity not proven gone, re-probe, and drop the proven ones.
     Unresolved ones (id and pid only) and a corrupt registry go to ``failed`` (startup is refused).
     Returns False when the registry could not be inspected completely (unreadable registry, or an id whose
@@ -797,6 +799,10 @@ def _reconcile_registry(stopped: list[dict[str, Any]], failed: list[dict[str, An
     for mid, rows in data.items():
         if rejected and mid in rejected:  # PM-S1-18-R10: ownership rejected: never terminate automatically
             failed.append({"id": mid, "status": "UNVERIFIABLE", "error": "REGISTRY_ENTRY_NOT_OWNED"})
+            continue
+        if not terminate:  # PM-S1-18-R15: the sweep aborted, ownership of this id is unknown: no termination
+            failed.append({"id": mid, "status": "UNVERIFIABLE", "error": "SWEEP_ABORTED_NO_TERMINATION"})
+            complete = False
             continue
         try:
             if any(_probe(p, c) not in _GONE for p, c, _e, _r in rows):
