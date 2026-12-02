@@ -22,6 +22,22 @@ TOKEN = "ab" * 32  # 64 lowercase hex, test-only value
 UP = "http://127.0.0.1:18790/mcp"
 
 
+@pytest.fixture(autouse=True)
+def _restore_proxy_logger():
+    """main()/setup_logging() attach a file handler and set propagate=False on a process-wide logger: undo it
+    after every test so caplog tests and tmp-dir cleanup (open file handle on Windows) do not depend on order."""
+    import logging
+    log = logging.getLogger("pdc_ext.tunnel_proxy")
+    handlers, level, propagate = list(log.handlers), log.level, log.propagate
+    yield
+    for h in list(log.handlers):
+        if h not in handlers:
+            log.removeHandler(h)
+            h.close()
+    log.setLevel(level)
+    log.propagate = propagate
+
+
 # ------------------------------------------------------------------ ASGI driver
 HOST = "127.0.0.1:18791"
 
@@ -1190,23 +1206,21 @@ def test_migration_doc_keeps_the_supervisor_procedure():
         assert needle in doc, needle
 
 
-def test_migration_doc_orders_backup_before_cutover_and_backend_before_proxy():
-    from pathlib import Path
-    doc = (Path(__file__).resolve().parents[1] / "docs" / "v2_2_ext" / "05_MIGRATION_AND_ROLLBACK.md").read_text(
-        encoding="utf-8")
-    b = doc.index("Option B")
-    sec = doc[b:]
-    assert sec.index("Start the backend first") < sec.index("then the proxy")
-    assert sec.index("copy `personal-dc.yaml` to `personal-dc.yaml.bak-before-ext`") < sec.index("Rollback B:")
-    assert "never wildcards" in sec
-    assert "stop only the tunnel-client" in sec
-
-
 def _doc_norm(name):
     import re
     from pathlib import Path
     t = (Path(__file__).resolve().parents[1] / "docs" / "v2_2_ext" / name).read_text(encoding="utf-8")
     return re.sub(r"\s+", " ", t)
+
+
+def test_migration_doc_orders_backup_before_cutover_and_backend_before_proxy():
+    # whitespace-normalised: the phrases wrap across lines in the markdown source
+    doc = _doc_norm("05_MIGRATION_AND_ROLLBACK.md")
+    sec = doc[doc.index("Option B"):]
+    assert sec.index("Start the backend first") < sec.index("then the proxy")
+    assert sec.index("copy `personal-dc.yaml` to `personal-dc.yaml.bak-before-ext`") < sec.index("Rollback B:")
+    assert "never wildcards" in sec
+    assert "stop only the tunnel-client" in sec
 
 
 def _rollback_b_section():
@@ -1294,3 +1308,133 @@ def test_real_fastmcp_backend_through_forwarder_in_tmp_state():
             assert '"result"' in r.text and "serverInfo" in r.text
             bad = httpx.post(url, json=init, headers={**hdr, "host": "evil.example"}, timeout=30)
             assert bad.status_code == 403
+
+
+# ------------------------------------------------------------------ 14. rejection log file (pythonw has no stderr)
+def _free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _flush_proxy_log():
+    import logging
+    for h in logging.getLogger("pdc_ext.tunnel_proxy").handlers:
+        h.flush()
+
+
+def _start_main(monkeypatch, state):
+    started = _no_uvicorn(monkeypatch)
+    (state / "secrets" / "client-token.dpapi").write_bytes(dpapi_protect(TOKEN.encode("ascii")))
+    port = _free_port()
+    monkeypatch.setattr(tp, "PROXY_PORT", port)
+    tp.main()
+    return started, port
+
+
+def test_log_path_is_under_the_state_dir_not_the_repo(state):
+    from pathlib import Path
+    p = tp.log_path()
+    assert p == state / "run" / "tunnel-proxy.log"
+    repo = Path(__file__).resolve().parents[1]
+    assert repo not in p.resolve().parents
+
+
+def test_main_creates_log_file_and_rejected_host_lands_in_it_without_secrets(monkeypatch, state):
+    _, port = _start_main(monkeypatch, state)
+    log = tp.log_path()
+    assert log.is_file()
+    up = Upstream()
+    res = run(call(forwarder(up), make_scope(host="evil.example", headers=[
+        ("authorization", f"Bearer {TOKEN}"), ("cookie", "sid=SECRETCOOKIE")]), b"{}"))
+    assert res.status == 403 and up.requests == []
+    _flush_proxy_log()
+    text = log.read_text(encoding="utf-8")
+    assert f"forwarder starting on 127.0.0.1:{port}" in text
+    assert text.count("rejected HOST_NOT_ALLOWED") == 1
+    assert "evil.example" in text
+    low = text.lower()
+    assert TOKEN not in text and "bearer" not in low and "authorization" not in low
+    assert "SECRETCOOKIE" not in text and "cookie" not in low
+
+
+def test_repeated_main_and_setup_logging_do_not_duplicate_rejection_lines(monkeypatch, state):
+    for _ in range(3):
+        _start_main(monkeypatch, state)
+    tp.setup_logging()
+    tp.setup_logging()
+    res = run(call(forwarder(Upstream()), make_scope(host="evil.example"), b"{}"))
+    assert res.status == 403
+    _flush_proxy_log()
+    text = tp.log_path().read_text(encoding="utf-8")
+    assert text.count("rejected HOST_NOT_ALLOWED") == 1, text
+    import logging
+    files = [h for h in logging.getLogger("pdc_ext.tunnel_proxy").handlers if isinstance(h, logging.FileHandler)]
+    assert len(files) == 1
+
+
+def test_setup_logging_does_not_leak_into_root_logger(state, capsys):
+    import logging
+    tp.setup_logging()
+    assert logging.getLogger("pdc_ext.tunnel_proxy").propagate is False
+    run(call(forwarder(Upstream()), make_scope(host="evil.example"), b"{}"))
+    assert "rejected" not in capsys.readouterr().err
+
+
+# ------------------------------------------------------------------ 15. Option B procedure guidance cannot be removed silently
+def _option_b():
+    doc = _doc_norm("05_MIGRATION_AND_ROLLBACK.md")
+    return doc[doc.index("## Option B"):]
+
+
+def _step(a, b):
+    sec = _option_b()
+    return sec[sec.index(a):sec.index(b)]
+
+
+def test_doc_step1_requires_clean_ports_listener_identity_log_and_token_restart_and_names_silent_outage():
+    s = _step("1. Own lifecycle", "2. Readiness")
+    assert "nothing listens on 18790 or 18791" in s or "require that nothing listens on 18790 or 18791" in s
+    assert "Get-NetTCPConnection -LocalPort 18790,18791 -State Listen" in s
+    assert "PID, start time and command line `-m pdc_ext.tunnel_proxy`" in s
+    assert "%LOCALAPPDATA%\\Personal_DC_Ext\\run\\tunnel-proxy.log" in s
+    assert "reads the backend token only when it starts" in s
+    assert "restart the proxy task after every backend token change and after `owner init`" in s
+    assert 'stays "ready"' in s and "without any alarm" in s and "502/401" in s
+    assert "The supervisor does not watch these two tasks" in s
+    assert s.index("nothing listens on 18790 or 18791") < s.index("Start the backend first")
+
+
+def test_doc_step3_cutover_backup_hash_url_pid_and_pass_criteria():
+    s = _step("3. Cutover", "4. Rollback B:")
+    assert "refuse to continue if `personal-dc.yaml.bak-before-ext` already exists" in s
+    assert "SHA-256" in s and "http://127.0.0.1:18765/mcp" in s
+    assert "tunnel-client PID and start time" in s
+    assert "read the file back and confirm the new url" in s
+    assert "NEW PID" in s and "`tunnel_ready`" in s
+    assert "extension-only tool (for example `control_status`)" in s
+    assert "97 tools" in s
+    assert "/readyz" in s and "status-autostart.ps1" in s
+    assert "these two pass on either target, so they are not proof" in s
+    assert s.index("refuse to continue") < s.index("copy `personal-dc.yaml`") < s.index("Change only that `url`")
+    assert s.index("SHA-256") < s.index("Change only that `url`")
+
+
+def test_doc_rollback_b_restores_verifies_hash_url_new_pid_and_production_tool():
+    s = _rollback_b_section()
+    assert "copy `personal-dc.yaml.bak-before-ext` over `personal-dc.yaml`" in s
+    assert "assert that the file hash equals the recorded one" in s
+    assert "the url is `http://127.0.0.1:18765/mcp`" in s
+    assert "NEW tunnel-client PID" in s and "`tunnel_ready`" in s
+    assert "production-only tool (an H3/AEVE tool) answers through the tunnel" in s
+
+
+def test_doc_abandoned_promotion_disables_tasks_before_stopping_forwarder_and_rechecks_after_90s():
+    s = _rollback_b_section()
+    assert "in this order, because the tasks restart on failure" in s
+    first = s.index("first disable the two Ext tasks")
+    stop = s.index("then stop the running forwarder")
+    assert first < stop
+    assert s.index("Get-NetTCPConnection -LocalPort 18791 -State Listen") > first
+    assert "Repeat the listener check after 90 seconds to prove that nothing restarted" in s
+    assert s.index("Repeat the listener check after 90 seconds") > stop

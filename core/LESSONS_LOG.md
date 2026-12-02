@@ -280,3 +280,15 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Root cause**: I argued from the MCP protocol in general instead of reading this server's FastMCP configuration; I treated a log line as trustworthy input. Layer that caught it: GPT-PM.
 - Rule next time: before writing "not exploitable because X" grep the configuration for X; an operator procedure never derives trust from data an attacker can produce, and "disable" is not "stop".
 
+## 2026-12-02 -- A procedure step that relies on a log line must prove the log exists and the check must be able to fail
+- **Kind**: SHORTCOMING
+- **Facts**: the migration text told the owner to read a rejection log line that was never written anywhere visible (no handler, pythonw has no stderr), and its pass checks (/readyz, status script) pass on both the old and the new target.
+- **Root cause**: I wrote the procedure from the design and did not run each step's observation against the real process model. Layer that caught it: sprint reviewer (silent-failure-hunter) after GPT-PM had accepted the earlier wording.
+- Rule next time: for every operator step name the observation that distinguishes success from failure, check that the observation exists in the real runtime (handler, stream, PID), and order teardown steps so a restart policy cannot undo them.
+
+
+## 2026-12-02 -- A setup function that adds a logging handler must be idempotent
+- **Kind**: FAILURE
+- **Facts**: my first setup_logging() added a new file handler on every call, so repeated calls or main() runs printed each rejection several times (the test agent reproduced 5 identical lines); fixed by tagging the handler and replacing an earlier tagged one. Test run: 151 passed.
+- **Root cause**: I wrote the helper for the single-start case and did not think about repeated calls. Layer that caught it: the test agent, with a repeat-call test.
+- Rule next time: any function that registers a process-wide resource (handler, hook, listener) gets a repeat-call test in the same commit.

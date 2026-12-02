@@ -42,32 +42,51 @@ Procedure:
 1. Own lifecycle for the new processes (two NEW scheduled tasks, no existing task is edited), at logon with
    restart on failure, working dir = the checkout of the approved head: `Personal_DC_Ext_Backend`
    (`pythonw -m pdc_ext.server`) and `Personal_DC_Ext_Proxy` (`pythonw -m pdc_ext.tunnel_proxy`, 127.0.0.1:18791).
-   Start the backend first (it creates the token file), then the proxy. The supervisor does not watch these two:
-   if they are down the tunnel stays "ready" but calls fail (HTTP 502), so check them after every reboot.
-2. Readiness BEFORE the tunnel is touched: `GET http://127.0.0.1:18790/healthz` and `.../18791/healthz` return 200;
-   `PDC_EXT_PORT=18791 python scripts_v2/ext_mcp_client.py list` (97 tools, proves the forwarder injects the
-   token); `python scripts_v2/ext_smoke.py` all PASS; `python scripts_v2/ext_mcp_client.py raw-noauth` 401/401/200.
-3. Cutover (owner confirms): copy `personal-dc.yaml` to `personal-dc.yaml.bak-before-ext`; change only
-   `mcp.server_urls[0].url` to `http://127.0.0.1:18791/mcp`; stop only the tunnel-client child process, then the
-   supervisor restarts the stack on the new target. Verify: `scripts\status-autostart.ps1`, tunnel `/readyz` on
-   18080, tool discovery and one real call from ChatGPT.
+   Before the first start require that nothing listens on 18790 or 18791 (`Get-NetTCPConnection -LocalPort
+   18790,18791 -State Listen` returns nothing), otherwise an old process would answer the readiness checks. Start
+   the backend first (it creates the token file), then the proxy. After the start, check that the listener on
+   18791 is the process the task started (PID, start time and command line `-m pdc_ext.tunnel_proxy`). The
+   forwarder writes its own warnings to `%LOCALAPPDATA%\Personal_DC_Ext\run\tunnel-proxy.log` (there is no
+   stderr under pythonw). The proxy reads the backend token only when it starts: restart the proxy task after
+   every backend token change and after `owner init`. The supervisor does not watch these two tasks: if they are
+   down, or the token is stale, the tunnel stays "ready" and calls fail (HTTP 502/401) without any alarm, so check
+   them after every reboot and after every restart; a recurring `PDC_EXT_PORT=18791 python
+   scripts_v2/ext_mcp_client.py list` probe that writes its result to a file is the only automatic detector.
+2. Readiness BEFORE the tunnel is touched: `GET http://127.0.0.1:18790/healthz` and `.../18791/healthz` return 200
+   (they only say the processes are alive); `PDC_EXT_PORT=18791 python scripts_v2/ext_mcp_client.py list` is the
+   real gate (97 tools, proves the forwarder injects the token); `python scripts_v2/ext_smoke.py` all PASS;
+   `python scripts_v2/ext_mcp_client.py raw-noauth` 401/401/200.
+3. Cutover (owner confirms). Before: refuse to continue if `personal-dc.yaml.bak-before-ext` already exists; copy
+   `personal-dc.yaml` to `personal-dc.yaml.bak-before-ext`; record its SHA-256, the original
+   `mcp.server_urls[0].url` (`http://127.0.0.1:18765/mcp`) and the tunnel-client PID and start time. Change only
+   that `url` to `http://127.0.0.1:18791/mcp`, read the file back and confirm the new url. Stop only the tunnel-client
+   child whose PID you recorded; the supervisor then restarts the stack on the new target. Pass criteria (all of
+   them): the tunnel-client has a NEW PID that started after the edit; the supervisor log shows `tunnel_ready`
+   after the restart (log directory: `$LogDirectory` in `scripts/start-autostart.ps1`); `scripts\status-autostart.ps1`
+   and tunnel `/readyz` on 18080 are healthy (these two pass on either target, so they are not proof); a call
+   THROUGH the tunnel returns an extension-only tool (for example `control_status`) and discovery lists 97 tools.
+   If the supervisor is dead (`supervisor_fatal` in its log) nothing was switched: restore the file and start it.
    The forwarder rejects any Host or Origin that is not on its allow-list (default: loopback authorities for
    18791, no Origin; this is the DNS-rebinding defence). If the tunnel forwards another Host or an Origin, the
-   proxy task logs `rejected HOST_NOT_ALLOWED '<value>'` (or ORIGIN_NOT_ALLOWED). That log line is UNTRUSTED: the
+   proxy log (`tunnel-proxy.log`) shows `rejected HOST_NOT_ALLOWED '<value>'` (or ORIGIN_NOT_ALLOWED), and every
+   ChatGPT call fails with 403 while `/healthz` stays 200. That log line is UNTRUSTED: the
    value comes from whoever sent the request (a browser page can produce the same line). Never add a value
    because it appears in the log. Add an authority to `PDC_EXT_PROXY_ALLOWED_HOSTS` /
    `PDC_EXT_PROXY_ALLOWED_ORIGINS` only after independent confirmation that it belongs to the legitimate tunnel
    transport (tunnel-client documentation or its own admin UI/logs on 18080, or a request you made yourself
    through the tunnel while no other client was active). Use exact values, never wildcards, never `null`
    (an opaque Origin), never a public site name. If safe compatibility cannot be established, run Rollback B.
-4. Rollback B: copy `personal-dc.yaml.bak-before-ext` over `personal-dc.yaml`, stop only the tunnel-client
-   child (the supervisor restarts the stack on the original target), verify with `scripts\status-autostart.ps1`
-   and production tool discovery. If the promotion is abandoned also stop the running forwarder and verify that
+4. Rollback B: copy `personal-dc.yaml.bak-before-ext` over `personal-dc.yaml`, then assert that the file hash equals
+   the recorded one and that the url is `http://127.0.0.1:18765/mcp`; stop only the tunnel-client child (record its
+   PID first; the supervisor restarts the stack on the original target). Pass criteria: a NEW tunnel-client PID,
+   `tunnel_ready` in the supervisor log, and a production-only tool (an H3/AEVE tool) answers through the tunnel.
+   If the promotion is abandoned also do this, in this order, because the tasks restart on failure: first disable
+   the two Ext tasks, then stop the running forwarder and verify that
    nothing listens on 18791 any more (`Get-NetTCPConnection -LocalPort 18791 -State Listen` returns nothing;
    stopping the process, not only disabling the task, because a disabled scheduled task does not end its running
    process, and a leftover forwarder gives tokenless local access to the extension backend), then stop the
-   extension backend on 18790 the same way unless you deliberately keep it under Option A, and disable the
-   two Ext tasks. If the repository
+   extension backend on 18790 the same way unless you deliberately keep it under Option A. Repeat the listener
+   check after 90 seconds to prove that nothing restarted. If the repository
    itself is damaged: restore procedure in `00_BACKUP_AND_RESTORE.md` (backup `20261201-155214_0b3a3ec0f0`,
    and the pre-promotion backup `20261202-040711_eecb5ca36b`).
 

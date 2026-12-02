@@ -243,6 +243,27 @@ class Forwarder:
         raise exc
 
 
+def log_path():
+    return state_root() / "run" / "tunnel-proxy.log"
+
+
+def setup_logging() -> None:
+    """Write the forwarder's own warnings to a file: under pythonw there is no stderr, so a rejection would be invisible."""
+    import logging.handlers
+
+    path = log_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handler = logging.handlers.RotatingFileHandler(path, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    handler._pdc_proxy_file = True  # idempotent: a repeated call replaces its own handler instead of doubling lines
+    for old in [h for h in LOG.handlers if getattr(h, "_pdc_proxy_file", False)]:
+        LOG.removeHandler(old)
+        old.close()
+    LOG.setLevel(logging.INFO)
+    LOG.addHandler(handler)
+    LOG.propagate = False
+
+
 def _port_free(port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         try:
@@ -265,6 +286,8 @@ def main() -> None:
         token = read_token()
     except ProxyError as exc:
         raise SystemExit(f"REFUSED: {exc}")
+    setup_logging()
+    LOG.info("forwarder starting on 127.0.0.1:%d", PROXY_PORT)
     uvicorn.run(Forwarder(token), host="127.0.0.1", port=PROXY_PORT, log_level="warning", proxy_headers=False,
                 limit_concurrency=96, timeout_keep_alive=5)
 
