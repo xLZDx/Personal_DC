@@ -324,3 +324,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Root cause**: I wrote the checks as intentions and did not ask what input would make each one fail. Layer that caught it: sprint reviewer.
 - Rule next time: for every validation step in an operator procedure name the tool, the input it reads and one input that makes it fail; a check that only reads the thing it is about to replace (or the live copy) gates nothing.
 
+## 2026-12-02 -- Fixing every minor finding in a runbook keeps the review loop open
+- **Kind**: SHORTCOMING
+- **Facts**: after the two MAJOR procedure items were fixed, the delta-scoped reviewer returned 6 MINOR, then 3 MINOR, each time on text I had just written; I fixed the 6 (they sat on irreversible steps) and backlogged the 3 (wording only).
+- **Root cause**: each rewrite of a long procedure creates new wording gaps; a gap count that does not reach zero is expected for prose.
+- Rule next time: fix a procedure finding when it can cause an irreversible mistake; for wording gaps stop at 0 BLOCKER / 0 MAJOR, backlog the rest and disclose them in the review packet.
+
