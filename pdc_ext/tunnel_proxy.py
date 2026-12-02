@@ -21,6 +21,8 @@ import socket
 import sys
 import threading
 import time
+
+from . import runlog
 from typing import Any
 
 import httpx
@@ -84,7 +86,7 @@ class Forwarder:
         self._lock = threading.Lock()
         self._active = 0
         self._reading = 0
-        self._last_log = 0.0
+        self._last_note: dict[str, tuple[float | None, int]] = {}
 
     def _reject_reason(self, headers: list) -> tuple[str, str] | None:
         seen: dict[bytes, list[bytes]] = {}
@@ -101,11 +103,19 @@ class Forwarder:
         return None
 
     def _log_reject(self, reason: str, value: str) -> None:
+        self._note(f"rejected {reason}", ascii(value[:80]), 1.0)
+
+    def _note(self, kind: str, detail: str = "", interval: float = 10.0) -> None:
+        """Rate-limited warning per kind; the next written line says how many were suppressed meanwhile."""
         now = time.monotonic()
-        if now - self._last_log >= 1.0:
-            self._last_log = now
-            safe = "".join(c for c in value[:80] if c.isprintable())
-            LOG.warning("rejected %s %r", reason, safe)
+        with self._lock:
+            last, hidden = self._last_note.get(kind, (None, 0))
+            if last is not None and now - last < interval:
+                self._last_note[kind] = (last, hidden + 1)
+                return
+            self._last_note[kind] = (now, 0)
+        suffix = f" (+{hidden} suppressed)" if hidden else ""
+        LOG.warning("%s %s%s", kind, detail, suffix)
 
     @staticmethod
     async def _json(send: Any, status: int, body: dict[str, Any]) -> None:
@@ -165,15 +175,18 @@ class Forwarder:
             if reading:
                 self._reading += 1
         if not reading:
+            self._note("refused RATE_LIMITED", "upload cap")
             await self._json(send, 429, {"error": "RATE_LIMITED"})
             return
         try:
             try:
                 body = await asyncio.wait_for(self._body(receive), BODY_DEADLINE)
             except ProxyError:
+                self._note("refused BODY_TOO_LARGE")
                 await self._json(send, 413, {"error": "BODY_TOO_LARGE"})
                 return
             except asyncio.TimeoutError:
+                self._note("refused BODY_TIMEOUT")
                 await self._json(send, 408, {"error": "BODY_TIMEOUT"})
                 return
         finally:
@@ -186,6 +199,7 @@ class Forwarder:
             if admitted:
                 self._active += 1
         if not admitted:
+            self._note("refused RATE_LIMITED", "active cap")
             await self._json(send, 429, {"error": "RATE_LIMITED"})
             return
         try:
@@ -207,6 +221,8 @@ class Forwarder:
             nonlocal started
             async with self._client.stream(method, self._upstream, headers=headers, content=body) as resp:
                 out = [(k.lower(), v) for k, v in resp.headers.raw if k.lower() in PASS_RESPONSE]
+                if resp.status_code in (401, 403):
+                    self._note("upstream status", str(resp.status_code) + " (stale or wrong backend token?)")
                 await send({"type": "http.response.start", "status": resp.status_code, "headers": out})
                 started = True
                 async for chunk in resp.aiter_raw():
@@ -229,16 +245,20 @@ class Forwarder:
             if gone.done() and not gone.cancelled():
                 return  # the caller went away: the upstream stream is closed, the slot is released
             if not started:
+                self._note("upstream", "UPSTREAM_TIMEOUT")
                 await self._json(send, 504, {"error": "UPSTREAM_TIMEOUT"})
                 return
+            self._note("upstream", "stream aborted at the lifetime limit")
             raise RuntimeError("UPSTREAM_STREAM_ABORTED: lifetime limit")
         exc = work.exception()
         if exc is None:
             return
         if isinstance(exc, httpx.HTTPError):
             if not started:
+                self._note("upstream", "UPSTREAM_UNAVAILABLE " + type(exc).__name__)
                 await self._json(send, 502, {"error": "UPSTREAM_UNAVAILABLE"})
                 return
+            self._note("upstream", "stream aborted after the response started " + type(exc).__name__)
             raise RuntimeError("UPSTREAM_STREAM_ABORTED: upstream failed after the response started") from exc
         raise exc
 
@@ -248,20 +268,12 @@ def log_path():
 
 
 def setup_logging() -> None:
-    """Write the forwarder's own warnings to a file: under pythonw there is no stderr, so a rejection would be invisible."""
-    import logging.handlers
-
-    path = log_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handler = logging.handlers.RotatingFileHandler(path, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-    handler._pdc_proxy_file = True  # idempotent: a repeated call replaces its own handler instead of doubling lines
-    for old in [h for h in LOG.handlers if getattr(h, "_pdc_proxy_file", False)]:
-        LOG.removeHandler(old)
-        old.close()
+    """Write the forwarder's own warnings (and uvicorn's errors) to a file: under pythonw there is no stderr."""
+    runlog.setup_file_log(("pdc_ext.tunnel_proxy", "uvicorn", "uvicorn.error"), log_path(), "_pdc_proxy_file")
     LOG.setLevel(logging.INFO)
-    LOG.addHandler(handler)
     LOG.propagate = False
+    # uvicorn.error also propagates to uvicorn, which carries the same handler: no duplicate lines.
+    logging.getLogger("uvicorn.error").propagate = False
 
 
 def _port_free(port: int) -> bool:
@@ -276,20 +288,33 @@ def _port_free(port: int) -> bool:
 def main() -> None:
     import uvicorn
 
+    runlog.ensure_std_streams()  # pythonw: no stdout/stderr
     if os.name != "nt":
         raise SystemExit("Windows only")
+    try:
+        setup_logging()
+    except Exception as exc:
+        message = f"REFUSED: LOG_SETUP_FAILED {type(exc).__name__}: {exc}"
+        runlog.write_startup_error("tunnel_proxy", message)
+        raise SystemExit(message)
+
+    def refuse(message: str) -> None:
+        LOG.error(message)
+        raise SystemExit(message)
+
     if PROXY_PORT in FORBIDDEN_PORTS:
-        raise SystemExit(f"REFUSED: port {PROXY_PORT} belongs to production, the tunnel or the backend")
+        refuse(f"REFUSED: port {PROXY_PORT} belongs to production, the tunnel or the backend")
     if not _port_free(PROXY_PORT):
-        raise SystemExit(f"REFUSED: port {PROXY_PORT} is in use")
+        refuse(f"REFUSED: port {PROXY_PORT} is in use")
     try:
         token = read_token()
     except ProxyError as exc:
-        raise SystemExit(f"REFUSED: {exc}")
-    setup_logging()
+        refuse(f"REFUSED: {exc}")
+    except Exception as exc:  # DPAPI/profile problems: name the class, never the content
+        refuse(f"REFUSED: CLIENT_TOKEN_UNREADABLE {type(exc).__name__}")
     LOG.info("forwarder starting on 127.0.0.1:%d", PROXY_PORT)
     uvicorn.run(Forwarder(token), host="127.0.0.1", port=PROXY_PORT, log_level="warning", proxy_headers=False,
-                limit_concurrency=96, timeout_keep_alive=5)
+                limit_concurrency=96, timeout_keep_alive=5, log_config=None)
 
 
 if __name__ == "__main__":

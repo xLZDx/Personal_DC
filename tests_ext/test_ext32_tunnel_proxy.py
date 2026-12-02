@@ -24,18 +24,23 @@ UP = "http://127.0.0.1:18790/mcp"
 
 @pytest.fixture(autouse=True)
 def _restore_proxy_logger():
-    """main()/setup_logging() attach a file handler and set propagate=False on a process-wide logger: undo it
-    after every test so caplog tests and tmp-dir cleanup (open file handle on Windows) do not depend on order."""
+    """main()/setup_logging() attach a file handler and set propagate=False on process-wide loggers (the proxy
+    logger plus uvicorn and uvicorn.error): undo it after every test so caplog tests and tmp-dir cleanup (open
+    file handle on Windows) do not depend on order."""
     import logging
-    log = logging.getLogger("pdc_ext.tunnel_proxy")
-    handlers, level, propagate = list(log.handlers), log.level, log.propagate
+    names = ("pdc_ext.tunnel_proxy", "uvicorn", "uvicorn.error")
+    saved = {n: (list(logging.getLogger(n).handlers), logging.getLogger(n).level, logging.getLogger(n).propagate)
+             for n in names}
     yield
-    for h in list(log.handlers):
-        if h not in handlers:
-            log.removeHandler(h)
-            h.close()
-    log.setLevel(level)
-    log.propagate = propagate
+    for n in names:
+        log = logging.getLogger(n)
+        handlers, level, propagate = saved[n]
+        for h in list(log.handlers):
+            if h not in handlers:
+                log.removeHandler(h)
+                h.close()
+        log.setLevel(level)
+        log.propagate = propagate
 
 
 # ------------------------------------------------------------------ ASGI driver
@@ -1397,7 +1402,7 @@ def test_doc_step1_requires_clean_ports_listener_identity_log_and_token_restart_
     assert "nothing listens on 18790 or 18791" in s or "require that nothing listens on 18790 or 18791" in s
     assert "Get-NetTCPConnection -LocalPort 18790,18791 -State Listen" in s
     assert "PID, start time and command line `-m pdc_ext.tunnel_proxy`" in s
-    assert "%LOCALAPPDATA%\\Personal_DC_Ext\\run\\tunnel-proxy.log" in s
+    assert "`run\\tunnel-proxy.log`" in s
     assert "reads the backend token only when it starts" in s
     assert "restart the proxy task after every backend token change and after `owner init`" in s
     assert 'stays "ready"' in s and "without any alarm" in s and "502/401" in s
@@ -1409,7 +1414,7 @@ def test_doc_step3_cutover_backup_hash_url_pid_and_pass_criteria():
     s = _step("3. Cutover", "4. Rollback B:")
     assert "refuse to continue if `personal-dc.yaml.bak-before-ext` already exists" in s
     assert "SHA-256" in s and "http://127.0.0.1:18765/mcp" in s
-    assert "tunnel-client PID and start time" in s
+    assert "PID and start time of the tunnel-client" in s
     assert "read the file back and confirm the new url" in s
     assert "NEW PID" in s and "`tunnel_ready`" in s
     assert "extension-only tool (for example `control_status`)" in s
@@ -1423,7 +1428,7 @@ def test_doc_step3_cutover_backup_hash_url_pid_and_pass_criteria():
 def test_doc_rollback_b_restores_verifies_hash_url_new_pid_and_production_tool():
     s = _rollback_b_section()
     assert "copy `personal-dc.yaml.bak-before-ext` over `personal-dc.yaml`" in s
-    assert "assert that the file hash equals the recorded one" in s
+    assert "that the hash equals the recorded original" in s
     assert "the url is `http://127.0.0.1:18765/mcp`" in s
     assert "NEW tunnel-client PID" in s and "`tunnel_ready`" in s
     assert "production-only tool (an H3/AEVE tool) answers through the tunnel" in s
@@ -1438,3 +1443,725 @@ def test_doc_abandoned_promotion_disables_tasks_before_stopping_forwarder_and_re
     assert s.index("Get-NetTCPConnection -LocalPort 18791 -State Listen") > first
     assert "Repeat the listener check after 90 seconds to prove that nothing restarted" in s
     assert s.index("Repeat the listener check after 90 seconds") > stop
+
+
+# ------------------------------------------------------------------ 16. runlog: pythonw has no stdout/stderr
+def _drop_log(logger_names, tag):
+    import logging
+    for n in logger_names:
+        lg = logging.getLogger(n)
+        for h in [h for h in lg.handlers if getattr(h, tag, False)]:
+            lg.removeHandler(h)
+            h.close()
+
+
+def test_ensure_std_streams_gives_working_streams_when_pythonw_has_none(monkeypatch):
+    import sys
+    from pdc_ext import runlog
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+    runlog.ensure_std_streams()
+    created = (sys.stdout, sys.stderr)
+    try:
+        assert created[0] is not None and created[1] is not None
+        print("x", flush=True)                       # raised AttributeError on None before the fix
+        print("y", file=sys.stderr, flush=True)
+        assert callable(sys.stdout.isatty) and callable(sys.stderr.isatty)  # uvicorn's log config calls it
+    finally:
+        for st in created:
+            if st is not None:
+                st.close()
+
+
+def test_ensure_std_streams_leaves_real_streams_untouched(monkeypatch):
+    import io
+    import sys
+    from pdc_ext import runlog
+    out, err = io.StringIO(), io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", err)
+    runlog.ensure_std_streams()
+    assert sys.stdout is out and sys.stderr is err
+
+
+def test_ensure_std_streams_replaces_only_the_missing_one(monkeypatch):
+    import io
+    import sys
+    from pdc_ext import runlog
+    out = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", None)
+    runlog.ensure_std_streams()
+    try:
+        assert sys.stdout is out and sys.stderr is not None
+    finally:
+        sys.stderr.close()
+
+
+def test_uvicorn_default_logging_config_works_after_ensure_std_streams_without_streams(monkeypatch):
+    """The real crash: uvicorn's dictConfig builds a StreamHandler on sys.stdout/stderr and asks isatty()."""
+    import logging.config
+    import sys
+    from uvicorn.config import LOGGING_CONFIG
+    from pdc_ext import runlog
+    import copy
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+    runlog.ensure_std_streams()
+    created = (sys.stdout, sys.stderr)
+    try:
+        cfg = copy.deepcopy(LOGGING_CONFIG)
+        logging.config.dictConfig(cfg)  # ValueError on None streams
+    finally:
+        for st in created:
+            st.close()
+        # dictConfig replaced uvicorn's handlers with ones on the closed streams: drop them again
+        for n in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+            logging.getLogger(n).handlers.clear()
+
+
+def test_setup_file_log_creates_directory_writes_to_given_path_and_rotates_1mb_x3(tmp_path):
+    import logging
+    from pdc_ext import runlog
+    path = tmp_path / "a" / "b" / "x.log"
+    names = ("pdc_test_runlog_a",)
+    try:
+        runlog.setup_file_log(names, path, "_pdc_test_tag")
+        handlers = [h for h in logging.getLogger(names[0]).handlers if getattr(h, "_pdc_test_tag", False)]
+        assert len(handlers) == 1
+        h = handlers[0]
+        assert h.maxBytes == 1_000_000 and h.backupCount == 3
+        assert h.baseFilename == str(path)
+        assert path.parent.is_dir()
+        logging.getLogger(names[0]).warning("hello-line")
+        h.flush()
+        assert "hello-line" in path.read_text(encoding="utf-8")
+    finally:
+        _drop_log(names, "_pdc_test_tag")
+
+
+def test_setup_file_log_is_idempotent_per_tag_and_shared_across_loggers(tmp_path):
+    import logging
+    from pdc_ext import runlog
+    path = tmp_path / "x.log"
+    names = ("pdc_test_runlog_b1", "pdc_test_runlog_b2")
+    try:
+        for _ in range(3):
+            runlog.setup_file_log(names, path, "_pdc_test_tag2")
+        for n in names:
+            assert len([h for h in logging.getLogger(n).handlers if getattr(h, "_pdc_test_tag2", False)]) == 1
+        assert (logging.getLogger(names[0]).handlers[0] is logging.getLogger(names[1]).handlers[0])
+        logging.getLogger(names[0]).warning("only-once")
+        logging.getLogger(names[0]).handlers[0].flush()
+        assert path.read_text(encoding="utf-8").count("only-once") == 1
+    finally:
+        _drop_log(names, "_pdc_test_tag2")
+
+
+def test_setup_file_log_keeps_foreign_handlers_and_other_tags(tmp_path):
+    import logging
+    from pdc_ext import runlog
+    lg = logging.getLogger("pdc_test_runlog_c")
+    foreign = logging.NullHandler()
+    lg.addHandler(foreign)
+    try:
+        runlog.setup_file_log(("pdc_test_runlog_c",), tmp_path / "1.log", "_pdc_test_tag3")
+        runlog.setup_file_log(("pdc_test_runlog_c",), tmp_path / "2.log", "_pdc_test_tag4")
+        assert foreign in lg.handlers
+        assert len([h for h in lg.handlers if getattr(h, "_pdc_test_tag3", False)]) == 1
+        assert len([h for h in lg.handlers if getattr(h, "_pdc_test_tag4", False)]) == 1
+    finally:
+        _drop_log(("pdc_test_runlog_c",), "_pdc_test_tag3")
+        _drop_log(("pdc_test_runlog_c",), "_pdc_test_tag4")
+        lg.removeHandler(foreign)
+
+
+def test_setup_file_log_raises_when_directory_cannot_be_created(tmp_path):
+    from pdc_ext import runlog
+    (tmp_path / "run").write_text("a file where the directory should be")
+    with pytest.raises(OSError):
+        runlog.setup_file_log(("pdc_test_runlog_d",), tmp_path / "run" / "x.log", "_pdc_test_tag5")
+
+
+def test_write_startup_error_writes_one_line_in_temp_and_truncates_to_500(tmp_path, monkeypatch):
+    import tempfile
+    from pdc_ext import runlog
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    runlog.write_startup_error("tunnel_proxy", "REFUSED: " + "z" * 2000)
+    f = tmp_path / "pdc_ext_tunnel_proxy_startup_error.txt"  # name given in the migration doc
+    text = f.read_text(encoding="utf-8")
+    assert text.endswith("\n") and text.count("\n") == 1
+    assert len(text.rstrip("\n")) == 500 and text.startswith("REFUSED: zzz")
+    runlog.write_startup_error("server", "short")
+    assert (tmp_path / "pdc_ext_server_startup_error.txt").read_text(encoding="utf-8") == "short\n"
+
+
+def test_write_startup_error_never_raises_when_directory_is_not_writable(tmp_path, monkeypatch):
+    import tempfile
+    from pdc_ext import runlog
+    a_file = tmp_path / "plain-file"
+    a_file.write_text("x")
+    for bad in (str(a_file), str(tmp_path / "missing" / "deeper")):
+        monkeypatch.setattr(tempfile, "gettempdir", lambda bad=bad: bad)
+        runlog.write_startup_error("tunnel_proxy", "msg")  # must not raise
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: (_ for _ in ()).throw(OSError("no temp")))
+    runlog.write_startup_error("tunnel_proxy", "msg")
+
+
+# ------------------------------------------------------------------ 17. main(): log setup and refusals reach the log file
+def _flush_all_proxy_handlers():
+    import logging
+    for n in ("pdc_ext.tunnel_proxy", "uvicorn", "uvicorn.error"):
+        for h in logging.getLogger(n).handlers:
+            h.flush()
+
+
+def test_setup_logging_attaches_the_shared_handler_to_proxy_uvicorn_and_uvicorn_error(state):
+    import logging
+    tp.setup_logging()
+    shared = [h for h in logging.getLogger("pdc_ext.tunnel_proxy").handlers if getattr(h, "_pdc_proxy_file", False)]
+    assert len(shared) == 1
+    for n in ("uvicorn", "uvicorn.error"):
+        assert shared[0] in logging.getLogger(n).handlers
+    logging.getLogger("uvicorn.error").error("uvicorn-boom")
+    _flush_all_proxy_handlers()
+    assert "uvicorn-boom" in tp.log_path().read_text(encoding="utf-8")
+
+
+def test_main_with_unusable_log_path_refuses_log_setup_failed_and_never_starts_uvicorn(monkeypatch, state, tmp_path):
+    import tempfile
+    started = _no_uvicorn(monkeypatch)
+    (state / "secrets" / "client-token.dpapi").write_bytes(dpapi_protect(TOKEN.encode("ascii")))
+    (state / "run").write_text("a file where the log directory should be")
+    tmpdir = tmp_path / "tmpdir"
+    tmpdir.mkdir()
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmpdir))
+    monkeypatch.setattr(tp, "PROXY_PORT", _free_port())
+    with pytest.raises(SystemExit) as ei:
+        tp.main()
+    assert str(ei.value).startswith("REFUSED: LOG_SETUP_FAILED")
+    assert started == []
+    line = (tmpdir / "pdc_ext_tunnel_proxy_startup_error.txt").read_text(encoding="utf-8")
+    assert line.startswith("REFUSED: LOG_SETUP_FAILED") and line.count("\n") == 1
+
+
+def _refusal(monkeypatch, state, port):
+    started = _no_uvicorn(monkeypatch)
+    monkeypatch.setattr(tp, "PROXY_PORT", port)
+    with pytest.raises(SystemExit) as ei:
+        tp.main()
+    assert started == []
+    _flush_all_proxy_handlers()
+    return str(ei.value), tp.log_path().read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("port", [18765, 18790])
+def test_forbidden_port_refusal_is_also_in_the_log_file(monkeypatch, state, port):
+    msg, text = _refusal(monkeypatch, state, port)
+    assert msg.startswith("REFUSED: port") and msg in text and "ERROR" in text
+
+
+def test_port_in_use_refusal_is_also_in_the_log_file(monkeypatch, state):
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        s.listen(1)
+        msg, text = _refusal(monkeypatch, state, s.getsockname()[1])
+    assert "in use" in msg and msg in text
+
+
+def test_token_missing_refusal_is_also_in_the_log_file(monkeypatch, state):
+    msg, text = _refusal(monkeypatch, state, _free_port())
+    assert "CLIENT_TOKEN_MISSING" in msg and msg in text
+
+
+def test_token_invalid_refusal_is_also_in_the_log_file(monkeypatch, state):
+    (state / "secrets" / "client-token.dpapi").write_bytes(dpapi_protect(b"not-a-token"))
+    msg, text = _refusal(monkeypatch, state, _free_port())
+    assert "CLIENT_TOKEN_INVALID" in msg and msg in text
+    assert "not-a-token" not in text and "not-a-token" not in msg
+
+
+def test_token_unreadable_names_the_class_only_and_is_logged(monkeypatch, state):
+    def boom():
+        raise OSError("SECRET-DETAIL-C:\\Users\\x\\token")
+    monkeypatch.setattr(tp, "read_token", boom)
+    msg, text = _refusal(monkeypatch, state, _free_port())
+    assert msg == "REFUSED: CLIENT_TOKEN_UNREADABLE OSError"
+    assert msg in text and "SECRET-DETAIL" not in text and "SECRET-DETAIL" not in msg
+
+
+def test_refusal_does_not_log_forwarder_starting(monkeypatch, state):
+    _, text = _refusal(monkeypatch, state, _free_port())  # token missing
+    assert "forwarder starting" not in text
+
+
+# ------------------------------------------------------------------ 18. logging behaviour of the forwarder
+class _Capture:
+    """Collect formatted messages of the proxy logger regardless of propagate/level state."""
+
+    def __enter__(self):
+        import logging
+        self.records = []
+        outer = self
+
+        class H(logging.Handler):
+            def emit(self, record):
+                outer.records.append(record)
+
+        self.h, self.log = H(), logging.getLogger("pdc_ext.tunnel_proxy")
+        self.old_level = self.log.level
+        self.log.setLevel(logging.DEBUG)
+        self.log.addHandler(self.h)
+        return self
+
+    def __exit__(self, *exc):
+        self.log.removeHandler(self.h)
+        self.log.setLevel(self.old_level)
+
+    @property
+    def messages(self):
+        return [r.getMessage() for r in self.records]
+
+    @property
+    def text(self):
+        return "\n".join(self.messages)
+
+
+class _Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+
+@pytest.mark.parametrize("raw,escaped", [("evil\r\nX-Injected: 1", "\\r\\n"), ("evil\x00host", "\\x00"),
+                                         ("evil\x1bhost", "\\x1b")])
+def test_rejected_host_control_characters_are_logged_escaped_never_raw(raw, escaped):
+    with _Capture() as cap:
+        res = run(call(forwarder(Upstream()), make_scope(host=raw), b"{}"))
+    assert res.status == 403
+    line, = cap.messages
+    assert escaped in line
+    assert all(ch not in line for ch in ("\r", "\n", "\x00", "\x1b"))
+
+
+def test_rejected_origin_control_characters_and_non_ascii_are_logged_escaped():
+    with _Capture() as cap:
+        res = run(call(forwarder(Upstream()), make_scope(headers=[("origin", "http://\u00e9vil\r\n.example")]), b"{}"))
+    assert res.status == 403
+    line, = cap.messages
+    assert "ORIGIN_NOT_ALLOWED" in line and line.isascii()
+    assert "\r" not in line and "\n" not in line and "\\r\\n" in line
+
+
+def test_non_ascii_host_is_logged_ascii_only():
+    with _Capture() as cap:
+        run(call(forwarder(Upstream()), make_scope(host="\u00e9.example"), b"{}"))
+    line, = cap.messages
+    assert line.isascii() and "HOST_NOT_ALLOWED" in line and "\u00e9" not in line
+
+
+def test_host_with_trailing_nul_is_rejected_and_not_shown_as_the_plain_allowed_value():
+    up = Upstream()
+    with _Capture() as cap:
+        res = run(call(forwarder(up), make_scope(host="127.0.0.1:18791\x00"), b"{}"))
+    assert res.status == 403 and up.requests == []
+    line, = cap.messages
+    assert "\x00" not in line and "\\x00" in line
+    assert "'127.0.0.1:18791'" not in line and '"127.0.0.1:18791"' not in line  # not displayed as the allowed value
+
+
+def test_rejected_host_value_is_quoted_and_cut_to_80_characters():
+    with _Capture() as cap:
+        run(call(forwarder(Upstream()), make_scope(host="h" * 500), b"{}"))
+    line, = cap.messages
+    assert "h" * 80 in line and "h" * 81 not in line
+
+
+def test_throttle_is_per_kind_a_host_flood_does_not_hide_an_origin_rejection():
+    app = forwarder(Upstream())
+    with _Capture() as cap:
+        for _ in range(30):
+            assert run(call(app, make_scope(host="evil.example"), b"{}")).status == 403
+        assert run(call(app, make_scope(headers=[("origin", "http://evil.example")]), b"{}")).status == 403
+    assert sum("HOST_NOT_ALLOWED" in m for m in cap.messages) == 1
+    assert sum("ORIGIN_NOT_ALLOWED" in m for m in cap.messages) == 1
+
+
+def test_next_written_line_carries_the_suppressed_count(monkeypatch):
+    import types
+    clock = _Clock()
+    monkeypatch.setattr(tp, "time", types.SimpleNamespace(monotonic=clock.monotonic))
+    app = forwarder(Upstream())
+    with _Capture() as cap:
+        for _ in range(5):
+            run(call(app, make_scope(host="evil.example"), b"{}"))
+        assert len(cap.messages) == 1 and "suppressed" not in cap.messages[0]
+        clock.now += 2.0  # rejection interval is 1 s
+        run(call(app, make_scope(host="evil.example"), b"{}"))
+        assert len(cap.messages) == 2
+        assert cap.messages[1].endswith("(+4 suppressed)")
+        clock.now += 2.0
+        run(call(app, make_scope(host="evil.example"), b"{}"))
+    assert len(cap.messages) == 3 and "suppressed" not in cap.messages[2]  # counter was reset
+
+
+def test_suppressed_counters_are_independent_per_kind(monkeypatch):
+    import types
+    clock = _Clock()
+    monkeypatch.setattr(tp, "time", types.SimpleNamespace(monotonic=clock.monotonic))
+    app = forwarder(Upstream())
+    with _Capture() as cap:
+        for _ in range(3):
+            run(call(app, make_scope(host="evil.example"), b"{}"))
+        run(call(app, make_scope(headers=[("origin", "http://evil.example")]), b"{}"))
+        clock.now += 2.0
+        run(call(app, make_scope(headers=[("origin", "http://evil.example")]), b"{}"))
+    origin_lines = [m for m in cap.messages if "ORIGIN_NOT_ALLOWED" in m]
+    assert len(origin_lines) == 2 and "suppressed" not in origin_lines[1]
+
+
+def test_upstream_401_and_403_are_logged_with_status_rate_limited_and_without_token_or_headers():
+    for status in (401, 403):
+        up = Upstream(lambda req, s=status: R(s, b'{"error":"UNAUTHORIZED"}'))
+        app = forwarder(up)
+        with _Capture() as cap:
+            for _ in range(15):
+                assert run(call(app, make_scope(headers=[("authorization", "Bearer " + "c" * 64),
+                                                        ("mcp-session-id", "SESSIONSECRET")]), b"{}")).status == status
+        assert len(cap.messages) == 1, cap.messages
+        assert f"upstream status {status}" in cap.messages[0]
+        low = cap.text.lower()
+        assert TOKEN not in cap.text and "c" * 64 not in cap.text and "bearer" not in low
+        assert "SESSIONSECRET" not in cap.text and "authorization" not in low
+
+
+def test_upstream_200_and_other_statuses_write_no_log_line():
+    for status in (200, 404, 500):
+        up = Upstream(lambda req, s=status: R(s, b"x"))
+        with _Capture() as cap:
+            run(call(forwarder(up), make_scope(), b"{}"))
+        assert cap.messages == [], (status, cap.messages)
+
+
+def test_upstream_unavailable_502_is_logged_with_exception_class_name_only_and_rate_limited():
+    async def scenario():
+        async def handler(request):
+            raise httpx.ConnectError("secret-detail http://127.0.0.1:18790/mcp Bearer " + TOKEN)
+        app = tp.Forwarder(TOKEN, upstream=UP, transport=httpx.MockTransport(handler))
+        for _ in range(10):
+            assert (await call(app, make_scope(), b"{}")).status == 502
+    with _Capture() as cap:
+        run(scenario())
+    assert len(cap.messages) == 1
+    assert "UPSTREAM_UNAVAILABLE" in cap.messages[0] and "ConnectError" in cap.messages[0]
+    assert "secret-detail" not in cap.text and TOKEN not in cap.text and "Bearer" not in cap.text
+
+
+def test_upstream_timeout_504_is_logged(monkeypatch):
+    monkeypatch.setattr(tp, "MAX_STREAM_SECONDS", 0.2)
+
+    async def scenario():
+        async def handler(request):
+            await asyncio.sleep(3600)
+        app = tp.Forwarder(TOKEN, upstream=UP, transport=httpx.MockTransport(handler))
+        assert (await call(app, make_scope(), b"{}")).status == 504
+    with _Capture() as cap:
+        run(scenario())
+    assert len(cap.messages) == 1 and "UPSTREAM_TIMEOUT" in cap.messages[0]
+    assert TOKEN not in cap.text
+
+
+def test_stream_abort_after_response_start_is_logged_for_error_and_lifetime(monkeypatch):
+    async def drive(app):
+        queue = [{"type": "http.request", "body": b"", "more_body": False}]
+
+        async def receive():
+            if queue:
+                return queue.pop(0)
+            await asyncio.sleep(3600)
+
+        async def send(msg):
+            pass
+
+        with pytest.raises(RuntimeError):
+            await app(make_scope(method="GET"), receive, send)
+
+    with _Capture() as cap:
+        run(drive(forwarder(_hang_upstream(HangingStream(then=httpx.ReadError("reset-detail"))))))
+    assert len(cap.messages) == 1 and "stream aborted" in cap.messages[0] and "ReadError" in cap.messages[0]
+    assert "reset-detail" not in cap.text
+
+    monkeypatch.setattr(tp, "MAX_STREAM_SECONDS", 0.2)
+    with _Capture() as cap:
+        run(drive(forwarder(_hang_upstream(HangingStream()))))
+    assert len(cap.messages) == 1 and "stream aborted" in cap.messages[0] and "lifetime" in cap.messages[0]
+
+
+def test_refused_413_408_429_are_logged_as_refused_lines(monkeypatch):
+    app = forwarder(Upstream())
+    with _Capture() as cap:
+        assert run(call(app, make_scope(), b"x" * (8 * 1024 * 1024 + 1))).status == 413
+    assert len(cap.messages) == 1 and "refused BODY_TOO_LARGE" in cap.messages[0]
+
+    monkeypatch.setattr(tp, "BODY_DEADLINE", 0.2)
+    with _Capture() as cap:
+        assert run(_stalled_call(forwarder(Upstream()), make_scope())).status == 408
+    assert len(cap.messages) == 1 and "refused BODY_TIMEOUT" in cap.messages[0]
+
+    monkeypatch.setattr(tp, "BODY_DEADLINE", 1.5)
+
+    async def flood():
+        app = forwarder(Upstream())
+        stalled = [asyncio.create_task(_stalled_call(app, make_scope())) for _ in range(tp.MAX_READING)]
+        await _wait_until(lambda: app._reading == tp.MAX_READING)
+        extra = [await call(app, make_scope(), b"{}") for _ in range(5)]
+        await asyncio.gather(*stalled)
+        return extra
+    with _Capture() as cap:
+        extra = run(flood())
+    assert [r.status for r in extra] == [429] * 5
+    rl = [m for m in cap.messages if "refused RATE_LIMITED" in m]
+    assert len(rl) == 1 and "upload cap" in rl[0]
+
+
+def test_no_log_line_ever_contains_the_token_across_a_mixed_workload():
+    async def scenario():
+        calls = {"n": 0}
+
+        async def handler(request):
+            calls["n"] += 1
+            if calls["n"] % 3 == 0:
+                raise httpx.ConnectError("x")
+            return R(401 if calls["n"] % 3 == 1 else 200, b"x")
+        app = tp.Forwarder(TOKEN, upstream=UP, transport=httpx.MockTransport(handler))
+        for i in range(9):
+            await call(app, make_scope(headers=[("authorization", "Bearer " + TOKEN)]), b"{}")
+            await call(app, make_scope(host="evil.example", headers=[("authorization", "Bearer " + TOKEN)]), b"{}")
+            await call(app, make_scope(headers=[("origin", "http://evil.example")]), b"{}")
+    with _Capture() as cap:
+        run(scenario())
+    assert cap.messages and TOKEN not in cap.text and "Bearer" not in cap.text
+
+
+# ------------------------------------------------------------------ 19. Option B guidance added for pythonw / rollback
+def test_doc_step1_delayed_proxy_task_and_one_minute_restart_interval():
+    s = _step("1. Own lifecycle", "2. Readiness")
+    assert "restart on failure with a 1-minute interval" in s
+    assert "`Personal_DC_Ext_Proxy`" in s and "with a start delay of at least 60 seconds" in s
+    assert "so the backend has created the token file first" in s
+    assert "CLIENT_TOKEN_MISSING" in s and "the task retries" in s
+
+
+def test_doc_step1_pythonw_log_files_state_dir_and_temp_startup_error_line():
+    s = _step("1. Own lifecycle", "2. Readiness")
+    assert "pythonw" in s and "no stdout/stderr" in s
+    assert r"`run\tunnel-proxy.log`" in s and r"`run\server.log`" in s
+    assert "`PDC_EXT_STATE_DIR` if set" in s and r"`%LOCALAPPDATA%\Personal_DC_Ext`" in s
+    assert "the process refuses to start" in s
+    assert r"%TEMP%\pdc_ext_tunnel_proxy_startup_error.txt" in s and "_server_" in s
+
+
+def test_doc_step1_says_no_automatic_probe_is_shipped_and_names_the_manual_alternative():
+    s = _step("1. Own lifecycle", "2. Readiness")
+    assert "No automatic probe is shipped" in s
+    assert "manual checks after every reboot and every restart" in s
+    assert "PDC_EXT_PORT=18791 python scripts_v2/ext_mcp_client.py list" in s
+
+
+def test_doc_step3_sidecar_record_with_hash_original_url_backup_folder_and_pid():
+    s = _step("3. Cutover", "4. Rollback B:")
+    assert "`personal-dc.yaml.bak-before-ext.json`" in s
+    rec = s[s.index("`personal-dc.yaml.bak-before-ext.json`"):s.index("Change only that")]
+    assert "SHA-256 of the original file" in rec
+    assert "original `mcp.server_urls[0].url`" in rec and "http://127.0.0.1:18765/mcp" in rec
+    assert "new backup folder name" in rec
+    assert "PID and start time of the tunnel-client" in rec
+    assert "whose parent process is the supervisor's PowerShell" in rec
+    assert "Get-CimInstance Win32_Process" in rec and "do not stop those" in rec
+
+
+def test_doc_step3_bom_free_atomic_write_keeping_line_endings_then_read_back():
+    s = _step("3. Cutover", "4. Rollback B:")
+    assert "atomic, BOM-free write that keeps the line endings" in s
+    assert "UTF8Encoding $false" in s
+    assert s.index("BOM-free") < s.index("read the file back and confirm the new url")
+
+
+def test_doc_step3_five_minute_rollback_trigger_includes_supervisor_fatal_and_malformed_yaml():
+    s = _step("3. Cutover", "4. Rollback B:")
+    assert "within 5 minutes" in s
+    trig = s[s.index("If any pass criterion is not met within 5 minutes"):s.index("The forwarder rejects")]
+    assert "the tunnel-client exits at start (a malformed yaml)" in trig
+    assert "`supervisor_fatal`" in trig and "loops in its backoff" in trig
+    assert "run Rollback B immediately" in trig
+
+
+def test_doc_rollback_b_restores_only_the_url_when_the_file_changed_and_renames_the_backup_afterwards():
+    s = _rollback_b_section()
+    assert "if the current file hash equals the hash recorded after the edit" in s
+    assert "if anything else changed in the file since the cutover, restore only the `url` to the recorded original" in s
+    assert s.index("copy `personal-dc.yaml.bak-before-ext` over") < s.index("restore only the `url`")
+    assert "(and, for a whole-file restore, that the hash equals the recorded original)" in s
+    ren = s[s.index("Afterwards rename"):]
+    assert "`personal-dc.yaml.bak-before-ext` and its `.json` record with a timestamp" in ren
+    assert 'the "refuse if it exists" guard' in ren
+    assert s.index("Pass criteria") < s.index("Afterwards rename")
+
+
+def test_doc_rollback_b_stops_only_the_recorded_tunnel_client_pid():
+    s = _rollback_b_section()
+    assert "stop only the tunnel-client child" in s
+    assert "record its PID first" in s
+
+
+# ------------------------------------------------------------------ 20. real pythonw processes (isolated tmp state, ephemeral port)
+def _pythonw():
+    import os
+    import sys
+    from pathlib import Path
+    exe = Path(sys.executable).with_name("pythonw.exe")
+    return exe if os.name == "nt" and exe.is_file() else None
+
+
+needs_pythonw = pytest.mark.skipif(_pythonw() is None, reason="pythonw.exe not found next to sys.executable")
+
+
+def _pyw_env(state_dir, **extra):
+    import os
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("PDC_EXT_", "PDC_V2_")) and k.upper() not in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")}
+    env["PDC_EXT_STATE_DIR"] = str(state_dir)
+    env.update({k: str(v) for k, v in extra.items()})
+    return env
+
+
+def _spawn_pyw(module, env):
+    import subprocess
+    from pathlib import Path
+    repo = Path(__file__).resolve().parents[1]
+    return subprocess.Popen([str(_pythonw()), "-m", module], cwd=str(repo), env=env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _kill(proc):
+    import subprocess
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(5)
+
+
+def _wait_listening(port, proc, limit=15.0):
+    end = time.monotonic() + limit
+    while time.monotonic() < end:
+        if proc.poll() is not None:
+            return False
+        with socket.socket() as s:
+            s.settimeout(0.3)
+            if s.connect_ex(("127.0.0.1", port)) == 0:
+                return True
+        time.sleep(0.2)
+    return False
+
+
+@needs_pythonw
+def test_pythonw_tunnel_proxy_starts_serves_healthz_and_writes_its_log(tmp_path):
+    import json as _json
+    (tmp_path / "secrets").mkdir()
+    (tmp_path / "secrets" / "client-token.dpapi").write_bytes(dpapi_protect(TOKEN.encode("ascii")))
+    port = _free_port()
+    assert port not in tp.FORBIDDEN_PORTS and port != 18791
+    proc = _spawn_pyw("pdc_ext.tunnel_proxy", _pyw_env(tmp_path, PDC_EXT_PROXY_PORT=port))
+    try:
+        assert _wait_listening(port, proc), f"pythonw proxy did not listen (exit={proc.poll()})"
+        r = httpx.get(f"http://127.0.0.1:{port}/healthz", timeout=5, trust_env=False)
+        assert r.status_code == 200 and _json.loads(r.content) == {"ok": True, "proxy": True}
+        assert TOKEN not in r.text
+    finally:
+        _kill(proc)
+    log = tmp_path / "run" / "tunnel-proxy.log"
+    assert log.is_file()
+    text = log.read_text(encoding="utf-8")
+    assert "forwarder starting" in text and TOKEN not in text
+
+
+@needs_pythonw
+def test_pythonw_tunnel_proxy_with_forbidden_port_exits_nonzero_without_listening_and_logs_refused(tmp_path):
+    import subprocess
+    proc = _spawn_pyw("pdc_ext.tunnel_proxy", _pyw_env(tmp_path, PDC_EXT_PROXY_PORT=18765))
+    try:
+        t0 = time.monotonic()
+        try:
+            code = proc.wait(15)
+        except subprocess.TimeoutExpired:
+            pytest.fail("forbidden-port start did not exit")
+        assert time.monotonic() - t0 < 15 and code != 0
+    finally:
+        _kill(proc)
+    text = (tmp_path / "run" / "tunnel-proxy.log").read_text(encoding="utf-8")
+    assert "REFUSED: port 18765" in text
+
+
+@needs_pythonw
+def test_pythonw_tunnel_proxy_without_token_file_refuses_with_logged_reason(tmp_path):
+    import subprocess
+    proc = _spawn_pyw("pdc_ext.tunnel_proxy", _pyw_env(tmp_path, PDC_EXT_PROXY_PORT=_free_port()))
+    try:
+        assert proc.wait(15) != 0
+    except subprocess.TimeoutExpired:
+        pytest.fail("start without token did not exit")
+    finally:
+        _kill(proc)
+    assert "CLIENT_TOKEN_MISSING" in (tmp_path / "run" / "tunnel-proxy.log").read_text(encoding="utf-8")
+
+
+@needs_pythonw
+def test_pythonw_server_in_tmp_state_does_not_crash_at_start_with_stream_errors(tmp_path):
+    """pythonw -m pdc_ext.server with a tmp state dir and an ephemeral port. It may start or may refuse; what it
+    must not do is die from AttributeError/ValueError on the missing std streams. The file log is created before
+    any other work, so its presence proves the stream/log setup ran."""
+    import subprocess
+    port = _free_port()
+    assert port not in (18765, 18790, 18791, 18080)
+    proc = _spawn_pyw("pdc_ext.server", _pyw_env(tmp_path, PDC_EXT_PORT=port))
+    try:
+        listening = _wait_listening(port, proc, 20.0)
+        if not listening:
+            try:
+                proc.wait(10)
+            except subprocess.TimeoutExpired:
+                pass
+        log = tmp_path / "run" / "server.log"
+        assert log.is_file(), "stream/log setup did not run (process died before main set up the log)"
+        text = log.read_text(encoding="utf-8")
+        assert "AttributeError" not in text and "ValueError" not in text, text[:500]
+        if listening:
+            assert proc.poll() is None
+    finally:
+        _kill(proc)
+
+
+def test_uvicorn_run_kwargs_from_main_keep_the_file_handler_so_uvicorn_errors_reach_the_log(monkeypatch, state):
+    """uvicorn.run builds uvicorn.Config(**kwargs); with its default log_config it dictConfig()s the uvicorn
+    loggers, which REMOVES the file handler setup_logging attached (uvicorn errors then vanish under pythonw)."""
+    import logging
+    import uvicorn
+    seen = []
+
+    def fake_run(app, **kwargs):
+        uvicorn.Config(app, **kwargs)  # what uvicorn.run does first; configures logging
+        seen.append(kwargs)
+    monkeypatch.setattr(uvicorn, "run", fake_run)
+    (state / "secrets" / "client-token.dpapi").write_bytes(dpapi_protect(TOKEN.encode("ascii")))
+    monkeypatch.setattr(tp, "PROXY_PORT", _free_port())
+    tp.main()
+    assert seen
+    logging.getLogger("uvicorn.error").error("uvicorn-error-line-xyz")
+    _flush_all_proxy_handlers()
+    text = tp.log_path().read_text(encoding="utf-8")
+    assert text.count("uvicorn-error-line-xyz") == 1, text  # present (handler kept) and not duplicated (propagation)

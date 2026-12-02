@@ -37,35 +37,50 @@ target URL from `%APPDATA%\tunnel-client\personal-dc.yaml` at every tunnel start
   minutes and the production backend restarts once. Do it in a quiet window.
 
 Procedure:
-0. Preconditions: owner `init` done; backup at the exact head: `python scripts_v2/backup_and_verify.py backup`
-   and `verify` -> PASS; GPT-PM APPROVE for the exact head of the code that will run.
-1. Own lifecycle for the new processes (two NEW scheduled tasks, no existing task is edited), at logon with
-   restart on failure, working dir = the checkout of the approved head: `Personal_DC_Ext_Backend`
-   (`pythonw -m pdc_ext.server`) and `Personal_DC_Ext_Proxy` (`pythonw -m pdc_ext.tunnel_proxy`, 127.0.0.1:18791).
+0. Preconditions: owner `init` done; backup at the exact head that will run: `python scripts_v2/backup_and_verify.py
+   backup` and `verify` -> PASS, and write the new backup folder name into the cutover record (step 3);
+   GPT-PM APPROVE for the exact head of the code that will run.
+1. Own lifecycle for the new processes (two NEW scheduled tasks, no existing task is edited), working dir = the
+   checkout of the approved head, restart on failure with a 1-minute interval and a large retry count (a task that
+   gives up leaves the tunnel "ready" while calls fail): `Personal_DC_Ext_Backend` (`pythonw -m pdc_ext.server`)
+   at logon, and `Personal_DC_Ext_Proxy` (`pythonw -m pdc_ext.tunnel_proxy`, 127.0.0.1:18791) at logon with a start
+   delay of at least 60 seconds so the backend has created the token file first (a proxy that starts too early
+   refuses with CLIENT_TOKEN_MISSING and the task retries).
+   Both processes run under pythonw, which has no stdout/stderr; they replace the missing streams themselves and
+   write to rotating log files in the extension state directory (`PDC_EXT_STATE_DIR` if set, otherwise
+   `%LOCALAPPDATA%\Personal_DC_Ext`): `run\tunnel-proxy.log` (proxy warnings and refusals, uvicorn errors) and
+   `run\server.log` (uvicorn warnings and errors). If a log file cannot even be created the process refuses to
+   start and leaves one line in `%TEMP%\pdc_ext_tunnel_proxy_startup_error.txt` (or `..._server_...`).
    Before the first start require that nothing listens on 18790 or 18791 (`Get-NetTCPConnection -LocalPort
    18790,18791 -State Listen` returns nothing), otherwise an old process would answer the readiness checks. Start
    the backend first (it creates the token file), then the proxy. After the start, check that the listener on
-   18791 is the process the task started (PID, start time and command line `-m pdc_ext.tunnel_proxy`). The
-   forwarder writes its own warnings to `%LOCALAPPDATA%\Personal_DC_Ext\run\tunnel-proxy.log` (there is no
-   stderr under pythonw). The proxy reads the backend token only when it starts: restart the proxy task after
-   every backend token change and after `owner init`. The supervisor does not watch these two tasks: if they are
-   down, or the token is stale, the tunnel stays "ready" and calls fail (HTTP 502/401) without any alarm, so check
-   them after every reboot and after every restart; a recurring `PDC_EXT_PORT=18791 python
-   scripts_v2/ext_mcp_client.py list` probe that writes its result to a file is the only automatic detector.
+   18791 is the process the task started (PID, start time and command line `-m pdc_ext.tunnel_proxy`). The proxy
+   reads the backend token only when it starts: restart the proxy task after every backend token change and after
+   `owner init`. The supervisor does not watch these two tasks: if they are down, or the token is stale, the tunnel
+   stays "ready" and calls fail (HTTP 502/401) without any alarm (the proxy logs these with a rate limit). No
+   automatic probe is shipped: the owner accepts manual checks after every reboot and every restart, or creates
+   a recurring task that runs `PDC_EXT_PORT=18791 python scripts_v2/ext_mcp_client.py list` and writes the result
+   to a file.
 2. Readiness BEFORE the tunnel is touched: `GET http://127.0.0.1:18790/healthz` and `.../18791/healthz` return 200
    (they only say the processes are alive); `PDC_EXT_PORT=18791 python scripts_v2/ext_mcp_client.py list` is the
    real gate (97 tools, proves the forwarder injects the token); `python scripts_v2/ext_smoke.py` all PASS;
    `python scripts_v2/ext_mcp_client.py raw-noauth` 401/401/200.
 3. Cutover (owner confirms). Before: refuse to continue if `personal-dc.yaml.bak-before-ext` already exists; copy
-   `personal-dc.yaml` to `personal-dc.yaml.bak-before-ext`; record its SHA-256, the original
-   `mcp.server_urls[0].url` (`http://127.0.0.1:18765/mcp`) and the tunnel-client PID and start time. Change only
-   that `url` to `http://127.0.0.1:18791/mcp`, read the file back and confirm the new url. Stop only the tunnel-client
-   child whose PID you recorded; the supervisor then restarts the stack on the new target. Pass criteria (all of
-   them): the tunnel-client has a NEW PID that started after the edit; the supervisor log shows `tunnel_ready`
-   after the restart (log directory: `$LogDirectory` in `scripts/start-autostart.ps1`); `scripts\status-autostart.ps1`
-   and tunnel `/readyz` on 18080 are healthy (these two pass on either target, so they are not proof); a call
-   THROUGH the tunnel returns an extension-only tool (for example `control_status`) and discovery lists 97 tools.
-   If the supervisor is dead (`supervisor_fatal` in its log) nothing was switched: restore the file and start it.
+   `personal-dc.yaml` to `personal-dc.yaml.bak-before-ext`; write a record next to it
+   (`personal-dc.yaml.bak-before-ext.json`) with the SHA-256 of the original file, the original
+   `mcp.server_urls[0].url` (`http://127.0.0.1:18765/mcp`), the new backup folder name, and the PID and start time
+   of the tunnel-client (the `tunnel-client.exe` whose parent process is the supervisor's PowerShell, from
+   `Get-CimInstance Win32_Process`; there may be other tunnel-client processes, do not stop those). Change only that
+   `url` to `http://127.0.0.1:18791/mcp` with an atomic, BOM-free write that keeps the line endings
+   (for example `[IO.File]::WriteAllText(path, text, (New-Object Text.UTF8Encoding $false))`), read the file back and
+   confirm the new url. Stop only the recorded tunnel-client PID; the supervisor then restarts the stack on the new
+   target. Pass criteria (all of them, within 5 minutes): the tunnel-client has a NEW PID that started after the
+   edit; the supervisor log shows `tunnel_ready` after the restart (log directory: `$LogDirectory` in
+   `scripts/start-autostart.ps1`); `scripts\status-autostart.ps1` and tunnel `/readyz` on 18080 are healthy (these
+   two pass on either target, so they are not proof); a call THROUGH the tunnel returns an extension-only tool (for
+   example `control_status`) and discovery lists 97 tools. If any pass criterion is not met within 5 minutes, or
+   the tunnel-client exits at start (a malformed yaml), or the supervisor logs `supervisor_fatal` or loops in its
+   backoff, run Rollback B immediately.
    The forwarder rejects any Host or Origin that is not on its allow-list (default: loopback authorities for
    18791, no Origin; this is the DNS-rebinding defence). If the tunnel forwards another Host or an Origin, the
    proxy log (`tunnel-proxy.log`) shows `rejected HOST_NOT_ALLOWED '<value>'` (or ORIGIN_NOT_ALLOWED), and every
@@ -76,10 +91,14 @@ Procedure:
    transport (tunnel-client documentation or its own admin UI/logs on 18080, or a request you made yourself
    through the tunnel while no other client was active). Use exact values, never wildcards, never `null`
    (an opaque Origin), never a public site name. If safe compatibility cannot be established, run Rollback B.
-4. Rollback B: copy `personal-dc.yaml.bak-before-ext` over `personal-dc.yaml`, then assert that the file hash equals
-   the recorded one and that the url is `http://127.0.0.1:18765/mcp`; stop only the tunnel-client child (record its
-   PID first; the supervisor restarts the stack on the original target). Pass criteria: a NEW tunnel-client PID,
-   `tunnel_ready` in the supervisor log, and a production-only tool (an H3/AEVE tool) answers through the tunnel.
+4. Rollback B: restore the file from the record: if the current file hash equals the hash recorded after the edit,
+   copy `personal-dc.yaml.bak-before-ext` over `personal-dc.yaml`; if anything else changed in the file since the
+   cutover, restore only the `url` to the recorded original. Then assert that the url is `http://127.0.0.1:18765/mcp`
+   (and, for a whole-file restore, that the hash equals the recorded original); stop only the tunnel-client child
+   (record its PID first; the supervisor restarts the stack on the original target). Pass criteria: a NEW
+   tunnel-client PID, `tunnel_ready` in the supervisor log, and a production-only tool (an H3/AEVE tool) answers
+   through the tunnel. Afterwards rename `personal-dc.yaml.bak-before-ext` and its `.json` record with a timestamp
+   so the next attempt is not blocked by the "refuse if it exists" guard.
    If the promotion is abandoned also do this, in this order, because the tasks restart on failure: first disable
    the two Ext tasks, then stop the running forwarder and verify that
    nothing listens on 18791 any more (`Get-NetTCPConnection -LocalPort 18791 -State Listen` returns nothing;
@@ -88,7 +107,9 @@ Procedure:
    extension backend on 18790 the same way unless you deliberately keep it under Option A. Repeat the listener
    check after 90 seconds to prove that nothing restarted. If the repository
    itself is damaged: restore procedure in `00_BACKUP_AND_RESTORE.md` (backup `20261201-155214_0b3a3ec0f0`,
-   and the pre-promotion backup `20261202-040711_eecb5ca36b`).
+   the pre-promotion backup `20261202-040711_eecb5ca36b`, or the newer one recorded in step 0).
+   (A recovery task for the supervisor exists, `scripts/recover-autostart.ps1`; its behaviour was not re-verified
+   here, so confirm with `scripts\status-autostart.ps1` that the supervisor is running after any rollback.)
 
 Forwarder limits (stated): any local process can call 18791 without a token (same as production 18765); the
 forwarder never uses environment proxy settings (`trust_env=False`); a stalled request body is cut after 60 s;

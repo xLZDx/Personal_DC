@@ -280,7 +280,20 @@ def create_app(token: str) -> BearerGuard:
 
 
 def main() -> None:
+    import logging
+
     import uvicorn
+
+    from . import runlog
+
+    runlog.ensure_std_streams()  # pythonw: no stdout/stderr, print(flush=True) and uvicorn logging would crash
+    try:
+        runlog.setup_file_log(("uvicorn", "uvicorn.error"), state_root() / "run" / "server.log", "_pdc_server_file",
+                              logging.WARNING)
+    except Exception as exc:
+        runlog.write_startup_error("server", f"LOG_SETUP_FAILED {type(exc).__name__}: {exc}")
+        raise SystemExit(f"REFUSED: LOG_SETUP_FAILED {type(exc).__name__}")
+    logging.getLogger("uvicorn.error").propagate = False  # same handler is on "uvicorn": avoid duplicate lines
 
     if os.name != "nt":
         raise SystemExit("Windows only")
@@ -319,7 +332,8 @@ def main() -> None:
                       "control": store().status().get("state"),
                       "orphans": {"stopped": len(reconciled.get("stopped", [])),
                                   "failed": len(reconciled.get("failed", []))}}), flush=True)
-    uvicorn.run(create_app(token), host="127.0.0.1", port=PORT, log_level="warning", limit_concurrency=32)
+    uvicorn.run(create_app(token), host="127.0.0.1", port=PORT, log_level="warning", limit_concurrency=32,
+                log_config=None)  # log_config=None keeps the file handler (uvicorn's dictConfig would drop it)
 
 
 if __name__ == "__main__":

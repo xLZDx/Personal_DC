@@ -292,3 +292,16 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: my first setup_logging() added a new file handler on every call, so repeated calls or main() runs printed each rejection several times (the test agent reproduced 5 identical lines); fixed by tagging the handler and replacing an earlier tagged one. Test run: 151 passed.
 - **Root cause**: I wrote the helper for the single-start case and did not think about repeated calls. Layer that caught it: the test agent, with a repeat-call test.
 - Rule next time: any function that registers a process-wide resource (handler, hook, listener) gets a repeat-call test in the same commit.
+
+## 2026-12-02 -- A background process documented to run under pythonw was only ever run under python
+- **Kind**: FAILURE
+- **Facts**: the S1 backend (pdc_ext.server, merged) and the new forwarder were documented as `pythonw -m ...` scheduled tasks; under pythonw `sys.stdout` is None, so `print(flush=True)` and uvicorn's default log config crash at start. A plain probe confirmed `ValueError: Unable to configure formatter 'default'` with uvicorn 0.47.0. Found only by a read-only sprint reviewer, 16+ rounds in.
+- **Root cause**: every live run used `python`; nobody ran the exact command the procedure tells the owner to run. Layers that missed it: author, tests, GPT-PM rounds. Caught by silent-failure-hunter.
+- Rule next time: before documenting a command for the owner, run that exact command (here pythonw with a null console) once and observe the listener; a runtime assumption (stdout exists) is a test case.
+
+
+## 2026-12-02 -- uvicorn.run replaces the handlers I attached before it
+- **Kind**: SHORTCOMING
+- **Facts**: the file handler attached to the uvicorn loggers before `uvicorn.run` was removed by uvicorn's default log config, so uvicorn's own errors never reached the log file; the test agent proved it (handler present before `Config(...)`, absent after) and the fix is `log_config=None` plus `propagate=False`. A real `pythonw -m pdc_ext.server` start in an isolated state dir then listened and did not crash. Tests: 200 passed.
+- **Root cause**: I configured logging before the library that reconfigures it. Layer that caught it: the test agent with a before/after check.
+- Rule next time: when a library applies its own logging config, pass `log_config=None` (or configure after it) and test that the handler is still attached after the library has started.
