@@ -363,6 +363,6 @@ Append-only history of mistakes, shortcomings and successful decisions.
 
 ## 2026-12-02 -- Running the file replace and the stop as scripted one-shot tasks worked first time
 - **Kind**: SUCCESS
-- **Facts**: the transactional profile replace, the identity-checked stop and a prepared rollback ran as three small scripts; the cutover needed no manual recovery.
+- **Facts**: the transactional profile replace and the identity-checked stop ran as two small scripts and the cutover needed no manual recovery; the rollback script was prepared but NOT executed (no rollback was needed, so it is untested against the live profile).
 - **Why it worked**: the earlier lesson (ship the procedure as a script) was applied before the production step. Layer: author.
-- Rule next time: prepare and dry-read the rollback script before the first production change.
+- Rule next time: prepare and dry-read the rollback script before the first production change, and say plainly that an unexecuted rollback is unproven.

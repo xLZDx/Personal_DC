@@ -402,3 +402,10 @@ Durable decisions and evidence only. Newest entries at the bottom. Full per-comm
 
 ## 2026-12-02 -- Cutover accepted by the owner
 * **Evidence:** the owner confirmed in chat that a `control_status` call through DC_MCP2 in ChatGPT works after the cutover. The extension stays on the tunnel; rollback script and backup are kept.
+
+## 2026-12-02 -- Correction of the cutover record after GPT-PM review (PM-S3-01)
+* **Evidence:** GPT-PM request 3c8e5a17-92d4-4b6f-a1e0-7d5f2b9c4e61 found two imprecise statements, both valid.
+* **Backup deviation:** the verified backup `20261202-162625_eecb5ca36b` is at HEAD eecb5ca (the production checkout, including its uncommitted work); the promoted runtime is the export of approved head 0eabc82. docs/v2_2_ext/05 step 0 asks for a backup at the exact head that will run; this was NOT satisfied literally. It is a recorded deviation. Recovery sources for the promoted runtime: the repository itself (git object 0eabc82 on origin/main, `git archive 0eabc82 pdc_ext dc_v2 personal_dc config scripts_v2 pyproject.toml`), `D:\Personal_DC_Ext_runtimepp\DEPLOYED_HEAD.txt` names the head; the extension state (`%LOCALAPPDATA%\Personal_DC_Ext`) is not covered by that backup. The backup records only path, size and SHA-256 of the tunnel-client directory (secret locations are not copied), so it does NOT hold the original `personal-dc.yaml`; the originals are `personal-dc.yaml.bak-before-ext` and `personal-dc.yaml.replace-backup-20261202T143223Z` beside the profile (same disk, not off-machine).
+* **Rollback status:** `rollback.ps1` was prepared and NOT executed; no rollback happened. The scripts that actually ran were `cutover.ps1` (file replace) and `stop_tunnel.ps1` (identity-checked stop). Rollback is unproven against the live profile.
+* **Follow-up decision (owner, this session):** keep the extension on DC_MCP2 and make the combination of the extension tools with the production H3/AEVE tools a separate task (for example a forwarder that routes H3/AEVE calls to 18765). Until then H3/AEVE are not reachable through the tunnel.
+
