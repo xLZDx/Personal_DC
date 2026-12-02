@@ -75,6 +75,8 @@ def _force_remove(func, path, _exc):
 def walk_files(root: Path):
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        if "fixtures" in Path(dirpath).parts:  # regenerable Flutter build output exceeds the Windows path limit
+            dirnames[:] = [d for d in dirnames if d not in ("build", ".dart_tool")]
         for name in filenames:
             yield Path(dirpath) / name
 

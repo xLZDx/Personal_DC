@@ -254,3 +254,10 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the push gates (receipt review, no automatic CI trigger) were first met after GPT-PM had approved ee12ddd; the CI trigger inherited from main forced a new commit and one more review round.
 - **Root cause**: gates were read only when pushing. Layer that caught it: pre-push hook.
 - Rule next time: at sprint start list `.github/workflows` triggers and the push hooks, and fix them in the first sprint commit.
+
+## 2026-12-02 -- A migration step assumed a capability of a third-party client without checking it
+- **Kind**: FAILURE
+- **Facts**: the migration plan (option B step 2) and my first answer said a second tunnel profile could add the bearer header; tunnel-client v0.0.16 has no such option, found only when preparing the promotion. Unit tests of tunnel_proxy also found one real defect (accept-encoding not pinned to identity, so a compressed upstream body would be relayed raw without a content-encoding header).
+- **Root cause**: the plan was written from the backend side only; the client's capabilities were never read. Layer that caught it: author, at promotion time (tests caught the encoding defect).
+- Rule next time: before writing a migration step that depends on a third-party client, read that client's help or schema and quote what it can do; a relayed raw stream must pin identity encoding.
+

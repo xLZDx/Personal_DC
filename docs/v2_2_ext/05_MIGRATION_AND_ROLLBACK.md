@@ -21,9 +21,12 @@ Rollback A: disable/delete the two tasks, stop the two processes. Production was
 
 Needs the owner's explicit approval because it changes what `DC_MCP2` exposes.
 1. Backup first: `python scripts_v2/backup_and_verify.py backup` and `verify` → PASS.
-2. Create a second tunnel-client profile pointing at `http://127.0.0.1:18790/mcp` that adds the bearer
-   header, or point the existing `personal-dc` profile there (the extension includes the production file,
-   git and ssh tools under module switches; H3/AEVE tools are **not** included — keep production for them).
+2. tunnel-client v0.0.16 cannot add an `Authorization` header, so a loopback forwarder is used:
+   `python -m pdc_ext.tunnel_proxy` (127.0.0.1:18791) reads the backend token from its DPAPI file and adds it to
+   every forwarded `/mcp` request. Create a second tunnel-client profile (copy of `personal-dc.yaml`, kept as the
+   rollback file) whose `mcp.server_urls[0].url` is `http://127.0.0.1:18791/mcp`. The extension includes the
+   production file, git and ssh tools under module switches; H3/AEVE tools are **not** included — keep production
+   for them. Trust boundary: any local process can call 18791 without a token (same as production 18765).
 3. Restart only the tunnel client; verify discovery and one real call from ChatGPT.
 
 Rollback B: restore the previous tunnel profile file (kept by step 2), restart the tunnel client, run
