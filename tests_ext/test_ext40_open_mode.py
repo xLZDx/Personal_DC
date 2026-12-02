@@ -707,7 +707,9 @@ def test_passphrase_never_in_status_or_audit(owner_store):
 def test_control_status_says_terminal_not_file_scoped(owner_store):
     from pdc_ext.server import control_status
     blob = json.dumps(control_status()).casefold()
-    assert "not file-scoped" in blob
+    # 9f5bd7b reworded the note: the old phrase "not file-scoped" became "enforced only by the dedicated file/process tools"
+    assert "only by the dedicated file/process tools" in blob
+    assert "powershell/cmd/interpreters" in blob
     assert "open_mode" in blob
     st = control_status()
     assert st["control"]["open_mode"] is False

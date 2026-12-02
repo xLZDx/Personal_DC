@@ -402,3 +402,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: three of four reviewers stopped at their turn limit without a report; each needed one follow-up message to deliver it.
 - **Root cause**: broad briefs let the reviewers read widely before reporting. Layer: author of the brief.
 - Rule next time: tell a reviewer the turn budget and to write the report after about two thirds of it.
+
+## 2026-12-02 -- Timing margins of zero make tests fail under machine load
+- **Kind**: SHORTCOMING
+- **Facts**: a slow-drip test with a 0 s deadline margin returned a different status when another test process loaded the machine; fixed by a 1 s margin.
+- **Root cause**: the test encoded an exact timing instead of an ordering. Layer: functional-test-reviewer, on rerun.
+- Rule next time: tests of deadlines assert ordering with a margin of at least one second and run alone before being judged flaky.

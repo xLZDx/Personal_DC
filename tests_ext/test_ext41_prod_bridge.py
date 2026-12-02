@@ -467,6 +467,12 @@ def _assert_down(res: dict[str, Any], code: str) -> None:
     assert set(res) == {"status", "code"}
 
 
+def _assert_unknown(res: dict[str, Any], code: str) -> None:
+    """9f5bd7b: a failure AFTER tools/call was sent is UPSTREAM_OUTCOME_UNKNOWN (it may have executed)."""
+    assert res["status"] == "UPSTREAM_OUTCOME_UNKNOWN" and res["code"] == code, res
+    assert "may have executed" in res["message"], res
+
+
 def test_c4_connection_refused(owner_store, monkeypatch):
     port = _free_port()
     monkeypatch.setenv("PDC_EXT_PROD_URL", f"http://127.0.0.1:{port}/mcp")
@@ -478,7 +484,7 @@ def test_c4_read_timeout_is_honoured_and_bounded(owner_store, fake):
     t0 = time.monotonic()
     res = mod_prod.call_production("health", {}, read_timeout_s=0.4)
     took = time.monotonic() - t0
-    _assert_down(res, "TIMEOUT")
+    _assert_unknown(res, "TIMEOUT_AFTER_SEND")  # 9f5bd7b: the timeout hit after tools/call was sent
     assert took < 2.0, took
 
 
@@ -496,7 +502,7 @@ def test_c4_initialize_timeout(owner_store, fake):
 @pytest.mark.parametrize("status", [400, 401, 404, 500, 503])
 def test_c4_non_200_on_call(owner_store, fake, status):
     fake.call_override = lambda b: (status, "application/json", b'{"jsonrpc":"2.0","id":2,"result":{}}', {})
-    _assert_down(mod_prod.health(), f"HTTP_{status}")
+    _assert_unknown(mod_prod.health(), f"HTTP_{status}_AFTER_SEND")  # 9f5bd7b: sent, outcome unknown
 
 
 @pytest.mark.parametrize("status", [401, 500])
@@ -515,7 +521,10 @@ def test_c4_non_200_with_non_json_body_reports_the_http_status_code(owner_store,
         fake.init_override = resp
     else:
         fake.call_override = resp
-    _assert_down(mod_prod.health(), f"HTTP_{status}")
+    if stage == "init":
+        _assert_down(mod_prod.health(), f"HTTP_{status}")
+    else:  # 9f5bd7b: after the tools/call was sent the outcome is unknown, the status code stays in the code
+        _assert_unknown(mod_prod.health(), f"HTTP_{status}_AFTER_SEND")
 
 
 def test_c4_initialize_without_result_is_down(owner_store, fake):
@@ -528,7 +537,7 @@ def test_c4_initialize_without_result_is_down(owner_store, fake):
 @pytest.mark.parametrize("body", [b"not json", b"{broken", b"\xff\xfe\x00bad-utf8", b"<html>502</html>"])
 def test_c4_invalid_json_on_call(owner_store, fake, body):
     fake.call_override = lambda b: (200, "application/json", body, {})
-    _assert_down(mod_prod.health(), "INVALID_RESPONSE")
+    _assert_unknown(mod_prod.health(), "INVALID_RESPONSE_AFTER_SEND")  # 9f5bd7b
 
 
 def test_c4_invalid_json_on_initialize(owner_store, fake):
@@ -542,14 +551,15 @@ def test_c4_invalid_json_on_initialize(owner_store, fake):
 def test_c4_well_formed_json_but_not_a_jsonrpc_result_is_down_not_an_exception(owner_store, fake, body):
     fake.call_override = lambda b: (200, "application/json", body, {})
     res = mod_prod.health()
-    assert res["status"] == "UPSTREAM_DOWN", res
+    assert res["status"] == "UPSTREAM_OUTCOME_UNKNOWN", res  # 9f5bd7b: sent, so never plain UPSTREAM_DOWN
+    assert res["code"] == "INVALID_RESPONSE_AFTER_SEND", res
 
 
 def test_c4_oversized_response_over_4_mib_is_refused(owner_store, fake):
     assert mod_prod.MAX_RESPONSE_BYTES == 4 * 1024 * 1024
     big = json.dumps({"jsonrpc": "2.0", "id": 2, "result": _mcp_result({"blob": "x" * (5 * 1024 * 1024)})}).encode()
     fake.call_override = lambda b: (200, "application/json", big, {})
-    _assert_down(mod_prod.health(), "RESPONSE_TOO_LARGE")
+    _assert_unknown(mod_prod.health(), "RESPONSE_TOO_LARGE_AFTER_SEND")  # 9f5bd7b
 
 
 def test_c4_response_just_under_the_cap_is_accepted(owner_store, fake):
@@ -680,11 +690,13 @@ def test_c4_concurrent_calls_all_succeed_independently(owner_store, fake):
     def work():
         out.append(mod_prod.recent_audit_log(limit=5))
 
-    ts = [threading.Thread(target=work) for _ in range(8)]
+    # 9f5bd7b: at most MAX_CONCURRENT_CALLS (4) calls in flight; a 5th gets BRIDGE_BUSY (tested in test_ext42), so
+    # this independence check runs exactly at the cap.
+    ts = [threading.Thread(target=work) for _ in range(4)]
     [t.start() for t in ts]
     [t.join(20) for t in ts]
-    assert len(out) == 8 and all(r["args"] == {"limit": 5} for r in out)
-    assert len(fake.calls()) == 8
+    assert len(out) == 4 and all(r["args"] == {"limit": 5} for r in out)
+    assert len(fake.calls()) == 4
 
 
 # ===================================================================== 5. gating
@@ -849,7 +861,7 @@ def test_c7_redirects_are_not_followed(owner_store, fake):
     other = Fake()
     try:
         fake.call_override = lambda b: (307, "text/plain", b"", {"Location": other.url})
-        _assert_down(mod_prod.health(), "HTTP_307")
+        _assert_unknown(mod_prod.health(), "HTTP_307_AFTER_SEND")  # 9f5bd7b: redirect on the sent call
         fake.init_override = lambda b: (302, "text/plain", b"", {"Location": other.url})
         _assert_down(mod_prod.health(), "HTTP_302")
         assert other.requests == []
