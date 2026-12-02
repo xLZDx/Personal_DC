@@ -254,3 +254,97 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the push gates (receipt review, no automatic CI trigger) were first met after GPT-PM had approved ee12ddd; the CI trigger inherited from main forced a new commit and one more review round.
 - **Root cause**: gates were read only when pushing. Layer that caught it: pre-push hook.
 - Rule next time: at sprint start list `.github/workflows` triggers and the push hooks, and fix them in the first sprint commit.
+
+## 2026-12-02 -- A migration step assumed a capability of a third-party client without checking it
+- **Kind**: FAILURE
+- **Facts**: the migration plan (option B step 2) and my first answer said a second tunnel profile could add the bearer header; tunnel-client v0.0.16 has no such option, found only when preparing the promotion. Unit tests of tunnel_proxy also found one real defect (accept-encoding not pinned to identity, so a compressed upstream body would be relayed raw without a content-encoding header).
+- **Root cause**: the plan was written from the backend side only; the client's capabilities were never read. Layer that caught it: author, at promotion time (tests caught the encoding defect).
+- Rule next time: before writing a migration step that depends on a third-party client, read that client's help or schema and quote what it can do; a relayed raw stream must pin identity encoding.
+
+## 2026-12-02 -- A credential-injecting forwarder must judge the caller before it adds the credential
+- **Kind**: FAILURE
+- **Facts**: the first forwarder (1601c15, 75 tests) stripped Host and Origin and added the backend token; my own test even asserted that arbitrary Host/Origin are accepted. It also trusted environment proxy settings, took its concurrency slot before reading the body, ignored client disconnects, and the migration text ignored the supervisor that owns the tunnel process. GPT-PM found 2 BLOCKER and 3 MAJOR.
+- **Root cause**: I treated the forwarder as plumbing and the backend as the only boundary, and wrote tests that confirmed my design instead of attacking it. Layer that caught it: GPT-PM review (tests, author and the two earlier gates missed it).
+- Rule next time: any component that adds a credential on the caller's behalf gets its own admission rules (Host, Origin, duplicates) before the credential is attached, an HTTP client that carries a credential gets `trust_env=False`, and the plan for it is read against the process supervisor that will own it. Write the abuse tests (rebinding, stalled upload, disconnect, failure after headers) in the same commit as the feature.
+
+
+## 2026-12-02 -- Independent read-only review found no blocker in the fixed forwarder
+- **Kind**: SUCCESS
+- **Facts**: after the five GPT-PM findings were fixed together with abuse tests (rebinding, env proxy, stalled upload, disconnect, failure after headers), silent-failure-hunter found 0 BLOCKER/MAJOR and 6 MINOR items; the old code failed 51 of the new tests, so the tests can fail.
+- **Why it worked**: the regression tests were written against the finding text and run against the old code first. Layer that caught the minors: sprint reviewer.
+- Rule next time: run the new abuse tests against the previous commit to prove they fail before trusting them.
+
+## 2026-12-02 -- A rationale written in a backlog item was not checked against the configuration
+- **Kind**: SHORTCOMING
+- **Facts**: backlog item 16(f) said an Origin-less request needs Mcp-Session-Id; the backend is configured `stateless_http=True`, so that was false. Two procedure steps (add hosts from a log, disable a task) also left a security gap.
+- **Root cause**: I argued from the MCP protocol in general instead of reading this server's FastMCP configuration; I treated a log line as trustworthy input. Layer that caught it: GPT-PM.
+- Rule next time: before writing "not exploitable because X" grep the configuration for X; an operator procedure never derives trust from data an attacker can produce, and "disable" is not "stop".
+
+## 2026-12-02 -- A procedure step that relies on a log line must prove the log exists and the check must be able to fail
+- **Kind**: SHORTCOMING
+- **Facts**: the migration text told the owner to read a rejection log line that was never written anywhere visible (no handler, pythonw has no stderr), and its pass checks (/readyz, status script) pass on both the old and the new target.
+- **Root cause**: I wrote the procedure from the design and did not run each step's observation against the real process model. Layer that caught it: sprint reviewer (silent-failure-hunter) after GPT-PM had accepted the earlier wording.
+- Rule next time: for every operator step name the observation that distinguishes success from failure, check that the observation exists in the real runtime (handler, stream, PID), and order teardown steps so a restart policy cannot undo them.
+
+
+## 2026-12-02 -- A setup function that adds a logging handler must be idempotent
+- **Kind**: FAILURE
+- **Facts**: my first setup_logging() added a new file handler on every call, so repeated calls or main() runs printed each rejection several times (the test agent reproduced 5 identical lines); fixed by tagging the handler and replacing an earlier tagged one. Test run: 151 passed.
+- **Root cause**: I wrote the helper for the single-start case and did not think about repeated calls. Layer that caught it: the test agent, with a repeat-call test.
+- Rule next time: any function that registers a process-wide resource (handler, hook, listener) gets a repeat-call test in the same commit.
+
+## 2026-12-02 -- A background process documented to run under pythonw was only ever run under python
+- **Kind**: FAILURE
+- **Facts**: the S1 backend (pdc_ext.server, merged) and the new forwarder were documented as `pythonw -m ...` scheduled tasks; under pythonw `sys.stdout` is None, so `print(flush=True)` and uvicorn's default log config crash at start. A plain probe confirmed `ValueError: Unable to configure formatter 'default'` with uvicorn 0.47.0. Found only by a read-only sprint reviewer, 16+ rounds in.
+- **Root cause**: every live run used `python`; nobody ran the exact command the procedure tells the owner to run. Layers that missed it: author, tests, GPT-PM rounds. Caught by silent-failure-hunter.
+- Rule next time: before documenting a command for the owner, run that exact command (here pythonw with a null console) once and observe the listener; a runtime assumption (stdout exists) is a test case.
+
+
+## 2026-12-02 -- uvicorn.run replaces the handlers I attached before it
+- **Kind**: SHORTCOMING
+- **Facts**: the file handler attached to the uvicorn loggers before `uvicorn.run` was removed by uvicorn's default log config, so uvicorn's own errors never reached the log file; the test agent proved it (handler present before `Config(...)`, absent after) and the fix is `log_config=None` plus `propagate=False`. A real `pythonw -m pdc_ext.server` start in an isolated state dir then listened and did not crash. Tests: 200 passed.
+- **Root cause**: I configured logging before the library that reconfigures it. Layer that caught it: the test agent with a before/after check.
+- Rule next time: when a library applies its own logging config, pass `log_config=None` (or configure after it) and test that the handler is still attached after the library has started.
+
+## 2026-12-02 -- Scoping the sprint reviewer to the delta made the review loop converge
+- **Kind**: SUCCESS
+- **Facts**: unscoped reviews of the forwarder kept returning new findings (3 MAJOR, then 1 MAJOR); the review limited to the delta since the previous head and to the previous findings returned 0 BLOCKER and 0 MAJOR.
+- **Why it worked**: the reviewer checked closure of named findings and hunted only regressions of the delta instead of re-opening the whole surface. Layer: sprint reviewer.
+- Rule next time: from the second review round give the sprint reviewer the previous finding list and the delta only; keep new MINOR items in the backlog instead of fixing them in the approved head.
+
+## 2026-12-02 -- I rated two irreversible-operation gaps as MINOR; they were MAJOR
+- **Kind**: SHORTCOMING
+- **Facts**: I put "WriteAllText is not atomic / the post-edit hash is not recorded" and "the PID is not re-validated before stopping" into the backlog as MINOR; GPT-PM promoted both to MAJOR because they sit on the cutover and rollback of a production tunnel (half-written YAML, a reused PID stopping the wrong process).
+- **Root cause**: I judged severity by how likely the failure is, not by what a failure does to a step that cannot be undone. Layer that caught it: GPT-PM.
+- Rule next time: any gap in a step that changes or kills production state (config replace, process stop) is MAJOR until the step is transactional (temp file, validate, replace; verified identity before kill), whatever its probability.
+
+## 2026-12-02 -- A validation step that cannot fail is not a validation
+- **Kind**: SHORTCOMING
+- **Facts**: my "validate the temporary file (valid YAML)" step named no parser and the suggested `tunnel-client doctor` checks the live profile, not the temp file; the sprint reviewer found it, together with a missing rollback for a failure after the replace.
+- **Root cause**: I wrote the checks as intentions and did not ask what input would make each one fail. Layer that caught it: sprint reviewer.
+- Rule next time: for every validation step in an operator procedure name the tool, the input it reads and one input that makes it fail; a check that only reads the thing it is about to replace (or the live copy) gates nothing.
+
+## 2026-12-02 -- Fixing every minor finding in a runbook keeps the review loop open
+- **Kind**: SHORTCOMING
+- **Facts**: after the two MAJOR procedure items were fixed, the delta-scoped reviewer returned 6 MINOR, then 3 MINOR, each time on text I had just written; I fixed the 6 (they sat on irreversible steps) and backlogged the 3 (wording only).
+- **Root cause**: each rewrite of a long procedure creates new wording gaps; a gap count that does not reach zero is expected for prose.
+- Rule next time: fix a procedure finding when it can cause an irreversible mistake; for wording gaps stop at 0 BLOCKER / 0 MAJOR, backlog the rest and disclose them in the review packet.
+
+## 2026-12-02 -- "If it throws, nothing changed" was written without reading the API's failure modes
+- **Kind**: SHORTCOMING
+- **Facts**: the procedure used [IO.File]::Replace with a $null backup and claimed a failure leaves the destination untouched; ReplaceFileW can fail with error 1176 and lose the destination when no backup is given. Found by GPT-PM in round 4, after two internal reviews had accepted the step.
+- **Root cause**: I assumed a replace primitive is all-or-nothing instead of reading its documented failure conditions, and the sprint reviewer checked the flow, not the API contract. Layer that caught it: GPT-PM.
+- Rule next time: for a runbook step that replaces or deletes a production file, read the failure table of the OS primitive, never write "nothing changed" after a failed call, and always inspect the real state (exists, hash) before the next action.
+
+## 2026-12-02 -- Two operations that share one backup name collide; unique names remove the whole class
+- **Kind**: SHORTCOMING
+- **Facts**: the cutover and the rollback both used `personal-dc.yaml.replace-backup`, so my own "refuse if it exists" rule blocked the rollback; the reviewer found it after a fix that had been written to cure a different failure (error 1176).
+- **Root cause**: a fix for one failure mode added a fixed file name without checking how the opposite operation uses it. Layer that caught it: sprint reviewer.
+- Rule next time: in a runbook every artefact an operation creates gets a unique name (timestamp) and nothing created by one operation is overwritten or deleted by another; a fixed name needs a written owner and lifetime.
+
+## 2026-12-02 -- Giving the reviewer a severity rule made the loop terminate
+- **Kind**: SUCCESS
+- **Facts**: after the review prompt said "MAJOR only if it can leave production without a working profile, stop the tunnel-client on an unverified file, destroy the only good copy or cut over unattended; wording is MINOR", the next review returned 0 MAJOR and 5 MINOR instead of another MAJOR.
+- **Why it worked**: the reviewer classified by consequence instead of by novelty. Layer: sprint reviewer.
+- Rule next time: put the severity rule (what makes a finding MAJOR in this system) into every review prompt from round 1, and always ask the reviewer to confirm which items cannot cause irreversible damage.
+
