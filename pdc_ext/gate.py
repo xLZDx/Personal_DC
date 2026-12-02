@@ -508,6 +508,8 @@ class Gate:
             self.recent.insert(0, {**op.public(), "result": final,
                                    "ended": datetime.now(timezone.utc).isoformat(timespec="seconds")})
             del self.recent[50:]
+        if final != status:  # cancellation replaced the tool's raw status (e.g. UPSTREAM_OUTCOME_UNKNOWN)
+            details.setdefault("raw_status", status)
         if op.cancel_errors:
             details.setdefault("cancel_errors", list(op.cancel_errors))
         if op.cancel_state:

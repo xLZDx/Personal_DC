@@ -408,3 +408,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: a slow-drip test with a 0 s deadline margin returned a different status when another test process loaded the machine; fixed by a 1 s margin.
 - **Root cause**: the test encoded an exact timing instead of an ordering. Layer: functional-test-reviewer, on rerun.
 - Rule next time: tests of deadlines assert ordering with a margin of at least one second and run alone before being judged flaky.
+
+## 2026-12-02 -- A cancel callback must not claim more than it did
+- **Kind**: SHORTCOMING
+- **Facts**: closing a local connection was reported to the gate as a confirmed stop although the remote work continued; found by the silent-failure-hunter in the delta review.
+- **Root cause**: the fix for "calls cannot be stopped" returned True without asking what was stopped. Layer that caught it: reviewer.
+- Rule next time: a cancel callback confirms only what it verified; after a point of no return it reports an incomplete stop.

@@ -119,7 +119,9 @@ def control_status() -> dict[str, Any]:
                       "`python -m pdc_ext.owner open-mode off` BEFORE a rollback"],
         },
         "not_haltable": ["remote ssh commands already sent", "containers left running by docker_compose_up",
-                         "work inside WSL after the wsl.exe client is killed"],
+                         "work inside WSL after the wsl.exe client is killed",
+                         "bridged production tool calls already sent keep running on the production side "
+                         "after Emergency Stop"],
         "trust_boundary": "control state is tamper-evident (HMAC, fail closed), not an OS boundary, while the "
                           "backend runs as the owner's Windows user; the production profile on 18765 is a "
                           "separate, more permissive endpoint not governed by these switches "

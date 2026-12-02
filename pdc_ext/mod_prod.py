@@ -139,9 +139,13 @@ def _call_production(tool: str, arguments: dict[str, Any], read_timeout_s: float
     try:
         with httpx.Client(trust_env=False, follow_redirects=False) as client:
             op = current_op()
-            if op is not None:  # Emergency Stop / module OFF / open-mode OFF closes the connection mid-call
-                def close_client() -> bool:
+            # Emergency Stop / module OFF / open-mode OFF closes the connection mid-call, but only for a
+            # cancellable tool; a non-cancellable one is left to finish within its total deadline.
+            if op is not None and op.cancellable:
+                def close_client() -> Any:
                     client.close()
+                    if sent:  # tools/call already sent: production keeps running, the stop is not verified
+                        return {"status": "STOP_INCOMPLETE"}
                     return True
                 op.on_cancel(close_client)
             status, msg = _post(client, url, {
