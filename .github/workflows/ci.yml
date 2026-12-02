@@ -1,9 +1,8 @@
 name: CI
 
 on:
-  push:
-    branches: ["main"]
-  pull_request:
+  # Operator rule: automatic CI is switched off; run manually through workflow_dispatch only.
+  workflow_dispatch:
 
 permissions:
   contents: read

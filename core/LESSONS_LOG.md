@@ -248,3 +248,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: `rejected` was filled while the store sweep ran; when the sweep aborted with an exception the set was partial, yet the registry pass used it as the list of ids NOT to terminate (found by the sprint reviewer after 15 GPT-PM rounds, not by GPT-PM).
 - **Root cause**: the failure path of the producer was not considered when its output became a safety allow-list input. Layer that caught it: sprint reviewer (silent-failure-hunter), which ran only after GPT-PM approval.
 - Rule next time: run the sprint reviewers before the first GPT-PM round, not after the last; any collection built incrementally must carry a "complete" flag that consumers check.
+
+## 2026-12-02 -- Check the push gates before the last review round, not after it
+- **Kind**: SHORTCOMING
+- **Facts**: the push gates (receipt review, no automatic CI trigger) were first met after GPT-PM had approved ee12ddd; the CI trigger inherited from main forced a new commit and one more review round.
+- **Root cause**: gates were read only when pushing. Layer that caught it: pre-push hook.
+- Rule next time: at sprint start list `.github/workflows` triggers and the push hooks, and fix them in the first sprint commit.
