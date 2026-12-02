@@ -423,3 +423,7 @@ Durable decisions and evidence only. Newest entries at the bottom. Full per-comm
 
 ## 2026-12-02 -- S4 tests for the bridge: one defect fixed (HTTP status lost), tests added
 * **Evidence:** functional-test-reviewer on 6993a8e: new tests_ext/test_ext41_prod_bridge.py, 149 tests, 143 passed, 6 failed on one defect: a non-200 reply with a non-JSON body returned `INVALID_RESPONSE` instead of `HTTP_<n>`. Fixed in `pdc_ext/mod_prod.py` (status checked before decoding). The existing `test_ext24_module_matrix.py` needs `mod_prod` in its module list; the owner approved that one-line change in chat.
+
+## 2026-12-02 -- S4 final test run (HEAD 9b07f49): all green except two pre-existing failures
+* **Evidence:** functional-test-reviewer, `TEMP=D:\Temp`, one file per call: test_ext40_open_mode 78 passed; test_ext41_prod_bridge 149 passed; test_ext24_module_matrix 145 passed, 1 skipped (no adb); test_ext02 31, test_ext03 25, test_ext04 33, test_ext06 14 passed; test_ext14_round3_regressions 83 passed, 2 failed (`test_r1_fs_write_into_tool_dir_refused`, flutter git.exe and android platform-tools targets: `PolicyError outside allowed roots` before PATH_IN_PROTECTED_CODE; the same two fail on base f109f47, so they predate S4 and depend on config/policy.json roots on this machine). The owner-approved one-line edit to test_ext24 adds `mod_prod` to `_real_functions()`.
+* **Decision:** the two test_ext14 failures are recorded, not fixed here (unchanged behaviour, production policy file is out of scope).

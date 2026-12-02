@@ -390,3 +390,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the bridge decoded JSON before looking at the HTTP status, so HTML error pages from an upstream layer lost their status code.
 - **Root cause**: the implementer handled the happy path and JSON error bodies only. Layer that caught it: functional-test-reviewer with a fake upstream.
 - Rule next time: in any client wrapper decide on the status first, then parse; test with a non-JSON error body.
+
+## 2026-12-02 -- Running tests with the system TEMP outside the policy roots gives false failures
+- **Kind**: SHORTCOMING
+- **Facts**: 16 ext24 tests failed with `CLASSIFY_FAILED:PolicyError` until the tester set TEMP=D:\Temp; they looked like regressions from the bridge.
+- **Root cause**: the production policy roots do not include the system temp folder and the tests use it. Layer that caught it: the tester, by running the base commit.
+- Rule next time: give the tester the environment (TEMP=D:\Temp) in the first brief and always compare a failing test against the base commit before calling it a defect.

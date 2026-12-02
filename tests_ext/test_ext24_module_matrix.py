@@ -45,7 +45,7 @@ def _registry():
 def _real_functions() -> dict:
     from pdc_ext import mod_android, mod_terminal
     funcs = {fn.__name__: fn for mod in (mod_terminal, mod_android) for fn in mod.TOOLS}
-    for name in ("mod_fs", "mod_desktop", "mod_system", "mod_dev", "mod_net"):
+    for name in ("mod_fs", "mod_desktop", "mod_system", "mod_dev", "mod_net", "mod_prod"):
         mod = __import__(f"pdc_ext.{name}", fromlist=["TOOLS"])
         funcs.update({fn.__name__: fn for fn in mod.TOOLS})
     return funcs
