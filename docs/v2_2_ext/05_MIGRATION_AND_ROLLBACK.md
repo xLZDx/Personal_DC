@@ -69,7 +69,9 @@ Procedure:
    (`scripts\status-autostart.ps1`; the tunnel-client lives in a kill-on-close job of the supervisor, so with no
    supervisor there is no child to stop and no cutover: start the supervisor first). Before: refuse to continue if
    `personal-dc.yaml.bak-before-ext` already exists; copy `personal-dc.yaml` to `personal-dc.yaml.bak-before-ext`;
-   write a record next to it (`personal-dc.yaml.bak-before-ext.json`) with the SHA-256 of the original file, the
+   prepare a record that is written ONCE as a NEW file right before the replace (`personal-dc.yaml.bak-before-ext.json`,
+   refuse if it exists; it is never replaced or updated, so no replace can lose it) with the SHA-256 of the original
+   file, the expected post-edit hash and the name of the cutover's replace-backup (both defined below), the
    original `mcp.server_urls[0].url` (`http://127.0.0.1:18765/mcp`), the new backup folder name, and the identity of
    the tunnel-client to be stopped: PID, process creation time, executable path and the PID of its parent (the
    supervisor's PowerShell running `scripts/start-autostart.ps1`), from `Get-CimInstance Win32_Process`.
@@ -84,25 +86,35 @@ Procedure:
    `http://127.0.0.1:18791/mcp` and every other key equals the original's parsed value, and a line-by-line comparison
    with the original shows exactly one changed line, the url (`tunnel-client doctor --profile personal-dc` reads the
    LIVE profile, so it can only be a post-check after the replace, never the gate). Immediately before the replace
-   re-hash the destination and abort if it differs from the recorded original hash (someone edited it meanwhile). Before the replace compute the SHA-256 of the VALIDATED temporary file and write it into the record as the expected
-   post-edit hash (the record, written through a temporary file and replaced the same way, is the source of this
-   hash, never the live file). Only then replace the destination with `[IO.File]::Replace(temp, personal-dc.yaml,
-   personal-dc.yaml.replace-backup)` (same volume). The backup argument is NOT `$null`: without a replacement-time
-   backup Windows can fail with ERROR_UNABLE_TO_MOVE_REPLACEMENT (1176) and leave the destination missing. Refuse to
-   continue if `personal-dc.yaml.replace-backup` already exists. After the replace hash the destination: it must equal
-   the expected hash, otherwise someone changed the file in between and this is a cutover failure. Read the
-   destination back and confirm the new url. Delete the temporary file in a `finally` block on every path. If anything
-   fails before the replace, stop: nothing was changed (delete the temporary file and stop). If the replace throws,
-   do NOT assume that nothing changed; inspect the real destination: (i) it exists and its hash equals the recorded
-   original: unchanged, delete the temporary file and stop; (ii) it is missing: recover it first, from
-   `personal-dc.yaml.replace-backup` if that exists, otherwise from `personal-dc.yaml.bak-before-ext` after verifying its
-   hash against the recorded original (copy to a temporary file in the same directory, then move it into place), and
-   confirm that the destination hash equals the recorded original before anything else happens; (iii) it exists with
-   any other hash: treat it as a cutover failure and run Rollback B. If anything fails AFTER a successful replace
-   (hash check, read-back, record update), treat it as a cutover failure and run Rollback B before leaving this step:
-   the next supervisor recycle (a health failure or the daily rollover) would otherwise cut over unattended without
-   the pass criteria being checked.
-   Stop the tunnel-client only through a fresh identity check made immediately before the stop: apply the selection
+   re-hash the destination and abort if it differs from the recorded original hash (someone edited it meanwhile). Before the replace compute the SHA-256 of the VALIDATED temporary file (the expected post-edit hash; it comes from
+   the temporary file, never from the live file), compare `(Get-Acl personal-dc.yaml).Sddl` for later, and now create
+   the record described above with every field. Every `[IO.File]::Replace` in this procedure uses a NEW unique
+   replacement-time backup name, `personal-dc.yaml.replace-backup-<UTC yyyyMMddTHHmmssZ>` (refuse if it exists; never
+   reuse a name, never overwrite or delete a replace-backup, so the good copy of the original always survives). The
+   backup argument is NOT `$null`: without a replacement-time backup Windows can fail with
+   ERROR_UNABLE_TO_MOVE_REPLACEMENT (1176) and leave the destination missing. Replace the destination with
+   `[IO.File]::Replace(temp, personal-dc.yaml, personal-dc.yaml.replace-backup-<UTC timestamp>)` (same volume). After
+   the replace hash the destination: it must equal the expected hash, otherwise someone changed the file in between
+   and this is a cutover failure. Compare `(Get-Acl personal-dc.yaml).Sddl` with the value taken before (the .NET
+   Replace ignores ACL and attribute merge errors, so a difference is a cutover failure). Read the destination back
+   and confirm the new url. Delete the temporary file in a `finally` block on every path. If anything fails before
+   the replace, stop: nothing was changed (delete the temporary file and stop). If the replace throws, do NOT assume
+   that nothing changed; inspect the real destination: (i) it exists and its hash equals the recorded original:
+   unchanged, delete the temporary file; the step ends, no cutover; (ii) it is missing: recover it first. Candidates in
+   this order: the newest `personal-dc.yaml.replace-backup-*` and `personal-dc.yaml.bak-before-ext`; use the first
+   whose SHA-256 equals the recorded original (copy it to a temporary file in the same directory, then move it into
+   place) and confirm that the destination hash equals the recorded original before anything else happens. If no
+   candidate verifies, escalate to the owner and do not stop or restart anything. After any recovery from a missing
+   destination run `scripts\status-autostart.ps1` and look for `supervisor_fatal` in the supervisor log (a recycle in
+   the window with no destination makes tunnel-client fail at start); if the supervisor gave up and the file is
+   verified, start it through the recovery task `Personal_DC_V2_Tunnel_Recovery`; the step ends, no cutover;
+   (iii) it exists with any other hash: treat it as a cutover failure and run Rollback B. If anything fails AFTER a
+   successful replace (hash check, ACL comparison, read-back), treat it as a cutover failure and run Rollback B before
+   leaving this step: the next supervisor recycle (a health failure or the daily rollover) would otherwise cut over
+   unattended without the pass criteria being checked.
+   Stop the tunnel-client only if the destination exists, its hash equals the expected hash and the read-back is
+   confirmed; otherwise do not stop anything.
+   The stop goes through a fresh identity check made immediately before it: apply the selection
    rule, re-read the process and require that its creation time, executable path (`tunnel-client.exe`) and parent PID
    equal the record, and that the parent's command line is the supervisor script; stop the process object returned by
    that very check (not a PID typed earlier, which Windows may have reused after a supervisor recycle). Immediately
@@ -126,28 +138,32 @@ Procedure:
    transport (tunnel-client documentation or its own admin UI/logs on 18080, or a request you made yourself
    through the tunnel while no other client was active). Use exact values, never wildcards, never `null`
    (an opaque Origin), never a public site name. If safe compatibility cannot be established, run Rollback B.
-4. Rollback B: first check that `personal-dc.yaml` exists (if it is missing, recover it before anything else: copy
-   `personal-dc.yaml.replace-backup`, or the backup below once its hash is verified, to a temporary file in the same
-   directory and move it into place); then verify the backup: the SHA-256 of `personal-dc.yaml.bak-before-ext` must equal the original hash in the
-   record, otherwise do not use it (restore only the url from the record). Restore with the same temporary-file
-   procedure as the cutover (write to a temporary file in the same directory, validate it with the named parser,
-   re-hash the destination right before, then `[IO.File]::Replace`, BOM-free, same line endings; delete the temporary
-   file in a `finally`): if the record holds a post-edit hash and the current file hash equals it, replace the file with
-   the backup; if the current hash differs, or the record has no post-edit hash (the cutover was interrupted), change
-   only the `url` back to the recorded original. Then assert that the url is `http://127.0.0.1:18765/mcp` (and, for a
-   whole-file restore, that the hash equals the recorded original). If the restore, the url assertion or the hash
-   verification fails or cannot be completed, do NOT stop or restart the tunnel-client and do not start the supervisor:
-   the file is still on the extension target or damaged; repeat the restore and escalate to the owner, and stop the
-   tunnel-client only after the restore is verified. The record holds the tunnel-client that step 3
-   stopped, so re-capture the identity under the selection rule before the stop (never reuse the old PID). Stop only
-   the tunnel-client child with the same fresh identity check as in step 3 (creation time, `tunnel-client.exe` path,
-   parent PID, parent command line; stop the object returned by the check; refuse and refresh on any mismatch); the
-   supervisor restarts the stack on the original target. If no supervisor is running (no tunnel-client child exists),
-   there is nothing to stop: restore the file, then start the supervisor through its scheduled task
-   (`Personal_DC_V2_Tunnel`, recovery task `Personal_DC_V2_Tunnel_Recovery`). Pass criteria: a NEW tunnel-client PID,
-   `tunnel_ready` in the supervisor log, and a production-only tool (an H3/AEVE tool) answers through the tunnel.
-   Afterwards rename `personal-dc.yaml.bak-before-ext`, `personal-dc.yaml.replace-backup` and the `.json` record with a timestamp so the next attempt
-   is not blocked by the "refuse if it exists" guard.
+4. Rollback B: first check that `personal-dc.yaml` exists; if it is missing, recover it before anything else with the
+   recovery rule of step 3 (ii). Then verify the backup: the SHA-256 of `personal-dc.yaml.bak-before-ext` must equal
+   the original hash in the record, otherwise do not use it for a whole-file restore (restore only the url from the
+   record; a `personal-dc.yaml.replace-backup-*` file whose own hash equals the recorded original is the other good
+   copy; never delete or overwrite any replace-backup). Restore with the same temporary-file procedure as the
+   cutover, but with a NEW unique backup name of its own (`personal-dc.yaml.replace-backup-<UTC timestamp>`; refuse if
+   it exists; never touch the name the cutover used): write to a temporary file in the same directory, validate it
+   with the named parser, re-hash the destination right before, then `[IO.File]::Replace(temp, personal-dc.yaml,
+   <new backup name>)`, BOM-free, same line endings, temporary file deleted in a `finally`. If the record's expected
+   post-edit hash equals the current file hash, replace the file with the backup copy; if the current hash differs, or
+   the cutover was interrupted so that the expected hash never appeared, change only the `url` back to the recorded
+   original. Then assert that the url is `http://127.0.0.1:18765/mcp` (and, for a whole-file restore, that the hash
+   equals the recorded original). If the restore, the url assertion or the hash verification fails or cannot be
+   completed, do NOT stop or restart the tunnel-client and do not start the supervisor: the file is still on the
+   extension target or damaged; repeat the restore and escalate to the owner, and stop the tunnel-client only after the
+   restore is verified. The record holds the tunnel-client that step 3 stopped or was about to stop, so re-capture the
+   identity under the selection rule before the stop (never reuse the old PID). Stop only the tunnel-client child with
+   the same fresh identity check as in step 3 (creation time, `tunnel-client.exe` path, parent PID, parent command
+   line; stop the object returned by the check; refuse and refresh on any mismatch); the supervisor restarts the stack
+   on the original target. If no supervisor is running (no tunnel-client child exists), there is nothing to stop:
+   restore the file, then start the supervisor through its scheduled task (`Personal_DC_V2_Tunnel`, recovery task
+   `Personal_DC_V2_Tunnel_Recovery`; the task must be Ready, Running or Queued, a Disabled task has to be enabled by
+   the owner first). Pass criteria: a NEW tunnel-client PID, `tunnel_ready` in the supervisor log, and a
+   production-only tool (an H3/AEVE tool) answers through the tunnel. Afterwards rename
+   `personal-dc.yaml.bak-before-ext` and its `.json` record with a timestamp so the next attempt is not blocked by the
+   "refuse if it exists" guard; keep every `personal-dc.yaml.replace-backup-*` file as evidence.
    If the promotion is abandoned also do this, in this order, because the tasks restart on failure: first disable
    the two Ext tasks, then stop the running forwarder and verify that
    nothing listens on 18791 any more (`Get-NetTCPConnection -LocalPort 18791 -State Listen` returns nothing;

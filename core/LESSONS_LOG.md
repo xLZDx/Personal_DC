@@ -336,3 +336,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Root cause**: I assumed a replace primitive is all-or-nothing instead of reading its documented failure conditions, and the sprint reviewer checked the flow, not the API contract. Layer that caught it: GPT-PM.
 - Rule next time: for a runbook step that replaces or deletes a production file, read the failure table of the OS primitive, never write "nothing changed" after a failed call, and always inspect the real state (exists, hash) before the next action.
 
+## 2026-12-02 -- Two operations that share one backup name collide; unique names remove the whole class
+- **Kind**: SHORTCOMING
+- **Facts**: the cutover and the rollback both used `personal-dc.yaml.replace-backup`, so my own "refuse if it exists" rule blocked the rollback; the reviewer found it after a fix that had been written to cure a different failure (error 1176).
+- **Root cause**: a fix for one failure mode added a fixed file name without checking how the opposite operation uses it. Layer that caught it: sprint reviewer.
+- Rule next time: in a runbook every artefact an operation creates gets a unique name (timestamp) and nothing created by one operation is overwritten or deleted by another; a fixed name needs a written owner and lifetime.
+

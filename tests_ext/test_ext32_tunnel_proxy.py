@@ -1226,7 +1226,8 @@ def test_migration_doc_orders_backup_before_cutover_and_backend_before_proxy():
     assert sec.index("copy `personal-dc.yaml` to `personal-dc.yaml.bak-before-ext`") < sec.index("Rollback B:")
     assert "never wildcards" in sec
     assert "Stop only the tunnel-client child" in sec
-    assert "Stop the tunnel-client only through a fresh identity check" in sec
+    assert "Stop the tunnel-client only if the destination exists" in sec
+    assert "The stop goes through a fresh identity check made immediately before it" in sec
 
 
 def _rollback_b_section():
@@ -2002,15 +2003,15 @@ def test_doc_step3_five_minute_rollback_trigger_includes_supervisor_fatal_and_ma
 
 def test_doc_rollback_b_restores_only_the_url_when_the_file_changed_and_renames_the_backup_afterwards():
     s = _rollback_b_section()
-    assert ("if the record holds a post-edit hash and the current file hash equals it, "
-            "replace the file with the backup") in s
-    assert ("if the current hash differs, or the record has no post-edit hash (the cutover was interrupted), "
+    assert ("If the record's expected post-edit hash equals the current file hash, "
+            "replace the file with the backup copy") in s
+    assert ("if the current hash differs, or the cutover was interrupted so that the expected hash never appeared, "
             "change only the `url` back to the recorded original") in s
     assert s.index("replace the file with the backup") < s.index("change only the `url` back")
     assert "(and, for a whole-file restore, that the hash equals the recorded original)" in s
     ren = s[s.index("Afterwards rename"):]
-    assert ("`personal-dc.yaml.bak-before-ext`, `personal-dc.yaml.replace-backup` and the `.json` record "
-            "with a timestamp") in ren
+    assert "rename `personal-dc.yaml.bak-before-ext` and its `.json` record with a timestamp" in ren
+    assert "keep every `personal-dc.yaml.replace-backup-*` file as evidence" in ren
     assert 'the "refuse if it exists" guard' in ren
     assert s.index("Pass criteria") < s.index("Afterwards rename")
 
@@ -2031,16 +2032,19 @@ def test_doc_step3_atomic_replace_via_temp_file_validate_replace_read_back_recor
     assert "BOM-free, same line endings" in s
     assert "a line-by-line comparison with the original shows exactly one changed line, the url" in s
     assert "equals `http://127.0.0.1:18791/mcp` and every other key equals the original's parsed value" in s
-    assert "`[IO.File]::Replace(temp, personal-dc.yaml, personal-dc.yaml.replace-backup)`" in s
+    assert ("`[IO.File]::Replace(temp, personal-dc.yaml, personal-dc.yaml.replace-backup-<UTC timestamp>)`"
+            in s)
     assert "If anything fails before the replace, stop: nothing was changed" in s
     i_temp = s.index("write the complete new text to a temporary file")
     i_val = s.index("validate the temporary file")
     i_rehash = s.index("re-hash the destination and abort if it differs from the recorded original hash")
-    i_exp = s.index("write it into the record as the expected post-edit hash")
+    i_exp = s.index("compute the SHA-256 of the VALIDATED temporary file")
+    i_rec = s.index("now create the record described above")
     i_rep = s.index("[IO.File]::Replace(temp")
     i_after = s.index("After the replace hash the destination")
+    i_sddl = s.index("with the value taken before")
     i_back = s.index("Read the destination back")
-    assert i_temp < i_val < i_rehash < i_exp < i_rep < i_after < i_back
+    assert i_temp < i_val < i_rehash < i_exp < i_rec < i_rep < i_after < i_sddl < i_back
 
 
 def test_doc_step3_does_not_call_the_plain_write_atomic():
@@ -2049,21 +2053,21 @@ def test_doc_step3_does_not_call_the_plain_write_atomic():
     assert s.index("WriteAllText(temp, text") < s.index("[IO.File]::Replace(temp")
 
 
-def test_doc_step3_record_lists_every_identity_field_and_the_post_edit_hash_comes_later():
+def test_doc_step3_record_lists_every_identity_field_and_the_expected_post_edit_hash_and_backup_name():
     s = _step3()
     rec = s[s.index("`personal-dc.yaml.bak-before-ext.json`"):s.index("Change the `url`")]
     for needle in ("SHA-256 of the original file", "http://127.0.0.1:18765/mcp", "new backup folder name",
                    "PID, process creation time, executable path", "the PID of its parent",
                    "scripts/start-autostart.ps1"):
         assert needle in rec, needle
-    assert "post-edit" not in rec
-    assert "expected post-edit hash" in s
+    assert "expected post-edit hash" in rec and "name of the cutover's replace-backup" in rec
+    assert "written ONCE as a NEW file right before the replace" in s
 
 
 def test_doc_step3_stops_tunnel_client_only_through_a_fresh_verified_identity_check():
     s = _step3()
     for needle in (
-        "fresh identity check made immediately before the stop",
+        "a fresh identity check made immediately before it",
         "creation time, executable path (`tunnel-client.exe`) and parent PID equal the record",
         "the parent's command line is the supervisor script",
         "stop the process object returned by that very check (not a PID typed earlier",
@@ -2084,14 +2088,15 @@ def test_doc_rollback_b_stop_uses_the_same_verified_identity_check():
 
 def test_doc_rollback_b_verifies_backup_hash_and_uses_the_same_temp_replace_procedure():
     s = _rollback_b_section()
-    assert "then verify the backup" in s
+    assert "Then verify the backup" in s
     assert "must equal the original hash in the record" in s
-    assert "otherwise do not use it (restore only the url from the record)" in s
+    assert "otherwise do not use it for a whole-file restore (restore only the url from the record" in s
     assert "same temporary-file procedure as the cutover" in s
     assert ("validate it with the named parser, re-hash the destination right before, "
-            "then `[IO.File]::Replace`, BOM-free, same line endings; delete the temporary file in a `finally`") in s
-    assert "the record holds a post-edit hash" in s
-    assert s.index("then verify the backup") < s.index("[IO.File]::Replace") < s.index("Then assert that the url")
+            "then `[IO.File]::Replace(temp, personal-dc.yaml, <new backup name>)`, BOM-free, same line endings, "
+            "temporary file deleted in a `finally`") in s
+    assert "the record's expected post-edit hash equals the current file hash" in s
+    assert s.index("Then verify the backup") < s.index("[IO.File]::Replace") < s.index("Then assert that the url")
     assert s.index("Then assert that the url") < s.index("Stop only the tunnel-client child") < s.index("Pass criteria")
     assert s.index("Pass criteria") < s.index("Afterwards rename")
 
@@ -2135,10 +2140,11 @@ def test_doc_step3_order_temp_validate_rehash_replace_readback_record_via_temp_a
         "write the complete new text to a temporary file",
         "validate the temporary file",
         "re-hash the destination",
-        "write it into the record as the expected post-edit hash",
-        "written through a temporary file and replaced the same way",
+        "compute the SHA-256 of the VALIDATED temporary file",
+        "now create the record described above",
         "[IO.File]::Replace(temp",
         "After the replace hash the destination",
+        "with the value taken before",
         "Read the destination back",
         "Delete the temporary file in a `finally` block on every path",
     ]
@@ -2151,8 +2157,9 @@ def test_doc_step3_failure_before_replace_stops_and_failure_after_replace_runs_r
     s = _step3()
     assert "If anything fails before the replace, stop: nothing was changed" in s
     assert "or the replace itself throws, stop" not in s
-    after = s[s.index("If anything fails AFTER a successful replace"):s.index("Stop the tunnel-client only through")]
-    assert "(hash check, read-back, record update)" in after
+    after = s[s.index("If anything fails AFTER a successful replace"):s.index("Stop the tunnel-client only if")]
+    assert "(hash check, ACL comparison, read-back)" in after
+    assert "record update" not in s
     assert "treat it as a cutover failure and run Rollback B before leaving this step" in after
     assert "the next supervisor recycle" in after and "would otherwise cut over unattended" in after
     assert s.index("If anything fails before the replace") < s.index("If anything fails AFTER a successful replace")
@@ -2160,7 +2167,7 @@ def test_doc_step3_failure_before_replace_stops_and_failure_after_replace_runs_r
 
 def test_doc_step3_stop_rechecks_creation_time_on_get_process_and_states_the_residual_window():
     s = _step3()
-    st = s[s.index("Stop the tunnel-client only through"):s.index("Pass criteria")]
+    st = s[s.index("The stop goes through a fresh identity check"):s.index("Pass criteria")]
     assert "stop the process object returned by that very check" in st
     assert "check the creation time once more on `Get-Process -Id`" in st
     assert "Immediately before `Stop-Process -InputObject`" in st
@@ -2182,8 +2189,8 @@ def test_doc_rollback_b_dead_supervisor_branch_restores_then_starts_through_the_
 
 def test_doc_rollback_b_url_only_also_when_record_lacks_post_edit_hash_and_backup_hash_is_checked_first():
     s = _rollback_b_section()
-    assert "or the record has no post-edit hash (the cutover was interrupted)" in s
-    assert "otherwise do not use it (restore only the url from the record)" in s
+    assert "or the cutover was interrupted so that the expected hash never appeared" in s
+    assert "otherwise do not use it for a whole-file restore (restore only the url from the record" in s
     assert s.index("must equal the original hash in the record") < s.index("replace the file with the backup")
     assert s.index("re-capture the identity under the selection rule") < s.index("Stop only the tunnel-client child")
 
@@ -2221,24 +2228,25 @@ def test_doc_step3_replace_uses_a_replacement_time_backup_never_null_and_names_e
     s = _step3()
     call = s[s.index("[IO.File]::Replace(temp"):]
     call = call[:call.index(")") + 1]
-    assert "personal-dc.yaml.replace-backup" in call
+    assert "personal-dc.yaml.replace-backup-<UTC timestamp>" in call
     assert "$null" not in call
     assert "$null, " not in s and "personal-dc.yaml, $null" not in s
     assert "The backup argument is NOT `$null`" in s
     assert "ERROR_UNABLE_TO_MOVE_REPLACEMENT (1176)" in s
     assert "leave the destination missing" in s
-    assert "Refuse to continue if `personal-dc.yaml.replace-backup` already exists" in s
+    assert "(refuse if it exists; never reuse a name, never overwrite or delete a replace-backup" in s
 
 
 def test_doc_step3_expected_hash_is_of_the_validated_temp_file_recorded_before_the_replace_and_checked_after():
     s = _step3()
     assert "compute the SHA-256 of the VALIDATED temporary file" in s
-    assert "expected post-edit hash (the record, written through a temporary file and replaced the same way, is the source of this hash, never the live file)" in s
+    assert "(the expected post-edit hash; it comes from the temporary file, never from the live file)" in s
     i_val = s.index("validate the temporary file")
-    i_exp = s.index("expected post-edit hash")
+    i_exp = s.index("now create the record described above")
     i_rep = s.index("[IO.File]::Replace(temp")
     i_after = s.index("After the replace hash the destination")
     assert i_val < s.index("VALIDATED temporary file") < i_exp < i_rep < i_after
+    assert "with every field" in s[i_exp:i_rep]
     after = s[i_after:s.index("Read the destination back")]
     assert "it must equal the expected hash" in after
     assert "otherwise someone changed the file in between and this is a cutover failure" in after
@@ -2249,14 +2257,14 @@ def test_doc_step3_after_a_throwing_replace_inspects_the_real_destination_in_thr
     s = _step3()
     assert "If the replace throws, do NOT assume that nothing changed; inspect the real destination" in s
     i0 = s.index("do NOT assume that nothing changed")
-    c1 = s.index("(i) it exists and its hash equals the recorded original: unchanged, delete the temporary file and stop", i0)
+    c1 = s.index("(i) it exists and its hash equals the recorded original: unchanged, delete the temporary file; the step ends, no cutover", i0)
     c2 = s.index("(ii) it is missing: recover it first", c1)
     c3 = s.index("(iii) it exists with any other hash: treat it as a cutover failure and run Rollback B", c2)
     assert c1 < c2 < c3
     case2 = s[c2:c3]
-    assert case2.index("personal-dc.yaml.replace-backup") < case2.index("personal-dc.yaml.bak-before-ext")
-    assert "otherwise from `personal-dc.yaml.bak-before-ext` after verifying its hash against the recorded original" in case2
-    assert "copy to a temporary file in the same directory, then move it into place" in case2
+    assert case2.index("the newest `personal-dc.yaml.replace-backup-*`") < case2.index("`personal-dc.yaml.bak-before-ext`")
+    assert "use the first whose SHA-256 equals the recorded original" in case2
+    assert "copy it to a temporary file in the same directory, then move it into place" in case2
     assert "confirm that the destination hash equals the recorded original before anything else happens" in case2
     assert "If anything fails before the replace, stop: nothing was changed" in s
     assert s.index("If anything fails before the replace") < i0 < s.index("If anything fails AFTER a successful replace")
@@ -2266,8 +2274,8 @@ def test_doc_rollback_b_first_checks_the_file_exists_and_recovers_before_anythin
     s = _rollback_b_section()
     assert s.startswith("4. Rollback B: first check that `personal-dc.yaml` exists")
     assert "if it is missing, recover it before anything else" in s
-    assert "`personal-dc.yaml.replace-backup`, or the backup below once its hash is verified" in s
-    assert s.index("first check that `personal-dc.yaml` exists") < s.index("then verify the backup") < s.index("[IO.File]::Replace")
+    assert "with the recovery rule of step 3 (ii)" in s
+    assert s.index("first check that `personal-dc.yaml` exists") < s.index("Then verify the backup") < s.index("[IO.File]::Replace")
 
 
 def test_doc_rollback_b_failed_restore_never_stops_or_restarts_tunnel_client_or_starts_supervisor():
@@ -2293,6 +2301,105 @@ def test_review_packet_item_20_records_r4_01_as_fixed_and_item_19_keeps_a_and_c_
     assert "item 19(a), (c)" in row and "stay MINOR backlog" in row
     r19 = doc[doc.index("| 19 |"):doc.index("| 20 |")]
     assert "Open (backlog" in r19 and "(a) Rollback B says" in r19 and "(c) after a cutover aborted" in r19
+
+
+# ------------------------------------------------------------------ 19e. sprint review: unique replace-backup, new-file record, gate, recovery, SDDL
+def test_doc_step3_every_replace_uses_a_new_unique_utc_backup_name_never_reused_or_deleted():
+    s = _step3()
+    assert "Every `[IO.File]::Replace` in this procedure uses a NEW unique replacement-time backup name" in s
+    assert "`personal-dc.yaml.replace-backup-<UTC yyyyMMddTHHmmssZ>`" in s
+    seg = s[s.index("Every `[IO.File]::Replace`"):s.index("The backup argument is NOT `$null`")]
+    assert "refuse if it exists" in seg
+    assert "never reuse a name, never overwrite or delete a replace-backup" in seg
+    assert "the good copy of the original always survives" in seg
+    tail = s[s.index("The backup argument is NOT `$null`"):s.index("Replace the destination with")]
+    assert "ERROR_UNABLE_TO_MOVE_REPLACEMENT (1176)" in tail and "leave the destination missing" in tail
+    # no fixed (non-unique) backup name is left anywhere in step 3
+    assert "personal-dc.yaml.replace-backup`" not in s and "personal-dc.yaml.replace-backup)" not in s
+
+
+def test_doc_rollback_b_uses_its_own_new_backup_name_and_keeps_every_replace_backup():
+    s = _rollback_b_section()
+    assert "with a NEW unique backup name of its own" in s
+    assert "`personal-dc.yaml.replace-backup-<UTC timestamp>`; refuse if it exists; never touch the name the cutover used" in s
+    assert "`[IO.File]::Replace(temp, personal-dc.yaml, <new backup name>)`" in s
+    assert "$null" not in s
+    assert "never delete or overwrite any replace-backup" in s
+    ren = s[s.index("Afterwards rename"):]
+    assert "keep every `personal-dc.yaml.replace-backup-*` file as evidence" in ren
+    only = ren[:ren.index("keep every")]
+    assert "replace-backup" not in only  # only bak-before-ext and its .json record are renamed
+    assert "`personal-dc.yaml.bak-before-ext` and its `.json` record" in only
+
+
+def test_doc_step3_record_is_a_new_file_written_once_before_the_replace_never_updated():
+    s = _step3()
+    rec = s[s.index("prepare a record"):s.index("Selection rule")]
+    assert "written ONCE as a NEW file right before the replace" in rec
+    assert "refuse if it exists; it is never replaced or updated, so no replace can lose it" in rec
+    assert "the expected post-edit hash and the name of the cutover's replace-backup" in rec
+    assert "record update" not in s
+    assert s.index("now create the record described above") < s.index("[IO.File]::Replace(temp")
+
+
+def test_doc_step3_stop_is_gated_on_destination_expected_hash_and_read_back():
+    s = _step3()
+    gate = ("Stop the tunnel-client only if the destination exists, its hash equals the expected hash "
+            "and the read-back is confirmed; otherwise do not stop anything.")
+    assert gate in s
+    assert s.index("Read the destination back") < s.index(gate) < s.index("The stop goes through a fresh identity check")
+    assert s.index("If anything fails AFTER a successful replace") < s.index(gate)
+
+
+def test_doc_step3_missing_destination_recovery_order_escalation_status_check_and_end_of_step():
+    s = _step3()
+    c1 = s.index("(i) it exists")
+    c2 = s.index("(ii) it is missing: recover it first")
+    c3 = s.index("(iii) it exists with any other hash")
+    case2 = s[c2:c3]
+    assert case2.index("the newest `personal-dc.yaml.replace-backup-*`") < case2.index("`personal-dc.yaml.bak-before-ext`")
+    assert "whose SHA-256 equals the recorded original" in case2
+    assert "If no candidate verifies, escalate to the owner and do not stop or restart anything" in case2
+    assert "run `scripts\\status-autostart.ps1` and look for `supervisor_fatal`" in case2
+    assert case2.index("supervisor_fatal") < case2.index("`Personal_DC_V2_Tunnel_Recovery`")
+    assert "if the supervisor gave up and the file is verified, start it through the recovery task" in case2
+    assert case2.rstrip().endswith("the step ends, no cutover;")
+    assert "the step ends, no cutover" in s[c1:c2]
+    assert s[c3:].startswith("(iii) it exists with any other hash: treat it as a cutover failure and run Rollback B")
+
+
+def test_doc_step3_compares_sddl_before_and_after_the_replace_and_a_difference_is_a_cutover_failure():
+    s = _step3()
+    assert s.count("(Get-Acl personal-dc.yaml).Sddl") == 2
+    i_before = s.index("compare `(Get-Acl personal-dc.yaml).Sddl` for later")
+    i_rep = s.index("[IO.File]::Replace(temp")
+    i_after = s.index("Compare `(Get-Acl personal-dc.yaml).Sddl` with the value taken before")
+    assert i_before < i_rep < i_after < s.index("Read the destination back")
+    seg = s[i_after:s.index("Read the destination back")]
+    assert "a difference is a cutover failure" in seg
+    assert "(hash check, ACL comparison, read-back)" in s
+
+
+def test_doc_rollback_b_dead_supervisor_branch_requires_ready_running_or_queued_task():
+    s = _rollback_b_section()
+    br = s[s.index("If no supervisor is running"):s.index("Afterwards rename")]
+    assert "the task must be Ready, Running or Queued, a Disabled task has to be enabled by the owner first" in br
+    assert br.index("Personal_DC_V2_Tunnel_Recovery") < br.index("Disabled task")
+
+
+def test_review_packet_item_21_says_fixed_names_unique_backup_and_new_file_record_and_19a_wording():
+    doc = _doc_norm("08_REVIEW_PACKET.md")
+    row = doc[doc.index("| 21 |"):]
+    assert row.startswith("| 21 | Fixed in the procedure")
+    for needle in ("`personal-dc.yaml.replace-backup-<UTC timestamp>`",
+                   "the record is a NEW file written once",
+                   'no record replace, no later "record update"',
+                   "a gate before the stop",
+                   "`supervisor_fatal`", "the SDDL is compared before and after the replace",
+                   "a Disabled task has to be enabled first",
+                   'item 19(a) wording corrected ("stopped or was about to stop")'):
+        assert needle in row, needle
+    assert "stopped or was about to stop" in _rollback_b_section()
 
 
 # ------------------------------------------------------------------ 20. real pythonw processes (isolated tmp state, ephemeral port)
