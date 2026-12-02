@@ -348,3 +348,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Why it worked**: the reviewer classified by consequence instead of by novelty. Layer: sprint reviewer.
 - Rule next time: put the severity rule (what makes a finding MAJOR in this system) into every review prompt from round 1, and always ask the reviewer to confirm which items cannot cause irreversible damage.
 
+## 2026-12-02 -- Five GPT-PM rounds on a forwarder were mostly about the operator procedure, not the code
+- **Kind**: SHORTCOMING
+- **Facts**: the forwarder code was approved after two rounds; three more rounds were spent on the manual cutover and rollback text, driven by gaps I wrote (non-atomic replace, unvalidated PID, fixed backup name, a log that did not exist, a pythonw start-up crash in the merged backend).
+- **Root cause**: the cutover is a manual multi-step PowerShell transaction described in prose; prose cannot be tested, so each gap was found by review, not by a run.
+- Rule next time: when a procedure changes or kills production state, ship it as a small script with an isolated test (temp directory, fake files) instead of prose, or run each step once against a copy before asking for review.
+
