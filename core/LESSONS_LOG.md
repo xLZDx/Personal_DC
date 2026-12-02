@@ -360,3 +360,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: a deployment copy written to `%LOCALAPPDATA%` from the sandbox landed in `AppData\Local\Packages\Claude_*\LocalCache\...`; a scheduled task would not have seen it. The copy was moved to D: and the stray one left (deleting it is blocked by the shell policy).
 - **Root cause**: packaged-app file virtualisation; found by the unexpected path in an error message. Layer that caught it: me, by reading a traceback.
 - Rule next time: for anything a scheduled task or the supervisor must read or write (profile files, deployed code), put it outside AppData or perform the write from a scheduled task, and compare hashes from both views.
+
+## 2026-12-02 -- Running the file replace and the stop as scripted one-shot tasks worked first time
+- **Kind**: SUCCESS
+- **Facts**: the transactional profile replace, the identity-checked stop and a prepared rollback ran as three small scripts; the cutover needed no manual recovery.
+- **Why it worked**: the earlier lesson (ship the procedure as a script) was applied before the production step. Layer: author.
+- Rule next time: prepare and dry-read the rollback script before the first production change.
