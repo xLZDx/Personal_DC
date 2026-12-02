@@ -53,12 +53,21 @@ Procedure:
    18080, tool discovery and one real call from ChatGPT.
    The forwarder rejects any Host or Origin that is not on its allow-list (default: loopback authorities for
    18791, no Origin; this is the DNS-rebinding defence). If the tunnel forwards another Host or an Origin, the
-   proxy task logs `rejected HOST_NOT_ALLOWED '<value>'` (or ORIGIN_NOT_ALLOWED); the owner sets
-   `PDC_EXT_PROXY_ALLOWED_HOSTS` / `PDC_EXT_PROXY_ALLOWED_ORIGINS` (comma lists) to the exact observed values
-   and restarts only the proxy task. Never use wildcards.
+   proxy task logs `rejected HOST_NOT_ALLOWED '<value>'` (or ORIGIN_NOT_ALLOWED). That log line is UNTRUSTED: the
+   value comes from whoever sent the request (a browser page can produce the same line). Never add a value
+   because it appears in the log. Add an authority to `PDC_EXT_PROXY_ALLOWED_HOSTS` /
+   `PDC_EXT_PROXY_ALLOWED_ORIGINS` only after independent confirmation that it belongs to the legitimate tunnel
+   transport (tunnel-client documentation or its own admin UI/logs on 18080, or a request you made yourself
+   through the tunnel while no other client was active). Use exact values, never wildcards, never `null`
+   (an opaque Origin), never a public site name. If safe compatibility cannot be established, run Rollback B.
 4. Rollback B: copy `personal-dc.yaml.bak-before-ext` over `personal-dc.yaml`, stop only the tunnel-client
    child (the supervisor restarts the stack on the original target), verify with `scripts\status-autostart.ps1`
-   and production tool discovery; disable the two Ext tasks if the promotion is abandoned. If the repository
+   and production tool discovery. If the promotion is abandoned also stop the running forwarder and verify that
+   nothing listens on 18791 any more (`Get-NetTCPConnection -LocalPort 18791 -State Listen` returns nothing;
+   stopping the process, not only disabling the task, because a disabled scheduled task does not end its running
+   process, and a leftover forwarder gives tokenless local access to the extension backend), then stop the
+   extension backend on 18790 the same way unless you deliberately keep it under Option A, and disable the
+   two Ext tasks. If the repository
    itself is damaged: restore procedure in `00_BACKUP_AND_RESTORE.md` (backup `20261201-155214_0b3a3ec0f0`,
    and the pre-promotion backup `20261202-040711_eecb5ca36b`).
 

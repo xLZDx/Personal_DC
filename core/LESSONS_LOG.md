@@ -273,3 +273,10 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: after the five GPT-PM findings were fixed together with abuse tests (rebinding, env proxy, stalled upload, disconnect, failure after headers), silent-failure-hunter found 0 BLOCKER/MAJOR and 6 MINOR items; the old code failed 51 of the new tests, so the tests can fail.
 - **Why it worked**: the regression tests were written against the finding text and run against the old code first. Layer that caught the minors: sprint reviewer.
 - Rule next time: run the new abuse tests against the previous commit to prove they fail before trusting them.
+
+## 2026-12-02 -- A rationale written in a backlog item was not checked against the configuration
+- **Kind**: SHORTCOMING
+- **Facts**: backlog item 16(f) said an Origin-less request needs Mcp-Session-Id; the backend is configured `stateless_http=True`, so that was false. Two procedure steps (add hosts from a log, disable a task) also left a security gap.
+- **Root cause**: I argued from the MCP protocol in general instead of reading this server's FastMCP configuration; I treated a log line as trustworthy input. Layer that caught it: GPT-PM.
+- Rule next time: before writing "not exploitable because X" grep the configuration for X; an operator procedure never derives trust from data an attacker can produce, and "disable" is not "stop".
+

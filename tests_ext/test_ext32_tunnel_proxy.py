@@ -1198,8 +1198,76 @@ def test_migration_doc_orders_backup_before_cutover_and_backend_before_proxy():
     sec = doc[b:]
     assert sec.index("Start the backend first") < sec.index("then the proxy")
     assert sec.index("copy `personal-dc.yaml` to `personal-dc.yaml.bak-before-ext`") < sec.index("Rollback B:")
-    assert "Never use wildcards" in sec
+    assert "never wildcards" in sec
     assert "stop only the tunnel-client" in sec
+
+
+def _doc_norm(name):
+    import re
+    from pathlib import Path
+    t = (Path(__file__).resolve().parents[1] / "docs" / "v2_2_ext" / name).read_text(encoding="utf-8")
+    return re.sub(r"\s+", " ", t)
+
+
+def _rollback_b_section():
+    doc = _doc_norm("05_MIGRATION_AND_ROLLBACK.md")
+    start = doc.index("4. Rollback B:")
+    return doc[start:doc.index("Forwarder limits", start)]
+
+
+def test_migration_doc_treats_rejection_log_as_untrusted_and_requires_independent_confirmation():
+    doc = _doc_norm("05_MIGRATION_AND_ROLLBACK.md")
+    sec = doc[doc.index("3. Cutover"):doc.index("4. Rollback B:")]
+    assert "HOST_NOT_ALLOWED" in sec and "ORIGIN_NOT_ALLOWED" in sec
+    assert "UNTRUSTED" in sec
+    assert "Never add a value because it appears in the log" in sec
+    assert "only after independent confirmation" in sec
+    assert "legitimate tunnel transport" in sec
+    assert sec.index("Add an authority to `PDC_EXT_PROXY_ALLOWED_HOSTS`") < sec.index("only after independent confirmation")
+    assert "PDC_EXT_PROXY_ALLOWED_ORIGINS" in sec
+
+
+def test_migration_doc_forbids_wildcards_and_opaque_null_origin_and_points_to_rollback_b():
+    doc = _doc_norm("05_MIGRATION_AND_ROLLBACK.md")
+    sec = doc[doc.index("3. Cutover"):doc.index("4. Rollback B:")]
+    assert "exact values" in sec
+    assert "never wildcards" in sec
+    assert "never `null`" in sec and "opaque Origin" in sec
+    assert "If safe compatibility cannot be established, run Rollback B" in sec
+
+
+def test_rollback_b_stops_forwarder_and_verifies_port_18791_is_free():
+    sec = _rollback_b_section()
+    assert "stop the running forwarder" in sec
+    assert "Get-NetTCPConnection -LocalPort 18791" in sec
+    assert "nothing listens on 18791" in sec
+    assert "tokenless local access" in sec
+
+
+def test_rollback_b_says_disabling_a_task_does_not_end_the_process():
+    sec = _rollback_b_section()
+    assert "stopping the process, not only disabling the task" in sec
+    assert "a disabled scheduled task does not end its running process" in sec
+    assert "disable the two Ext tasks" in sec
+
+
+def test_rollback_b_stops_extension_backend_18790_unless_option_a_is_kept():
+    sec = _rollback_b_section()
+    assert "stop the extension backend on 18790" in sec
+    assert "unless you deliberately keep it under Option A" in sec
+
+
+def test_review_packet_backlog_16f_mentions_stateless_http_and_drops_session_id_protection_claim():
+    doc = _doc_norm("08_REVIEW_PACKET.md")
+    start = doc.index("(f) a browser request without Origin")
+    f = doc[start:doc.index("|", start)]
+    assert "stateless_http=True" in f
+    assert "pdc_ext/server.py" in f
+    assert "WRONG" in f
+    # the only mention of Mcp-Session-Id must be the retraction of the old rationale
+    assert "needs Mcp-Session-Id" in f and "was WRONG" in f
+    assert "Mcp-Session-Id protects" not in f
+    assert "protected by Mcp-Session-Id" not in f
 
 
 # ------------------------------------------------------------------ 13. real FastMCP backend behind the forwarder
