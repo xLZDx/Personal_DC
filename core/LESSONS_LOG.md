@@ -312,3 +312,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Why it worked**: the reviewer checked closure of named findings and hunted only regressions of the delta instead of re-opening the whole surface. Layer: sprint reviewer.
 - Rule next time: from the second review round give the sprint reviewer the previous finding list and the delta only; keep new MINOR items in the backlog instead of fixing them in the approved head.
 
+## 2026-12-02 -- I rated two irreversible-operation gaps as MINOR; they were MAJOR
+- **Kind**: SHORTCOMING
+- **Facts**: I put "WriteAllText is not atomic / the post-edit hash is not recorded" and "the PID is not re-validated before stopping" into the backlog as MINOR; GPT-PM promoted both to MAJOR because they sit on the cutover and rollback of a production tunnel (half-written YAML, a reused PID stopping the wrong process).
+- **Root cause**: I judged severity by how likely the failure is, not by what a failure does to a step that cannot be undone. Layer that caught it: GPT-PM.
+- Rule next time: any gap in a step that changes or kills production state (config replace, process stop) is MAJOR until the step is transactional (temp file, validate, replace; verified identity before kill), whatever its probability.
+

@@ -68,13 +68,24 @@ Procedure:
 3. Cutover (owner confirms). Before: refuse to continue if `personal-dc.yaml.bak-before-ext` already exists; copy
    `personal-dc.yaml` to `personal-dc.yaml.bak-before-ext`; write a record next to it
    (`personal-dc.yaml.bak-before-ext.json`) with the SHA-256 of the original file, the original
-   `mcp.server_urls[0].url` (`http://127.0.0.1:18765/mcp`), the new backup folder name, and the PID and start time
-   of the tunnel-client (the `tunnel-client.exe` whose parent process is the supervisor's PowerShell, from
-   `Get-CimInstance Win32_Process`; there may be other tunnel-client processes, do not stop those). Change only that
-   `url` to `http://127.0.0.1:18791/mcp` with an atomic, BOM-free write that keeps the line endings
-   (for example `[IO.File]::WriteAllText(path, text, (New-Object Text.UTF8Encoding $false))`), read the file back and
-   confirm the new url. Stop only the recorded tunnel-client PID; the supervisor then restarts the stack on the new
-   target. Pass criteria (all of them, within 5 minutes): the tunnel-client has a NEW PID that started after the
+   `mcp.server_urls[0].url` (`http://127.0.0.1:18765/mcp`), the new backup folder name, and the identity of the
+   tunnel-client to be stopped: PID, process creation time, executable path and the PID of its parent (the
+   supervisor's PowerShell running `scripts/start-autostart.ps1`), from `Get-CimInstance Win32_Process`; there may be
+   other tunnel-client processes, do not stop those.
+   Change the `url` with a replace that cannot leave a half-written file: write the complete new text to a temporary
+   file in the same directory (BOM-free, same line endings, for example `[IO.File]::WriteAllText(temp, text,
+   (New-Object Text.UTF8Encoding $false))`), validate the temporary file (a line-by-line comparison with the
+   original shows exactly one changed line, the url, now `http://127.0.0.1:18791/mcp`; it is still valid YAML for
+   tunnel-client, for example it loads in `tunnel-client doctor` for that profile or the owner's YAML parser), and only
+   then replace the destination with `[IO.File]::Replace(temp, personal-dc.yaml, $null)` (same volume). Read the
+   destination back, confirm the new url, and add the post-edit SHA-256 to the record. If anything fails before the
+   replace, delete the temporary file and stop: nothing was changed.
+   Stop the tunnel-client only through a fresh identity check made immediately before the stop: re-read the process
+   and require that its creation time, executable path (`tunnel-client.exe`) and parent PID equal the record, and that
+   the parent's command line is the supervisor script; stop the process object returned by that very check (not a PID
+   typed earlier, which Windows may have reused after a supervisor recycle). On any mismatch refuse to stop anything,
+   refresh the process inventory and the record, and start the check again. The supervisor then restarts the stack on
+   the new target. Pass criteria (all of them, within 5 minutes): the tunnel-client has a NEW PID that started after the
    edit; the supervisor log shows `tunnel_ready` after the restart (log directory: `$LogDirectory` in
    `scripts/start-autostart.ps1`); `scripts\status-autostart.ps1` and tunnel `/readyz` on 18080 are healthy (these
    two pass on either target, so they are not proof); a call THROUGH the tunnel returns an extension-only tool (for
@@ -91,14 +102,19 @@ Procedure:
    transport (tunnel-client documentation or its own admin UI/logs on 18080, or a request you made yourself
    through the tunnel while no other client was active). Use exact values, never wildcards, never `null`
    (an opaque Origin), never a public site name. If safe compatibility cannot be established, run Rollback B.
-4. Rollback B: restore the file from the record: if the current file hash equals the hash recorded after the edit,
-   copy `personal-dc.yaml.bak-before-ext` over `personal-dc.yaml`; if anything else changed in the file since the
-   cutover, restore only the `url` to the recorded original. Then assert that the url is `http://127.0.0.1:18765/mcp`
-   (and, for a whole-file restore, that the hash equals the recorded original); stop only the tunnel-client child
-   (record its PID first; the supervisor restarts the stack on the original target). Pass criteria: a NEW
-   tunnel-client PID, `tunnel_ready` in the supervisor log, and a production-only tool (an H3/AEVE tool) answers
-   through the tunnel. Afterwards rename `personal-dc.yaml.bak-before-ext` and its `.json` record with a timestamp
-   so the next attempt is not blocked by the "refuse if it exists" guard.
+4. Rollback B: first verify the backup: the SHA-256 of `personal-dc.yaml.bak-before-ext` must equal the original hash in the
+   record, otherwise do not use it (restore only the url from the record). Restore with the same temporary-file
+   procedure as the cutover (write to a temporary file in the same directory, validate it, then
+   `[IO.File]::Replace`, BOM-free, same line endings): if the current file hash equals the post-edit hash recorded in
+   step 3, replace it with the backup; if anything else changed in the file since the cutover, change only the `url`
+   back to the recorded original. Then assert that the url is `http://127.0.0.1:18765/mcp` (and, for a whole-file
+   restore, that the hash equals the recorded original). Stop only the tunnel-client child with the same fresh
+   identity check as in step 3 (creation time, `tunnel-client.exe` path, parent PID, parent command line; stop the
+   object returned by the check; refuse and refresh on any mismatch); the supervisor restarts the stack on the
+   original target. Pass criteria: a NEW tunnel-client PID, `tunnel_ready` in the supervisor log, and a
+   production-only tool (an H3/AEVE tool) answers through the tunnel. Afterwards rename
+   `personal-dc.yaml.bak-before-ext` and its `.json` record with a timestamp so the next attempt is not blocked by
+   the "refuse if it exists" guard.
    If the promotion is abandoned also do this, in this order, because the tasks restart on failure: first disable
    the two Ext tasks, then stop the running forwarder and verify that
    nothing listens on 18791 any more (`Get-NetTCPConnection -LocalPort 18791 -State Listen` returns nothing;
