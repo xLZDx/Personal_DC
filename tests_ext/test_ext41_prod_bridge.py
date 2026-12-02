@@ -79,7 +79,10 @@ class Fake:
     def __init__(self) -> None:
         self.requests: list[dict[str, Any]] = []
         self.lock = threading.Lock()
-        self.call_result = lambda tool, args: _mcp_result({"ok": True, "tool": tool, "args": args})
+        # c2257e3 (PM-S4-02): aeve_* results without a definite status are UPSTREAM_OUTCOME_UNKNOWN, so the default
+        # fake answer for those two tools carries the COMPLETE status a real production AEVE result has.
+        self.call_result = lambda tool, args: _mcp_result(
+            {"ok": True, "tool": tool, "args": args, **({"status": "COMPLETE"} if tool.startswith("aeve_") else {})})
         self.init_override = None       # callable(body) -> (status, ctype, bytes, headers)
         self.call_override = None       # callable(body) -> (status, ctype, bytes, headers)
         self.call_delay = 0.0
@@ -249,7 +252,8 @@ def test_c1_registry_carries_modules_and_risk_of_bridged_tools():
 @pytest.mark.parametrize("name", ROUTINE)
 def test_c2_routine_tool_reaches_upstream_with_exact_arguments_and_returns_result(owner_store, fake, name):
     res = _call(name)
-    assert res == {"ok": True, "tool": name, "args": UPSTREAM_ARGS[name]}
+    assert res == {"ok": True, "tool": name, "args": UPSTREAM_ARGS[name],
+                   **({"status": "COMPLETE"} if name.startswith("aeve_") else {})}
     calls = fake.calls()
     assert len(calls) == 1
     assert calls[0]["body"]["params"] == {"name": name, "arguments": UPSTREAM_ARGS[name]}
@@ -260,7 +264,8 @@ def test_c2_routine_tool_reaches_upstream_with_exact_arguments_and_returns_resul
 @pytest.mark.parametrize("name", APPROVAL_GATED)
 def test_c2_approved_tool_reaches_upstream_once_with_exact_arguments(owner_store, fake, name):
     res = _approved_call(name)
-    assert res == {"ok": True, "tool": name, "args": UPSTREAM_ARGS[name]}
+    assert res == {"ok": True, "tool": name, "args": UPSTREAM_ARGS[name],
+                   **({"status": "COMPLETE"} if name.startswith("aeve_") else {})}
     assert len(fake.calls()) == 1
     assert fake.calls()[0]["body"]["params"]["arguments"] == UPSTREAM_ARGS[name]
 

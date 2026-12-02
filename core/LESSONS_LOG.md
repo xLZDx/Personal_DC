@@ -426,3 +426,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: GPT-PM reproduced a 0.22 s deadline overrun of 147 % and showed that AEVE BLOCKED/BUSY/INVALID results were audited as OK; two internal review rounds and my own tests had not caught either.
 - **Root cause**: my tests used fake upstreams that answered whole bodies and only the shapes I expected; I did not read the real status vocabulary of the proxied tool before writing the mapping. Layer that caught it: GPT-PM.
 - Rule next time: test a deadline with slow headers and stalled writes, and derive the success set of a proxied tool from the upstream source before choosing how to audit it.
+
+## 2026-12-02 -- Client construction time counts against a short deadline in tests
+- **Kind**: SHORTCOMING
+- **Facts**: constructing `httpx.Client` took about 0.5 s on this host (TLS trust store load), which consumed sub-second test deadlines; six new tests failed until the fake used `verify=False`.
+- **Root cause**: the deadline is computed before the client is built. Layer: functional-test-reviewer.
+- Rule next time: start the deadline clock after the expensive setup or construct the client once per process; test deadlines should not depend on setup cost.
