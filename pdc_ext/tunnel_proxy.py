@@ -13,11 +13,14 @@ with the methods and headers MCP streamable HTTP needs, a body cap and a concurr
 """
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import os
 import socket
 import sys
 import threading
+import time
 from typing import Any
 
 import httpx
@@ -35,6 +38,19 @@ MAX_BODY = 8 * 1024 * 1024
 MAX_ACTIVE = 16
 PASS_REQUEST = (b"accept", b"content-type", b"mcp-protocol-version", b"mcp-session-id", b"last-event-id")
 PASS_RESPONSE = {b"content-type", b"cache-control", b"mcp-session-id"}
+MAX_READING = 64          # requests whose body is still being uploaded
+BODY_DEADLINE = 60.0      # seconds allowed for the whole request body
+MAX_STREAM_SECONDS = 900.0  # overall lifetime of one upstream exchange
+UNIQUE_HEADERS = (b"host", b"origin", b"authorization", b"content-length", b"content-type")
+LOG = logging.getLogger("pdc_ext.tunnel_proxy")
+
+
+def _env_list(name: str) -> set[str]:
+    return {v.strip().lower() for v in os.environ.get(name, "").split(",") if v.strip()}
+
+
+def default_hosts(port: int = PROXY_PORT) -> set[str]:
+    return {f"127.0.0.1:{port}", f"localhost:{port}", "127.0.0.1", "localhost"}
 
 
 class ProxyError(RuntimeError):
@@ -52,13 +68,44 @@ def read_token() -> str:
 
 
 class Forwarder:
-    def __init__(self, token: str, upstream: str = UPSTREAM, transport: Any = None) -> None:
+    def __init__(self, token: str, upstream: str = UPSTREAM, transport: Any = None,
+                 allowed_hosts: set[str] | None = None, allowed_origins: set[str] | None = None) -> None:
         self._auth = f"Bearer {token}".encode("ascii")
         self._upstream = upstream
+        # trust_env=False: never route the injected credential through HTTP(S)_PROXY / ALL_PROXY / NO_PROXY.
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=300.0), follow_redirects=False,
-                                         transport=transport)
+                                         trust_env=False, transport=transport)
+        # Browser-origin defence (DNS rebinding): the backend never sees the original Host/Origin, so they are
+        # judged here. Extra tunnel authorities are an owner decision (PDC_EXT_PROXY_ALLOWED_HOSTS/_ORIGINS).
+        self._hosts = {h.lower() for h in (allowed_hosts if allowed_hosts is not None
+                                           else default_hosts() | _env_list("PDC_EXT_PROXY_ALLOWED_HOSTS"))}
+        self._origins = {o.lower() for o in (allowed_origins if allowed_origins is not None
+                                             else _env_list("PDC_EXT_PROXY_ALLOWED_ORIGINS"))}
         self._lock = threading.Lock()
         self._active = 0
+        self._reading = 0
+        self._last_log = 0.0
+
+    def _reject_reason(self, headers: list) -> tuple[str, str] | None:
+        seen: dict[bytes, list[bytes]] = {}
+        for k, v in headers:
+            seen.setdefault(k.lower(), []).append(v)
+        if any(len(seen.get(k, [])) > 1 for k in UNIQUE_HEADERS):
+            return "DUPLICATE_HEADER", ""
+        host = seen.get(b"host", [b""])[0].decode("latin-1").strip().lower()
+        if host not in self._hosts:
+            return "HOST_NOT_ALLOWED", host
+        origin = seen.get(b"origin", [None])[0]
+        if origin is not None and origin.decode("latin-1").strip().lower() not in self._origins:
+            return "ORIGIN_NOT_ALLOWED", origin.decode("latin-1")
+        return None
+
+    def _log_reject(self, reason: str, value: str) -> None:
+        now = time.monotonic()
+        if now - self._last_log >= 1.0:
+            self._last_log = now
+            safe = "".join(c for c in value[:80] if c.isprintable())
+            LOG.warning("rejected %s %r", reason, safe)
 
     @staticmethod
     async def _json(send: Any, status: int, body: dict[str, Any]) -> None:
@@ -108,6 +155,32 @@ class Forwarder:
         if method not in METHODS:
             await self._json(send, 405, {"error": "METHOD_NOT_ALLOWED"})
             return
+        reason = self._reject_reason(scope.get("headers", []))
+        if reason is not None:
+            self._log_reject(*reason)
+            await self._json(send, 400 if reason[0] == "DUPLICATE_HEADER" else 403, {"error": reason[0]})
+            return
+        with self._lock:
+            reading = self._reading < MAX_READING
+            if reading:
+                self._reading += 1
+        if not reading:
+            await self._json(send, 429, {"error": "RATE_LIMITED"})
+            return
+        try:
+            try:
+                body = await asyncio.wait_for(self._body(receive), BODY_DEADLINE)
+            except ProxyError:
+                await self._json(send, 413, {"error": "BODY_TOO_LARGE"})
+                return
+            except asyncio.TimeoutError:
+                await self._json(send, 408, {"error": "BODY_TIMEOUT"})
+                return
+        finally:
+            with self._lock:
+                self._reading -= 1
+        if body is None:
+            return
         with self._lock:
             admitted = self._active < MAX_ACTIVE
             if admitted:
@@ -116,31 +189,58 @@ class Forwarder:
             await self._json(send, 429, {"error": "RATE_LIMITED"})
             return
         try:
-            try:
-                body = await self._body(receive)
-            except ProxyError:
-                await self._json(send, 413, {"error": "BODY_TOO_LARGE"})
-                return
-            if body is None:
-                return
-            sent = {k.lower(): v for k, v in scope.get("headers", [])}
-            headers = [(k.decode(), sent[k].decode("latin-1")) for k in PASS_REQUEST if k in sent]
-            headers.append(("authorization", self._auth.decode("ascii")))
-            # The body is relayed raw and content-encoding is not on the response allow-list, so never ask for
-            # a compressed upstream body (the caller would receive bytes it cannot decode).
-            headers.append(("accept-encoding", "identity"))
-            try:
-                async with self._client.stream(method, self._upstream, headers=headers, content=body) as resp:
-                    out = [(k.lower(), v) for k, v in resp.headers.raw if k.lower() in PASS_RESPONSE]
-                    await send({"type": "http.response.start", "status": resp.status_code, "headers": out})
-                    async for chunk in resp.aiter_raw():
-                        await send({"type": "http.response.body", "body": chunk, "more_body": True})
-                    await send({"type": "http.response.body", "body": b""})
-            except httpx.HTTPError:
-                await self._json(send, 502, {"error": "UPSTREAM_UNAVAILABLE"})
+            await self._forward(method, scope, body, receive, send)
         finally:
             with self._lock:
                 self._active -= 1
+
+    async def _forward(self, method: str, scope: dict, body: bytes, receive: Any, send: Any) -> None:
+        sent = {k.lower(): v for k, v in scope.get("headers", [])}
+        headers = [(k.decode(), sent[k].decode("latin-1")) for k in PASS_REQUEST if k in sent]
+        headers.append(("authorization", self._auth.decode("ascii")))
+        # The body is relayed raw and content-encoding is not on the response allow-list, so never ask for
+        # a compressed upstream body (the caller would receive bytes it cannot decode).
+        headers.append(("accept-encoding", "identity"))
+        started = False
+
+        async def pump() -> None:
+            nonlocal started
+            async with self._client.stream(method, self._upstream, headers=headers, content=body) as resp:
+                out = [(k.lower(), v) for k, v in resp.headers.raw if k.lower() in PASS_RESPONSE]
+                await send({"type": "http.response.start", "status": resp.status_code, "headers": out})
+                started = True
+                async for chunk in resp.aiter_raw():
+                    await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                await send({"type": "http.response.body", "body": b""})
+
+        async def watch() -> None:
+            while (await receive())["type"] != "http.disconnect":
+                pass
+
+        work, gone = asyncio.ensure_future(pump()), asyncio.ensure_future(watch())
+        try:
+            await asyncio.wait({work, gone}, timeout=MAX_STREAM_SECONDS, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in (work, gone):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(work, gone, return_exceptions=True)
+        if work.cancelled():
+            if gone.done() and not gone.cancelled():
+                return  # the caller went away: the upstream stream is closed, the slot is released
+            if not started:
+                await self._json(send, 504, {"error": "UPSTREAM_TIMEOUT"})
+                return
+            raise RuntimeError("UPSTREAM_STREAM_ABORTED: lifetime limit")
+        exc = work.exception()
+        if exc is None:
+            return
+        if isinstance(exc, httpx.HTTPError):
+            if not started:
+                await self._json(send, 502, {"error": "UPSTREAM_UNAVAILABLE"})
+                return
+            raise RuntimeError("UPSTREAM_STREAM_ABORTED: upstream failed after the response started") from exc
+        raise exc
 
 
 def _port_free(port: int) -> bool:
@@ -165,7 +265,8 @@ def main() -> None:
         token = read_token()
     except ProxyError as exc:
         raise SystemExit(f"REFUSED: {exc}")
-    uvicorn.run(Forwarder(token), host="127.0.0.1", port=PROXY_PORT, log_level="warning", proxy_headers=False)
+    uvicorn.run(Forwarder(token), host="127.0.0.1", port=PROXY_PORT, log_level="warning", proxy_headers=False,
+                limit_concurrency=96, timeout_keep_alive=5)
 
 
 if __name__ == "__main__":

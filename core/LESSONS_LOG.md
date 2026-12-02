@@ -261,3 +261,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Root cause**: the plan was written from the backend side only; the client's capabilities were never read. Layer that caught it: author, at promotion time (tests caught the encoding defect).
 - Rule next time: before writing a migration step that depends on a third-party client, read that client's help or schema and quote what it can do; a relayed raw stream must pin identity encoding.
 
+## 2026-12-02 -- A credential-injecting forwarder must judge the caller before it adds the credential
+- **Kind**: FAILURE
+- **Facts**: the first forwarder (1601c15, 75 tests) stripped Host and Origin and added the backend token; my own test even asserted that arbitrary Host/Origin are accepted. It also trusted environment proxy settings, took its concurrency slot before reading the body, ignored client disconnects, and the migration text ignored the supervisor that owns the tunnel process. GPT-PM found 2 BLOCKER and 3 MAJOR.
+- **Root cause**: I treated the forwarder as plumbing and the backend as the only boundary, and wrote tests that confirmed my design instead of attacking it. Layer that caught it: GPT-PM review (tests, author and the two earlier gates missed it).
+- Rule next time: any component that adds a credential on the caller's behalf gets its own admission rules (Host, Origin, duplicates) before the credential is attached, an HTTP client that carries a credential gets `trust_env=False`, and the plan for it is read against the process supervisor that will own it. Write the abuse tests (rebinding, stalled upload, disconnect, failure after headers) in the same commit as the feature.
+

@@ -17,21 +17,55 @@ No production change at all.
 
 Rollback A: disable/delete the two tasks, stop the two processes. Production was never touched.
 
-## Option B: serve the extension through the existing ChatGPT tunnel
+## Option B: serve the extension through the existing ChatGPT tunnel (supervisor-compatible)
 
-Needs the owner's explicit approval because it changes what `DC_MCP2` exposes.
-1. Backup first: `python scripts_v2/backup_and_verify.py backup` and `verify` → PASS.
-2. tunnel-client v0.0.16 cannot add an `Authorization` header, so a loopback forwarder is used:
-   `python -m pdc_ext.tunnel_proxy` (127.0.0.1:18791) reads the backend token from its DPAPI file and adds it to
-   every forwarded `/mcp` request. Create a second tunnel-client profile (copy of `personal-dc.yaml`, kept as the
-   rollback file) whose `mcp.server_urls[0].url` is `http://127.0.0.1:18791/mcp`. The extension includes the
-   production file, git and ssh tools under module switches; H3/AEVE tools are **not** included — keep production
-   for them. Trust boundary: any local process can call 18791 without a token (same as production 18765).
-3. Restart only the tunnel client; verify discovery and one real call from ChatGPT.
+Needs the owner's explicit approval because it changes what `DC_MCP2` exposes. The actual cutover is a separate,
+explicit owner confirmation; nothing below changes a production startup task.
 
-Rollback B: restore the previous tunnel profile file (kept by step 2), restart the tunnel client, run
-`scripts\status-autostart.ps1`. If the repository itself is damaged: restore procedure in
-`00_BACKUP_AND_RESTORE.md` (backup `20261201-155214_0b3a3ec0f0`).
+How production is supervised (read from `scripts/start-autostart.ps1`): the supervisor starts the production
+backend (`personal_dc.server`, 18765) and `tunnel-client run --profile personal-dc`, checks both and the MCP
+health every 15 s, and on any exit or failed check stops both children and restarts the stack. It also recycles
+them at the UTC daily log rollover, and the recovery task restarts the supervisor itself. The tunnel reads its
+target URL from `%APPDATA%\tunnel-client\personal-dc.yaml` at every tunnel start. Consequences:
+- a separately started tunnel-client would be torn down by the supervisor: it is not a durable promotion;
+- the durable switch is the `url` in the `personal-dc` profile file; the daily rollover and the recovery task
+  read the same file, so a cutover (and a rollback) persists;
+- the supervisor keeps starting and health-checking the production backend on 18765; it stays up and simply
+  receives no tunnel traffic after the cutover (the production endpoint is preserved, but H3/AEVE tools are
+  not reachable through the tunnel while the extension is promoted);
+- a cutover takes effect when the supervisor recycles its children: DC_MCP2 is down for about one to three
+  minutes and the production backend restarts once. Do it in a quiet window.
+
+Procedure:
+0. Preconditions: owner `init` done; backup at the exact head: `python scripts_v2/backup_and_verify.py backup`
+   and `verify` -> PASS; GPT-PM APPROVE for the exact head of the code that will run.
+1. Own lifecycle for the new processes (two NEW scheduled tasks, no existing task is edited), at logon with
+   restart on failure, working dir = the checkout of the approved head: `Personal_DC_Ext_Backend`
+   (`pythonw -m pdc_ext.server`) and `Personal_DC_Ext_Proxy` (`pythonw -m pdc_ext.tunnel_proxy`, 127.0.0.1:18791).
+   Start the backend first (it creates the token file), then the proxy. The supervisor does not watch these two:
+   if they are down the tunnel stays "ready" but calls fail (HTTP 502), so check them after every reboot.
+2. Readiness BEFORE the tunnel is touched: `GET http://127.0.0.1:18790/healthz` and `.../18791/healthz` return 200;
+   `PDC_EXT_PORT=18791 python scripts_v2/ext_mcp_client.py list` (97 tools, proves the forwarder injects the
+   token); `python scripts_v2/ext_smoke.py` all PASS; `python scripts_v2/ext_mcp_client.py raw-noauth` 401/401/200.
+3. Cutover (owner confirms): copy `personal-dc.yaml` to `personal-dc.yaml.bak-before-ext`; change only
+   `mcp.server_urls[0].url` to `http://127.0.0.1:18791/mcp`; stop only the tunnel-client child process, then the
+   supervisor restarts the stack on the new target. Verify: `scripts\status-autostart.ps1`, tunnel `/readyz` on
+   18080, tool discovery and one real call from ChatGPT.
+   The forwarder rejects any Host or Origin that is not on its allow-list (default: loopback authorities for
+   18791, no Origin; this is the DNS-rebinding defence). If the tunnel forwards another Host or an Origin, the
+   proxy task logs `rejected HOST_NOT_ALLOWED '<value>'` (or ORIGIN_NOT_ALLOWED); the owner sets
+   `PDC_EXT_PROXY_ALLOWED_HOSTS` / `PDC_EXT_PROXY_ALLOWED_ORIGINS` (comma lists) to the exact observed values
+   and restarts only the proxy task. Never use wildcards.
+4. Rollback B: copy `personal-dc.yaml.bak-before-ext` over `personal-dc.yaml`, stop only the tunnel-client
+   child (the supervisor restarts the stack on the original target), verify with `scripts\status-autostart.ps1`
+   and production tool discovery; disable the two Ext tasks if the promotion is abandoned. If the repository
+   itself is damaged: restore procedure in `00_BACKUP_AND_RESTORE.md` (backup `20261201-155214_0b3a3ec0f0`,
+   and the pre-promotion backup `20261202-040711_eecb5ca36b`).
+
+Forwarder limits (stated): any local process can call 18791 without a token (same as production 18765); the
+forwarder never uses environment proxy settings (`trust_env=False`); a stalled request body is cut after 60 s;
+a caller disconnect closes the upstream stream, but it does not cancel a workstation operation the backend has
+already started; one upstream exchange lives at most 15 minutes.
 
 ## Hardening before promotion (open items)
 

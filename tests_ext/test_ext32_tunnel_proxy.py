@@ -23,9 +23,16 @@ UP = "http://127.0.0.1:18790/mcp"
 
 
 # ------------------------------------------------------------------ ASGI driver
-def make_scope(path="/mcp", method="POST", headers=None, client=("127.0.0.1", 5000)):
+HOST = "127.0.0.1:18791"
+
+
+def make_scope(path="/mcp", method="POST", headers=None, client=("127.0.0.1", 5000), host=HOST):
+    """ASGI scope. A valid Host is added unless the caller supplies its own `host` header or passes host=None."""
+    hdrs = list(headers or [])
+    if host is not None and not any(k.lower() == "host" for k, _ in hdrs):
+        hdrs.append(("host", host))
     return {"type": "http", "path": path, "method": method, "client": client,
-            "headers": [(k.lower().encode(), v.encode()) for k, v in (headers or [])]}
+            "headers": [(k.lower().encode(), v.encode()) for k, v in hdrs]}
 
 
 class Result:
@@ -136,7 +143,7 @@ def test_forwarded_request_carries_exactly_the_bearer_token():
 @pytest.mark.parametrize("hdr", ["Authorization", "authorization", "AUTHORIZATION"])
 def test_caller_authorization_is_not_forwarded_or_overriding(hdr):
     up = Upstream()
-    run(call(forwarder(up), make_scope(headers=[(hdr, "Bearer attacker"), (hdr, "Basic zzz")]), b"{}"))
+    run(call(forwarder(up), make_scope(headers=[(hdr, "Bearer attacker")]), b"{}"))
     assert up.requests[0].headers.get_list("authorization") == [f"Bearer {TOKEN}"]
     assert "attacker" not in str(up.requests[0].headers)
 
@@ -218,9 +225,10 @@ def test_request_header_allow_list():
     up = Upstream()
     sent = [("accept", "text/event-stream"), ("content-type", "application/json"),
             ("mcp-protocol-version", "2025-06-18"), ("mcp-session-id", "sess-1"), ("last-event-id", "7"),
-            ("cookie", "sid=1"), ("x-forwarded-for", "9.9.9.9"), ("origin", "http://evil"),
-            ("host", "evil.example"), ("x-pdc-owner", "yes"), ("x-pdc-anything", "1"), ("user-agent", "curl")]
-    run(call(forwarder(up), make_scope(headers=sent), b"{}"))
+            ("cookie", "sid=1"), ("x-forwarded-for", "9.9.9.9"),
+            ("x-pdc-owner", "yes"), ("x-pdc-anything", "1"), ("user-agent", "curl")]
+    res = run(call(forwarder(up), make_scope(headers=sent), b"{}"))
+    assert res.status == 200
     h = up.requests[0].headers
     assert h["accept"] == "text/event-stream"
     assert h["content-type"] == "application/json"
@@ -229,10 +237,199 @@ def test_request_header_allow_list():
     assert h["last-event-id"] == "7"
     for bad in ("cookie", "x-forwarded-for", "origin", "x-pdc-owner", "x-pdc-anything"):
         assert bad not in h, bad
-    assert h["host"] == "127.0.0.1:18790"  # the upstream's own host, never the caller's
-    assert "evil" not in str(h)
+    assert h["host"] == "127.0.0.1:18790"  # the upstream's own host, never the caller's 18791
     assert h.get("user-agent") != "curl"  # httpx's own UA may exist; the caller's must not pass
     assert "9.9.9.9" not in str(h) and "sid=1" not in str(h)
+
+
+# ------------------------------------------------------------------ 3a. PM-S2-01 Host / Origin judged by the forwarder
+def _rejected(res, up, status, code):
+    import json
+    assert res.status == status
+    assert json.loads(res.body) == {"error": code}
+    assert up.requests == []  # upstream is never called
+    blob = res.body + str(res.headers).encode()
+    assert TOKEN.encode() not in blob and b"Bearer" not in blob
+
+
+@pytest.mark.parametrize("host", ["evil.example", "evil.example:18791", "127.0.0.1:9999", "127.0.0.1:18790",
+                                  "localhost:18790", "127.0.0.1:18791.evil.example", "0.0.0.0:18791",
+                                  "[::1]:18791", "127.0.0.2:18791", " "])
+def test_disallowed_host_is_403_host_not_allowed(host):
+    up = Upstream()
+    _rejected(run(call(forwarder(up), make_scope(host=host), b"{}")), up, 403, "HOST_NOT_ALLOWED")
+
+
+def test_missing_host_is_403_host_not_allowed():
+    up = Upstream()
+    _rejected(run(call(forwarder(up), make_scope(host=None), b"{}")), up, 403, "HOST_NOT_ALLOWED")
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1:18791", "localhost:18791", "127.0.0.1", "localhost",
+                                  "LOCALHOST:18791", "LocalHost", "127.0.0.1:18791 "])
+def test_default_hosts_are_accepted_case_insensitively(host):
+    up = Upstream()
+    res = run(call(forwarder(up), make_scope(host=host), b"{}"))
+    assert res.status == 200
+    assert len(up.requests) == 1
+
+
+@pytest.mark.parametrize("method", ["POST", "GET", "DELETE"])
+def test_host_check_applies_to_every_allowed_method(method):
+    up = Upstream()
+    _rejected(run(call(forwarder(up), make_scope(method=method, host="evil.example"), b"")), up, 403,
+              "HOST_NOT_ALLOWED")
+
+
+@pytest.mark.parametrize("origin", ["http://evil.example", "https://127.0.0.1:18791", "http://localhost:18791",
+                                    "null", "http://127.0.0.1:18791"])
+def test_any_origin_is_403_by_default_even_with_a_valid_host(origin):
+    up = Upstream()
+    _rejected(run(call(forwarder(up), make_scope(headers=[("origin", origin)]), b"{}")), up, 403,
+              "ORIGIN_NOT_ALLOWED")
+
+
+def test_absent_origin_is_accepted():
+    up = Upstream()
+    assert run(call(forwarder(up), make_scope(), b"{}")).status == 200
+
+
+def test_allowed_origin_via_constructor_is_accepted_case_insensitively_and_not_forwarded():
+    up = Upstream()
+    app = tp.Forwarder(TOKEN, upstream=UP, transport=httpx.MockTransport(up),
+                       allowed_origins={"https://tunnel.example"})
+    res = run(call(app, make_scope(headers=[("origin", "HTTPS://Tunnel.Example")]), b"{}"))
+    assert res.status == 200
+    assert "origin" not in up.requests[0].headers
+    other = run(call(app, make_scope(headers=[("origin", "https://evil.example")]), b"{}"))
+    assert other.status == 403 and b"ORIGIN_NOT_ALLOWED" in other.body
+    assert len(up.requests) == 1
+
+
+def test_allowed_origin_does_not_widen_the_host_allow_list():
+    up = Upstream()
+    app = tp.Forwarder(TOKEN, upstream=UP, transport=httpx.MockTransport(up), allowed_origins={"https://t.example"})
+    res = run(call(app, make_scope(host="evil.example", headers=[("origin", "https://t.example")]), b"{}"))
+    _rejected(res, up, 403, "HOST_NOT_ALLOWED")
+
+
+def test_constructor_allowed_hosts_replace_the_defaults():
+    up = Upstream()
+    app = tp.Forwarder(TOKEN, upstream=UP, transport=httpx.MockTransport(up), allowed_hosts={"Tunnel.Example:443"})
+    assert run(call(app, make_scope(host="tunnel.example:443"), b"{}")).status == 200
+    assert run(call(app, make_scope(host="127.0.0.1:18791"), b"{}")).status == 403
+    assert len(up.requests) == 1
+
+
+def test_env_configured_extra_hosts_and_origins(monkeypatch):
+    monkeypatch.setenv("PDC_EXT_PROXY_ALLOWED_HOSTS", " Tunnel.Example:443 , other.example ,")
+    monkeypatch.setenv("PDC_EXT_PROXY_ALLOWED_ORIGINS", "https://Tunnel.Example")
+    up = Upstream()
+    app = forwarder(up)
+    for host in ("tunnel.example:443", "OTHER.example", "127.0.0.1:18791", "localhost"):
+        assert run(call(app, make_scope(host=host), b"{}")).status == 200, host
+    n = len(up.requests)
+    assert n == 4
+    res = run(call(app, make_scope(host="evil.example"), b"{}"))
+    assert res.status == 403 and b"HOST_NOT_ALLOWED" in res.body
+    unlisted_port = run(call(app, make_scope(host="tunnel.example"), b"{}"))
+    assert unlisted_port.status == 403 and b"HOST_NOT_ALLOWED" in unlisted_port.body
+    ok = run(call(app, make_scope(host="tunnel.example:443", headers=[("origin", "https://tunnel.example")]), b"{}"))
+    assert ok.status == 200
+    bad = run(call(app, make_scope(host="tunnel.example:443", headers=[("origin", "https://evil.example")]), b"{}"))
+    assert bad.status == 403 and b"ORIGIN_NOT_ALLOWED" in bad.body
+    assert len(up.requests) == n + 1
+
+
+def test_env_hosts_are_not_in_effect_without_the_variable(monkeypatch):
+    monkeypatch.delenv("PDC_EXT_PROXY_ALLOWED_HOSTS", raising=False)
+    up = Upstream()
+    _rejected(run(call(forwarder(up), make_scope(host="tunnel.example:443"), b"{}")), up, 403, "HOST_NOT_ALLOWED")
+
+
+@pytest.mark.parametrize("name,values", [
+    ("host", ["127.0.0.1:18791", "127.0.0.1:18791"]),
+    ("host", ["127.0.0.1:18791", "localhost:18791"]),
+    ("origin", ["https://t.example", "https://t.example"]),
+    ("authorization", ["Bearer a", "Bearer b"]),
+    ("Authorization", ["Bearer a", "bearer b"]),
+    ("content-length", ["2", "2"]),
+    ("content-type", ["application/json", "application/json"]),
+    ("Content-Type", ["application/json", "text/plain"]),
+])
+def test_duplicate_security_headers_are_400_duplicate_header(name, values):
+    up = Upstream()
+    app = tp.Forwarder(TOKEN, upstream=UP, transport=httpx.MockTransport(up), allowed_origins={"https://t.example"})
+    res = run(call(app, make_scope(headers=[(name, v) for v in values]), b"{}"))
+    _rejected(res, up, 400, "DUPLICATE_HEADER")
+
+
+def test_healthz_and_loopback_check_do_not_depend_on_host_or_origin():
+    up = Upstream()
+    app = forwarder(up)
+    for host in (None, "evil.example"):
+        res = run(call(app, make_scope(path="/healthz", method="GET", host=host, headers=[("origin", "http://e")])))
+        assert res.status == 200
+    bad_client = make_scope(host="evil.example")
+    bad_client["client"] = ("10.0.0.5", 1)
+    res = run(call(app, bad_client, b"{}"))
+    assert res.status == 403 and b"LOOPBACK_ONLY" in res.body
+    assert up.requests == []
+
+
+def test_rejection_log_never_contains_the_token(caplog):
+    import logging
+    up = Upstream()
+    with caplog.at_level(logging.DEBUG, logger="pdc_ext.tunnel_proxy"):
+        res = run(call(forwarder(up), make_scope(host="evil.example\r\nX-Injected: 1",
+                                                 headers=[("authorization", f"Bearer {TOKEN}")]), b"{}"))
+    assert res.status == 403
+    records = [r for r in caplog.records if r.name == "pdc_ext.tunnel_proxy"]
+    assert records, "a rejection must be logged so the owner can find the exact tunnel Host"
+    text = caplog.text + "".join(r.getMessage() for r in records)
+    assert "HOST_NOT_ALLOWED" in text and "evil.example" in text
+    assert TOKEN not in text and "Bearer" not in text
+    assert all("\n" not in r.getMessage() and "\r" not in r.getMessage() for r in records)
+
+
+def test_origin_rejection_log_never_contains_the_token(caplog):
+    import logging
+    up = Upstream()
+    with caplog.at_level(logging.DEBUG, logger="pdc_ext.tunnel_proxy"):
+        res = run(call(forwarder(up), make_scope(headers=[("origin", "http://evil.example"),
+                                                          ("authorization", f"Bearer {TOKEN}")]), b"{}"))
+    assert res.status == 403
+    assert "ORIGIN_NOT_ALLOWED" in caplog.text and TOKEN not in caplog.text
+
+
+def test_a_flood_of_rejections_is_log_throttled():
+    import logging
+    up = Upstream()
+    app = forwarder(up)
+    seen = []
+
+    class H(logging.Handler):
+        def emit(self, record):
+            seen.append(record)
+
+    h = H()
+    log = logging.getLogger("pdc_ext.tunnel_proxy")
+    log.addHandler(h)
+    try:
+        for _ in range(50):
+            assert run(call(app, make_scope(host="evil.example"), b"{}")).status == 403
+    finally:
+        log.removeHandler(h)
+    assert 1 <= len(seen) <= 3  # 50 rejections within well under 3 s must not write 50 lines
+    assert up.requests == []
+
+
+def test_documented_log_value_is_the_observed_host(caplog):
+    import logging
+    with caplog.at_level(logging.WARNING, logger="pdc_ext.tunnel_proxy"):
+        run(call(forwarder(Upstream()), make_scope(host="Tunnel.Example:443"), b"{}"))
+    assert any("HOST_NOT_ALLOWED" in r.getMessage() and "tunnel.example:443" in r.getMessage()
+               for r in caplog.records)
 
 
 def test_proxy_requests_identity_encoding_so_relayed_body_is_never_undecodable():
@@ -520,6 +717,9 @@ def test_main_starts_uvicorn_on_loopback_only_with_forwarder(monkeypatch, state)
     (args, kwargs), = started
     assert isinstance(args[0], tp.Forwarder)
     assert kwargs["host"] == "127.0.0.1" and kwargs["port"] == free
+    assert kwargs["limit_concurrency"] == 96  # MAX_READING 64 + MAX_ACTIVE 16 + headroom for /healthz
+    assert kwargs["timeout_keep_alive"] == 5
+    assert kwargs["proxy_headers"] is False
 
 
 # ------------------------------------------------------------------ real sockets (ephemeral loopback ports)
@@ -594,7 +794,8 @@ def test_real_sockets_end_to_end_with_token_enforcing_upstream():
             base = f"http://127.0.0.1:{px.port}"
             with httpx.Client(timeout=10) as c:
                 r = c.post(f"{base}/mcp", content=b'{"jsonrpc":"2.0"}', headers={
-                    "content-type": "application/json", "authorization": "Bearer attacker", "cookie": "k=v"})
+                    "content-type": "application/json", "authorization": "Bearer attacker", "cookie": "k=v",
+                    "host": HOST})
                 assert r.status_code == 200 and r.json() == {"got": 17}
                 assert "x-pdc-leak" not in r.headers
                 assert TOKEN not in r.text and TOKEN not in str(r.headers)
@@ -603,7 +804,7 @@ def test_real_sockets_end_to_end_with_token_enforcing_upstream():
                 assert "cookie" not in seen[2]
                 assert seen[3] == b'{"jsonrpc":"2.0"}'
 
-                with c.stream("GET", f"{base}/mcp", headers={"accept": "text/event-stream"}) as s:
+                with c.stream("GET", f"{base}/mcp", headers={"accept": "text/event-stream", "host": HOST}) as s:
                     assert s.status_code == 200
                     assert s.headers["mcp-session-id"] == "s1"
                     assert "set-cookie" not in s.headers
@@ -612,7 +813,7 @@ def test_real_sockets_end_to_end_with_token_enforcing_upstream():
                 h = c.get(f"{base}/healthz")
                 assert h.json() == {"ok": True, "proxy": True}
                 assert c.get(f"{base}/other").status_code == 404
-                assert c.put(f"{base}/mcp", content=b"x").status_code == 405
+                assert c.put(f"{base}/mcp", content=b"x", headers={"host": HOST}).status_code == 405
 
 
 def test_real_sockets_wrong_proxy_token_yields_upstream_401_passthrough():
@@ -621,7 +822,7 @@ def test_real_sockets_wrong_proxy_token_yields_upstream_401_passthrough():
         fwd = tp.Forwarder("cd" * 32, upstream=f"http://127.0.0.1:{up.port}/mcp")
         with ServerThread(fwd) as px:
             r = httpx.post(f"http://127.0.0.1:{px.port}/mcp", content=b"{}", timeout=10,
-                           headers={"authorization": f"Bearer {TOKEN}"})  # caller's "right" token must not help
+                           headers={"authorization": f"Bearer {TOKEN}", "host": HOST})  # caller's "right" token must not help
             assert r.status_code == 401
             assert r.json() == {"error": "UNAUTHORIZED"}
 
@@ -632,7 +833,7 @@ def test_real_sockets_unreachable_upstream_is_502():
         dead = s.getsockname()[1]  # closed again: nothing listens
     fwd = tp.Forwarder(TOKEN, upstream=f"http://127.0.0.1:{dead}/mcp")
     with ServerThread(fwd) as px:
-        r = httpx.post(f"http://127.0.0.1:{px.port}/mcp", content=b"{}", timeout=10)
+        r = httpx.post(f"http://127.0.0.1:{px.port}/mcp", content=b"{}", timeout=10, headers={"host": HOST})
         assert r.status_code == 502
         assert r.json() == {"error": "UPSTREAM_UNAVAILABLE"}
 
@@ -642,7 +843,8 @@ def test_real_sockets_oversize_body_is_413_and_upstream_untouched():
     with ServerThread(EchoUpstream()) as up:
         fwd = tp.Forwarder(TOKEN, upstream=f"http://127.0.0.1:{up.port}/mcp")
         with ServerThread(fwd) as px:
-            r = httpx.post(f"http://127.0.0.1:{px.port}/mcp", content=b"z" * (8 * 1024 * 1024 + 10), timeout=30)
+            r = httpx.post(f"http://127.0.0.1:{px.port}/mcp", content=b"z" * (8 * 1024 * 1024 + 10), timeout=30,
+                           headers={"host": HOST})
             assert r.status_code == 413
     assert EchoUpstream.seen == []
 
@@ -671,3 +873,344 @@ def test_composes_with_real_bearer_guard_inside_tmp_state():
     denied = run(call(bad, make_scope(), b"{}"))
     assert denied.status == 401
     assert len(seen) == 1
+
+
+def test_real_sockets_evil_host_and_origin_are_rejected_and_upstream_untouched():
+    EchoUpstream.seen = []
+    with ServerThread(EchoUpstream()) as up:
+        fwd = tp.Forwarder(TOKEN, upstream=f"http://127.0.0.1:{up.port}/mcp")
+        with ServerThread(fwd) as px:
+            url = f"http://127.0.0.1:{px.port}/mcp"
+            r = httpx.post(url, content=b"{}", timeout=10, headers={"host": "evil.example"})
+            assert r.status_code == 403 and r.json() == {"error": "HOST_NOT_ALLOWED"}
+            r = httpx.post(url, content=b"{}", timeout=10, headers={"host": HOST, "origin": "http://evil.example"})
+            assert r.status_code == 403 and r.json() == {"error": "ORIGIN_NOT_ALLOWED"}
+            # the rebinding case: a browser page on evil.example resolved to 127.0.0.1 sends this Host
+            r = httpx.post(url, content=b"{}", timeout=10, headers={"host": f"evil.example:{px.port}"})
+            assert r.status_code == 403
+            assert TOKEN not in r.text and TOKEN not in str(r.headers)
+    assert EchoUpstream.seen == []
+
+
+# ------------------------------------------------------------------ 9. PM-S2-02 environment proxy must not carry the token
+def test_client_never_trusts_the_environment():
+    assert forwarder(Upstream())._client.trust_env is False
+
+
+def test_env_proxy_is_ignored_request_goes_directly_to_the_upstream(monkeypatch):
+    EchoUpstream.seen = []
+    with socket.socket() as fake_proxy:
+        fake_proxy.bind(("127.0.0.1", 0))
+        fake_proxy.listen(8)
+        fake_proxy.setblocking(False)
+        purl = f"http://127.0.0.1:{fake_proxy.getsockname()[1]}"
+        for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            monkeypatch.setenv(name, purl)
+        for name in ("NO_PROXY", "no_proxy"):
+            monkeypatch.delenv(name, raising=False)
+        with ServerThread(EchoUpstream()) as up:
+            app = tp.Forwarder(TOKEN, upstream=f"http://127.0.0.1:{up.port}/mcp")  # real transport
+            res = run(call(app, make_scope(headers=[("content-type", "application/json")]), b'{"a":1}'))
+            assert res.status == 200 and res.body == b'{"got":7}'
+            assert len(EchoUpstream.seen) == 1
+            assert EchoUpstream.seen[0][2]["authorization"] == f"Bearer {TOKEN}"
+        with pytest.raises(BlockingIOError):
+            fake_proxy.accept()  # nobody connected to the proxy: the token never went there
+
+
+# ------------------------------------------------------------------ 10. PM-S2-03 stalled uploads
+async def _stalled_call(app, scope, started: asyncio.Event | None = None):
+    """Client sends one body piece (more to come) and then goes silent, never disconnecting."""
+    sent_first = []
+
+    async def receive():
+        if not sent_first:
+            sent_first.append(1)
+            return {"type": "http.request", "body": b"part", "more_body": True}
+        await asyncio.sleep(3600)
+
+    res = Result()
+
+    async def send(msg):
+        res.messages.append(msg)
+
+    await app(scope, receive, send)
+    return res
+
+
+async def _wait_until(pred, limit=5.0):
+    end = time.monotonic() + limit
+    while not pred():
+        assert time.monotonic() < end, "condition not reached"
+        await asyncio.sleep(0.005)
+
+
+def test_stalled_upload_is_408_body_timeout_and_counters_are_released(monkeypatch):
+    monkeypatch.setattr(tp, "BODY_DEADLINE", 0.2)
+
+    async def scenario():
+        up = Upstream()
+        app = forwarder(up)
+        t0 = time.monotonic()
+        res = await _stalled_call(app, make_scope())
+        assert time.monotonic() - t0 < 3
+        import json
+        assert res.status == 408 and json.loads(res.body) == {"error": "BODY_TIMEOUT"}
+        assert up.requests == []
+        assert app._reading == 0 and app._active == 0
+        ok = await call(app, make_scope(), b"{}")
+        assert ok.status == 200 and len(up.requests) == 1
+    run(scenario())
+
+
+def test_16_stalled_uploads_do_not_starve_a_legitimate_request(monkeypatch):
+    monkeypatch.setattr(tp, "BODY_DEADLINE", 1.5)
+
+    async def scenario():
+        up = Upstream()
+        app = forwarder(up)
+        stalled = [asyncio.create_task(_stalled_call(app, make_scope())) for _ in range(tp.MAX_ACTIVE)]
+        await _wait_until(lambda: app._reading == tp.MAX_ACTIVE)
+        assert app._active == 0  # upload phase holds no upstream slot
+        legit = await call(app, make_scope(), b"{}")
+        assert legit.status == 200
+        done = await asyncio.gather(*stalled)
+        assert [r.status for r in done] == [408] * tp.MAX_ACTIVE
+        assert app._reading == 0 and app._active == 0
+    run(scenario())
+
+
+def test_65th_concurrent_upload_is_429_and_counters_return_to_zero(monkeypatch):
+    monkeypatch.setattr(tp, "BODY_DEADLINE", 1.5)
+    assert tp.MAX_READING == 64
+
+    async def scenario():
+        up = Upstream()
+        app = forwarder(up)
+        stalled = [asyncio.create_task(_stalled_call(app, make_scope())) for _ in range(64)]
+        await _wait_until(lambda: app._reading == 64)
+        extra = await call(app, make_scope(), b"{}")
+        import json
+        assert extra.status == 429 and json.loads(extra.body) == {"error": "RATE_LIMITED"}
+        assert up.requests == []
+        assert app._reading == 64  # the rejected one did not take or leak a reading slot
+        done = await asyncio.gather(*stalled)
+        assert [r.status for r in done] == [408] * 64
+        assert app._reading == 0 and app._active == 0
+        assert (await call(app, make_scope(), b"{}")).status == 200
+    run(scenario())
+
+
+def test_slow_but_complete_upload_within_deadline_is_forwarded(monkeypatch):
+    monkeypatch.setattr(tp, "BODY_DEADLINE", 2.0)
+
+    async def scenario():
+        up = Upstream()
+        app = forwarder(up)
+        queue = [{"type": "http.request", "body": b"AA", "more_body": True},
+                 {"type": "http.request", "body": b"BB", "more_body": False}]
+        res = Result()
+
+        async def receive():
+            if queue:
+                await asyncio.sleep(0.05)
+                return queue.pop(0)
+            await asyncio.sleep(3600)
+
+        async def send(msg):
+            res.messages.append(msg)
+
+        await app(make_scope(), receive, send)
+        assert res.status == 200 and up.requests[0].content == b"AABB"
+    run(scenario())
+
+
+def test_body_deadline_default_limits_are_the_documented_ones():
+    assert (tp.MAX_ACTIVE, tp.MAX_READING, tp.BODY_DEADLINE, tp.MAX_STREAM_SECONDS) == (16, 64, 60.0, 900.0)
+
+
+# ------------------------------------------------------------------ 11. PM-S2-04 disconnect and post-commit failures
+class HangingStream(httpx.AsyncByteStream):
+    """Yields `first` then waits forever (or raises `then`); records whether it was closed."""
+
+    def __init__(self, first=b"data: 0\n\n", then=None):
+        self.first, self.then, self.closed = first, then, False
+
+    async def __aiter__(self):
+        yield self.first
+        if self.then is not None:
+            await asyncio.sleep(0.02)
+            raise self.then
+        await asyncio.sleep(3600)
+
+    async def aclose(self):
+        self.closed = True
+
+
+def _hang_upstream(stream):
+    return Upstream(lambda req: httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=stream))
+
+
+def test_caller_disconnect_cancels_upstream_stream_sends_nothing_more_and_releases_slot():
+    async def scenario():
+        stream = HangingStream()
+        up = _hang_upstream(stream)
+        app = forwarder(up)
+        res = Result()
+        state = {"body_sent": False}
+        gone = asyncio.Event()
+
+        async def receive():
+            if not state["body_sent"]:
+                state["body_sent"] = True
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await gone.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(msg):
+            res.messages.append(msg)
+
+        task = asyncio.create_task(app(make_scope(method="GET"), receive, send))
+        await _wait_until(lambda: len(res.messages) >= 2)  # start + first chunk relayed
+        assert app._active == 1 and not stream.closed
+        before = list(res.messages)
+        gone.set()
+        await asyncio.wait_for(task, 5)  # returns normally, no exception
+        assert stream.closed, "upstream stream must be cancelled/closed on caller disconnect"
+        assert res.messages == before, "nothing may be sent after the disconnect"
+        assert [m["type"] for m in res.messages].count("http.response.start") == 1
+        assert app._active == 0 and app._reading == 0
+        # slot reusable: a full wave of 16 passes afterwards
+        up.respond = lambda req: R(200, json_body={"ok": 1})
+        rs = await asyncio.gather(*[call(app, make_scope(), b"{}") for _ in range(16)])
+        assert [r.status for r in rs] == [200] * 16
+    run(scenario())
+
+
+def test_httpx_error_after_response_start_aborts_without_second_start_or_502():
+    async def scenario():
+        stream = HangingStream(then=httpx.ReadError("reset"))
+        up = _hang_upstream(stream)
+        app = forwarder(up)
+        res = Result()
+        queue = [{"type": "http.request", "body": b"", "more_body": False}]
+
+        async def receive():
+            if queue:
+                return queue.pop(0)
+            await asyncio.sleep(3600)
+
+        async def send(msg):
+            res.messages.append(msg)
+
+        with pytest.raises(RuntimeError) as ei:
+            await app(make_scope(method="GET"), receive, send)
+        assert str(ei.value).startswith("UPSTREAM_STREAM_ABORTED")
+        starts = [m for m in res.messages if m["type"] == "http.response.start"]
+        assert len(starts) == 1 and starts[0]["status"] == 200  # no 502 appended to a started 200
+        assert not any(m.get("body", b"") and b"UPSTREAM_UNAVAILABLE" in m["body"] for m in res.messages)
+        assert stream.closed
+        assert app._active == 0 and app._reading == 0
+    run(scenario())
+
+
+def test_httpx_error_before_response_start_still_502_and_releases_slot():
+    async def scenario():
+        async def handler(request):
+            raise httpx.ConnectError("down")
+        app = tp.Forwarder(TOKEN, upstream=UP, transport=httpx.MockTransport(handler))
+        for _ in range(20):
+            res = await call(app, make_scope(), b"{}")
+            assert res.status == 502 and b"UPSTREAM_UNAVAILABLE" in res.body
+            assert [m["type"] for m in res.messages].count("http.response.start") == 1
+        assert app._active == 0
+    run(scenario())
+
+
+def test_stream_lifetime_exceeded_before_start_is_504_upstream_timeout(monkeypatch):
+    monkeypatch.setattr(tp, "MAX_STREAM_SECONDS", 0.2)
+
+    async def scenario():
+        async def handler(request):
+            await asyncio.sleep(3600)  # headers never arrive
+        app = tp.Forwarder(TOKEN, upstream=UP, transport=httpx.MockTransport(handler))
+        t0 = time.monotonic()
+        res = await call(app, make_scope(), b"{}")
+        assert time.monotonic() - t0 < 3
+        import json
+        assert res.status == 504 and json.loads(res.body) == {"error": "UPSTREAM_TIMEOUT"}
+        assert [m["type"] for m in res.messages].count("http.response.start") == 1
+        assert app._active == 0
+    run(scenario())
+
+
+def test_stream_lifetime_exceeded_after_start_aborts_and_closes_upstream(monkeypatch):
+    monkeypatch.setattr(tp, "MAX_STREAM_SECONDS", 0.2)
+
+    async def scenario():
+        stream = HangingStream()
+        app = forwarder(_hang_upstream(stream))
+        res = Result()
+        queue = [{"type": "http.request", "body": b"", "more_body": False}]
+
+        async def receive():
+            if queue:
+                return queue.pop(0)
+            await asyncio.sleep(3600)
+
+        async def send(msg):
+            res.messages.append(msg)
+
+        with pytest.raises(RuntimeError) as ei:
+            await app(make_scope(method="GET"), receive, send)
+        assert str(ei.value).startswith("UPSTREAM_STREAM_ABORTED")
+        assert [m["type"] for m in res.messages].count("http.response.start") == 1
+        assert res.status == 200 and stream.closed
+        assert app._active == 0 and app._reading == 0
+    run(scenario())
+
+
+def test_short_lived_streams_are_not_cut_by_the_lifetime_limit(monkeypatch):
+    monkeypatch.setattr(tp, "MAX_STREAM_SECONDS", 5.0)
+    parts = [b"a", b"b", b"c"]
+    up = Upstream(lambda req: httpx.Response(200, headers={"content-type": "text/event-stream"},
+                                             stream=ChunkStream(parts)))
+    res = run(call(forwarder(up), make_scope(method="GET"), b""))
+    assert res.status == 200 and res.body == b"abc"
+
+
+# ------------------------------------------------------------------ 12. PM-S2-05 documented supervisor procedure
+def test_migration_doc_keeps_the_supervisor_procedure():
+    from pathlib import Path
+    doc = (Path(__file__).resolve().parents[1] / "docs" / "v2_2_ext" / "05_MIGRATION_AND_ROLLBACK.md").read_text(
+        encoding="utf-8")
+    for needle in ("supervisor", "personal-dc.yaml", "personal-dc.yaml.bak-before-ext", "/healthz",
+                   "PDC_EXT_PROXY_ALLOWED_HOSTS", "PDC_EXT_PROXY_ALLOWED_ORIGINS", "18791", "18790",
+                   "Personal_DC_Ext_Proxy", "Rollback B", "trust_env=False"):
+        assert needle in doc, needle
+
+
+# ------------------------------------------------------------------ 13. real FastMCP backend behind the forwarder
+def test_real_fastmcp_backend_through_forwarder_in_tmp_state():
+    """pdc_ext.server.create_app (real BearerGuard + real FastMCP streamable app, real lifespan) on an ephemeral
+    port with a token that only exists in this test, called through the forwarder. State dir is the conftest
+    tmp dir; no fixed port is used."""
+    from pdc_ext.server import create_app
+
+    with ServerThread(create_app(TOKEN)) as be:
+        fwd = tp.Forwarder(TOKEN, upstream=f"http://127.0.0.1:{be.port}/mcp")
+        with ServerThread(fwd) as px:
+            url = f"http://127.0.0.1:{px.port}/mcp"
+            hdr = {"host": HOST, "accept": "application/json, text/event-stream",
+                   "content-type": "application/json"}
+            # direct call without the token proves the backend is really enforcing it
+            direct = httpx.post(f"http://127.0.0.1:{be.port}/mcp", content=b"{}", timeout=15)
+            assert direct.status_code == 401
+            init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}}
+            r = httpx.post(url, json=init, headers=hdr, timeout=30)
+            assert r.status_code == 200, r.text[:300]
+            assert TOKEN not in r.text and TOKEN not in str(r.headers)
+            assert '"result"' in r.text and "serverInfo" in r.text
+            bad = httpx.post(url, json=init, headers={**hdr, "host": "evil.example"}, timeout=30)
+            assert bad.status_code == 403
