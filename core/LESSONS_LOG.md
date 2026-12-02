@@ -230,3 +230,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: rounds 9-11 stopped automatic termination for ownership-rejected ids, but the legacy retention that ran afterwards could delete the rejected record, turning its registry entry into a registry-only identity at the next start (GPT-PM round 12). The tests spied retention and used records inside the retention period, so the sequence over two starts was never run.
 - **Root cause**: guard tested for one start only, and a destructive legacy step was replaced by a spy. Layer that caught it: GPT-PM.
 - Rule next time: for any "refuse and keep the evidence" rule, run the real destructive neighbour (retention, pruning) over two consecutive starts with an expired record, in an isolated state dir.
+
+## 2026-12-02 -- Gate a destructive step on proof of success, not on the absence of one named error
+- **Kind**: SHORTCOMING
+- **Facts**: the retention guard checked for the single error code REGISTRY_ENTRY_NOT_OWNED, so any other failure of the registry pass (unreadable registry) let retention delete the evidence (GPT-PM round 13).
+- **Root cause**: a deny-list of errors instead of a positive condition "every protective step completed". Layer that caught it: GPT-PM.
+- Rule next time: a destructive step runs only when every protective step reports success; compute one `all_protections_ok` flag and test each protective step failing on its own.

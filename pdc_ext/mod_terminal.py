@@ -645,15 +645,16 @@ def reconcile_orphans() -> dict[str, Any]:
     except Exception as exc:
         swept = False
         failed.append({"record": "procs", "status": "UNVERIFIABLE", "error": f"SWEEP_FAILED:{type(exc).__name__}"})
+    inspected = False  # PM-S1-18-R13: retention requires a COMPLETE, successful inspection of the registry
     try:  # PM-S1-18-R6: registered identities first, even when dc_v2 no longer lists them or the record is gone
-        _reconcile_registry(stopped, failed, rejected)
+        inspected = _reconcile_registry(stopped, failed, rejected) is not False
     except Exception as exc:
         failed.append({"record": "unresolved-procs.json", "status": "UNVERIFIABLE",
                        "error": f"REGISTRY_FAILED:{type(exc).__name__}"})
     # PM-S1-18-R12: a record rejected for ownership that still has registry entries is evidence: legacy retention
     # (ensure_recovered) must not delete it, or the next start would see a registry-only identity and kill it.
     owner_blocked = any(f.get("error") == "REGISTRY_ENTRY_NOT_OWNED" for f in failed)
-    if not swept or owner_blocked:  # retention (and every get_managed) would prune records whose identities are not registered
+    if not swept or owner_blocked or not inspected:  # retention (and every get_managed) would prune records whose identities are not registered
         GATE._audit_safe("reconcile", "FAILED", stopped=stopped, failed=failed)
         return {"stopped": stopped, "failed": failed}
     try:
@@ -770,14 +771,17 @@ def _register_store(failed: list[dict[str, Any]], rejected: set[Any] | None = No
 
 
 def _reconcile_registry(stopped: list[dict[str, Any]], failed: list[dict[str, Any]],
-                        rejected: set[Any] | None = None) -> None:
+                        rejected: set[Any] | None = None) -> bool:
     """Terminate by identity every registered identity not proven gone, re-probe, and drop the proven ones.
-    Unresolved ones (id and pid only) and a corrupt registry go to ``failed`` (startup is refused)."""
+    Unresolved ones (id and pid only) and a corrupt registry go to ``failed`` (startup is refused).
+    Returns False when the registry could not be inspected completely (unreadable registry, or an id whose
+    processing raised); the caller then skips legacy retention (PM-S1-18-R13)."""
+    complete = True
     try:
         data = unresolved.snapshot()
     except unresolved.RegistryError as exc:
         failed.append({"record": "unresolved-procs.json", "status": "UNVERIFIABLE", "error": str(exc)})
-        return
+        return False
     for mid, rows in data.items():
         if rejected and mid in rejected:  # PM-S1-18-R10: ownership rejected: never terminate automatically
             failed.append({"id": mid, "status": "UNVERIFIABLE", "error": "REGISTRY_ENTRY_NOT_OWNED"})
@@ -789,11 +793,13 @@ def _reconcile_registry(stopped: list[dict[str, Any]], failed: list[dict[str, An
             unresolved.remove(mid, [(p, c) for p, c, _e, _r in rows if (p, c, _e, _r) not in left])
         except Exception as exc:
             failed.append({"id": mid, "status": "UNVERIFIABLE", "error": type(exc).__name__})
+            complete = False
             continue
         if left:
             failed.extend({"id": mid, "pid": r[0], "status": "STOP_INCOMPLETE"} for r in left)
         else:
             stopped.append({"id": mid, "status": "REGISTRY_RESOLVED"})
+    return complete
 
 
 def _reconcile_store(skip_ids: set[Any], stopped: list[dict[str, Any]], failed: list[dict[str, Any]]) -> None:
