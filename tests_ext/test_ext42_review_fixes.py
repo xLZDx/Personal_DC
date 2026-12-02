@@ -633,3 +633,126 @@ def test_f_tray_permissions_help_is_qualified():
     joined = " ".join(_tray_consts())
     assert "unmediated actions need an operator approval unless open owner mode is on" in joined
     assert "unmediated actions always need an operator approval" not in joined
+
+
+# ================================================================================================ G. honest bridged cancel (d09690e)
+def _hold_then_answer(h, b) -> bool:
+    h.hold_until_release(30.0)
+    return False  # fall through to the fake's default successful answer (a write to a gone client is ignored)
+
+
+def _done_details(tool: str, wait: float = 20.0) -> dict:
+    """The done record of the LAST admitted op of ``tool`` (the audit log may hold done records of earlier tests).
+    A cancelled op with an unsettled cancel is finished by the watcher after up to CANCEL_MAX_ATTEMPTS sweeps."""
+    admits = _records(tool, "admit")
+    assert admits, f"no admit record for {tool}"
+    op_id = admits[-1]["details"]["op"]
+    end = time.monotonic() + wait
+    while time.monotonic() < end:
+        for rec in _records(tool, "done"):
+            if rec["details"].get("op") == op_id:
+                return rec
+        time.sleep(0.2)
+    raise AssertionError(f"no done record for {tool} op {op_id}")
+
+
+def _call_of(name: str, owner_store) -> Callable[[], dict]:
+    if name == "h3_evidence_freeze":  # elevated: needs an approval
+        first = mod_prod.h3_evidence_freeze(paths=["D:/x/a.pdf"])
+        assert first["status"] == "APPROVAL_REQUIRED", first
+        grant_approval(first["approval_id"], 900, grantor="test")
+        return lambda: mod_prod.h3_evidence_freeze(paths=["D:/x/a.pdf"], approval_id=first["approval_id"])
+    if name == "h3_receipt_issue":  # security: needs an approval
+        kw = {"freeze_run_id": "fr-1", "source_runs": [["r1", "a" * 64]], "evidence_sha256": "b" * 64,
+              "review_decision": "ACCEPT"}
+        first = mod_prod.h3_receipt_issue(**kw)
+        assert first["status"] == "APPROVAL_REQUIRED", first
+        grant_approval(first["approval_id"], 900, grantor="test")
+        return lambda: mod_prod.h3_receipt_issue(**kw, approval_id=first["approval_id"])
+    if name == "h3_pdf_read":
+        return lambda: mod_prod.h3_pdf_read(run_id="run-1", source_sha256="a" * 64)
+    return lambda: mod_prod.health()
+
+
+@pytest.mark.parametrize("name", ["health", "h3_pdf_read", "h3_evidence_freeze", "h3_receipt_issue"])
+def test_g_non_cancellable_bridged_call_is_not_interrupted_by_emergency_stop(owner_store, fake, name):
+    call = _call_of(name, owner_store)
+    fake.on_call = _hold_then_answer
+    GATE.start_watcher(interval=0.5, write_status=False)
+    t, box = _thread(call)
+    assert fake.entered.wait(10), "the fake never saw tools/call"
+    owner_store.emergency_stop(actor="tray")
+    time.sleep(2.5)  # several watcher sweeps: a registered close callback would have fired by now
+    assert t.is_alive(), "the non-cancellable call returned early after Emergency Stop"
+    assert not fake.disconnected.is_set(), "the connection was closed although the tool is not cancellable"
+    fake.release.set()  # production answers
+    t.join(8)
+    assert not t.is_alive() and "exc" not in box, box
+    res = box["res"]
+    assert res.get("ok") is True and res.get("tool") == name, res  # the normal upstream result, not a cancel result
+    assert res["status"] != "UPSTREAM_OUTCOME_UNKNOWN" if "status" in res else True
+    assert len(fake.calls()) == 1
+
+
+def _cancel_state_of(tool: str) -> str | None:
+    return (_done_details(tool).get("details") or {}).get("cancel_state")
+
+
+def test_g_cancellable_call_after_send_is_not_confirmed_but_returns_promptly(owner_store, fake):
+    _open_on(owner_store)
+    fake.on_call = lambda h, b: _hold(h, 30.0)
+    GATE.start_watcher(interval=0.5, write_status=False)
+    t, box = _thread(lambda: mod_prod.run_project_tests(project="demo", runner="npm_test", timeout=60))
+    assert fake.entered.wait(10)
+    t_stop = time.monotonic()
+    owner_store.emergency_stop(actor="tray")
+    t.join(8)
+    assert not t.is_alive() and "exc" not in box, box
+    assert box["t1"] - t_stop < 5.0
+    assert fake.disconnected.wait(5), "the client connection was not closed"
+    res = box["res"]
+    assert res["status"] == "UPSTREAM_OUTCOME_UNKNOWN", res
+    assert res.get("cancelled") is True and res.get("cancel_reason") == "EMERGENCY_STOP", res
+    done = _done_details("run_project_tests")
+    # STOP_INCOMPLETE is a failed attempt: the cancellation must never be recorded as CONFIRMED
+    assert done["details"].get("cancel_state") == "FAILED_FINAL", done  # gate: 5 failed attempts end FAILED_FINAL
+    assert any("STOP_INCOMPLETE" in e for e in done["details"].get("cancel_errors", [])), done
+    assert done["details"].get("cancel_state") != "CONFIRMED", done
+    assert done["status"] == "CANCELLED", done
+    assert done["details"].get("raw_status") == "UPSTREAM_OUTCOME_UNKNOWN", done
+
+
+def test_g_cancel_during_initialize_is_confirmed_and_sends_no_tools_call(owner_store, fake):
+    _open_on(owner_store)
+    fake.on_init = lambda h, b: (owner_store.emergency_stop(actor="tray"), False)[-1]
+    GATE.start_watcher(interval=0.5, write_status=False)
+    res = mod_prod.run_project_tests(project="demo", runner="npm_test", timeout=60)
+    # the callback closes the client mid-initialize: nothing was sent, so UPSTREAM_DOWN (not OUTCOME_UNKNOWN)
+    assert res["status"] in ("CANCELLED", "REFUSED", "UPSTREAM_DOWN"), res
+    assert res["status"] != "UPSTREAM_OUTCOME_UNKNOWN", res
+    # racy by design: either the closed client surfaces as UPSTREAM_DOWN (+cancelled flag) or the checkpoint raises
+    assert (res.get("cancelled") is True and res.get("cancel_reason") == "EMERGENCY_STOP")         or (res["status"] == "CANCELLED" and "EMERGENCY_STOP" in res.get("code", "")), res
+    assert fake.calls() == []
+    done = _done_details("run_project_tests")
+    assert done["details"].get("cancel_state") == "CONFIRMED", done
+    assert not done["details"].get("cancel_errors"), done
+
+
+def test_g_done_record_of_a_normal_ok_call_has_no_raw_status(owner_store, fake):
+    assert mod_prod.health()["ok"] is True
+    rec = _records("health", "done")[-1]
+    assert rec["status"] == "OK"
+    assert "raw_status" not in (rec.get("details") or {}), rec
+
+
+def test_g_done_record_of_a_failed_uncancelled_call_has_no_raw_status(owner_store, fake):
+    fake.on_call = lambda h, b: _send_raw(h, 500, "text/plain", b"no")
+    assert mod_prod.list_projects()["status"] == "UPSTREAM_OUTCOME_UNKNOWN"
+    rec = _records("list_projects", "done")[-1]
+    assert "raw_status" not in (rec.get("details") or {}), rec  # raw_status only when cancellation changed it
+
+
+def test_g_control_status_not_haltable_mentions_bridged_production_calls(owner_store):
+    items = " ".join(" ".join(server.control_status()["not_haltable"]).lower().split())
+    assert "bridged production tool calls already sent keep running on the production side" in items
+    assert "after emergency stop" in items

@@ -414,3 +414,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: closing a local connection was reported to the gate as a confirmed stop although the remote work continued; found by the silent-failure-hunter in the delta review.
 - **Root cause**: the fix for "calls cannot be stopped" returned True without asking what was stopped. Layer that caught it: reviewer.
 - Rule next time: a cancel callback confirms only what it verified; after a point of no return it reports an incomplete stop.
+
+## 2026-12-02 -- Two pytest processes on one machine overlap and distort timing tests
+- **Kind**: SHORTCOMING
+- **Facts**: the final test round ran ext40 and ext41 in one call although the brief said one process at a time; both passed, but earlier timing-dependent failures had come from exactly this overlap.
+- **Root cause**: the tester batched two commands. Layer: functional-test-reviewer (self-reported).
+- Rule next time: tell testers to run one pytest process per tool call and never batch them.
