@@ -709,11 +709,15 @@ def _register_store(failed: list[dict[str, Any]], rejected: set[Any] | None = No
             meta = read_json(meta_file, None) if meta_file.is_file() else None
         except Exception as exc:
             ok = False
+            if rejected is not None:  # PM-S1-18-R11: an unreadable record never clears its registry entries
+                rejected.add(directory.name)
             failed.append({"record": f"{directory.name}/meta.json", "status": "UNVERIFIABLE",
                            "error": f"SWEEP_UNREADABLE:{type(exc).__name__}"})
             continue
         if not isinstance(meta, dict):
             ok = False
+            if rejected is not None:
+                rejected.add(directory.name)
             failed.append({"record": f"{directory.name}/meta.json", "status": "UNVERIFIABLE",
                            "error": "SWEEP_UNPARSEABLE"})
             continue
@@ -723,6 +727,10 @@ def _register_store(failed: list[dict[str, Any]], rejected: set[Any] | None = No
         except Exception:
             clean = False
         if clean:
+            # PM-S1-18-R11: a clean terminal record may still own registry entries (an unresolved orphan the
+            # record no longer lists); its owner is validated before the registry pass may terminate them.
+            if rejected is not None and (_owner_problem(meta) is not None):
+                rejected.add(directory.name)
             continue
         # PM-S1-18-R8: a record that fails the schema or does not belong to its directory is never "handled" by
         # partial registration: the sweep FAILS (retention is skipped, startup refused) so the record stays on

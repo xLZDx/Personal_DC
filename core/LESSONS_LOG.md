@@ -212,3 +212,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: round 9 added the owner check to the in-memory record and to the sweep; GPT-PM round 10 found two other sources of termination identities (the re-read durable record and registry entries from an earlier run) that bypassed it.
 - **Root cause**: the fix was scoped to the call the reviewer named; the sources of the identities were not listed. Same class as the round-5 and round-7 lessons. Layer that caught it: GPT-PM.
 - Rule next time: when adding a check on data that feeds a destructive action, list every source of that data (memory, disk, registry, retry state) and add one test per source before committing.
+
+## 2026-12-02 -- An early `continue` for the clean case is a bypass of every later guard
+- **Kind**: SHORTCOMING
+- **Facts**: the owner guard was added after the sweep's "verified-clean terminal record" shortcut, so a clean foreign-owner record skipped it while its registry entry still held a live orphan (GPT-PM round 11, fourth ownership round in a row).
+- **Root cause**: each round patched the branch the reviewer named instead of walking the whole function for every exit path. Layer that caught it: GPT-PM.
+- Rule next time: when a new guard is added to a loop body, list every `continue`/`return` before it and decide for each whether the guard must run first; test each exit path with the bad input.
