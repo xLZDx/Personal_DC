@@ -342,3 +342,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Root cause**: a fix for one failure mode added a fixed file name without checking how the opposite operation uses it. Layer that caught it: sprint reviewer.
 - Rule next time: in a runbook every artefact an operation creates gets a unique name (timestamp) and nothing created by one operation is overwritten or deleted by another; a fixed name needs a written owner and lifetime.
 
+## 2026-12-02 -- Giving the reviewer a severity rule made the loop terminate
+- **Kind**: SUCCESS
+- **Facts**: after the review prompt said "MAJOR only if it can leave production without a working profile, stop the tunnel-client on an unverified file, destroy the only good copy or cut over unattended; wording is MINOR", the next review returned 0 MAJOR and 5 MINOR instead of another MAJOR.
+- **Why it worked**: the reviewer classified by consequence instead of by novelty. Layer: sprint reviewer.
+- Rule next time: put the severity rule (what makes a finding MAJOR in this system) into every review prompt from round 1, and always ask the reviewer to confirm which items cannot cause irreversible damage.
+
