@@ -420,3 +420,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the final test round ran ext40 and ext41 in one call although the brief said one process at a time; both passed, but earlier timing-dependent failures had come from exactly this overlap.
 - **Root cause**: the tester batched two commands. Layer: functional-test-reviewer (self-reported).
 - Rule next time: tell testers to run one pytest process per tool call and never batch them.
+
+## 2026-12-02 -- A deadline checked between chunks is not a deadline, and a bridge must not reduce upstream statuses to transport success
+- **Kind**: FAILURE
+- **Facts**: GPT-PM reproduced a 0.22 s deadline overrun of 147 % and showed that AEVE BLOCKED/BUSY/INVALID results were audited as OK; two internal review rounds and my own tests had not caught either.
+- **Root cause**: my tests used fake upstreams that answered whole bodies and only the shapes I expected; I did not read the real status vocabulary of the proxied tool before writing the mapping. Layer that caught it: GPT-PM.
+- Rule next time: test a deadline with slow headers and stalled writes, and derive the success set of a proxied tool from the upstream source before choosing how to audit it.

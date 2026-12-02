@@ -85,7 +85,7 @@ def _unknown(code: str) -> dict[str, Any]:
 def _post(client: httpx.Client, url: str, body: dict[str, Any], timeout: httpx.Timeout,
           deadline: float) -> tuple[int, Any]:
     """One JSON-RPC POST; returns (http status, decoded message or None). Raises httpx errors / ValueError /
-    _DeadlineExceeded (the monotonic ``deadline`` is checked per received chunk, so a slow drip is bounded)."""
+    _DeadlineExceeded (also checked per chunk; the watchdog in ``_call_production`` closes the client at the deadline)."""
     headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
                "MCP-Protocol-Version": PROTOCOL_VERSION}
     with client.stream("POST", url, json=body, headers=headers, timeout=timeout) as resp:
@@ -130,14 +130,33 @@ def _call_production(tool: str, arguments: dict[str, Any], read_timeout_s: float
         return _down("PROD_URL_REFUSED")
     deadline = time.monotonic() + read_timeout_s + DEADLINE_MARGIN_S
     sent = False  # True once the tools/call POST may have reached production
+    expired = threading.Event()  # set by the watchdog when the total deadline passed
+    lock = threading.Lock()
+    finished = False  # guarded by ``lock``: a watchdog firing after the call ended is a no-op
 
     def timeout_for() -> httpx.Timeout:
-        left = max(0.1, deadline - time.monotonic())
-        return httpx.Timeout(connect=CONNECT_TIMEOUT_S, read=min(read_timeout_s, left), write=CONNECT_TIMEOUT_S,
-                             pool=CONNECT_TIMEOUT_S)
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise _DeadlineExceeded()
+        return httpx.Timeout(connect=min(CONNECT_TIMEOUT_S, left), read=min(read_timeout_s, left),
+                             write=min(CONNECT_TIMEOUT_S, left), pool=min(CONNECT_TIMEOUT_S, left))
 
+    timer: threading.Timer | None = None
     try:
         with httpx.Client(trust_env=False, follow_redirects=False) as client:
+            def watchdog() -> None:
+                with lock:
+                    if finished:
+                        return
+                    expired.set()
+                try:
+                    client.close()  # aborts a blocked connect/write/header/body phase of the in-flight request
+                except Exception:
+                    pass
+
+            timer = threading.Timer(max(0.0, deadline - time.monotonic()), watchdog)
+            timer.daemon = True
+            timer.start()
             op = current_op()
             # Emergency Stop / module OFF / open-mode OFF closes the connection mid-call, but only for a
             # cancellable tool; a non-cancellable one is left to finish within its total deadline.
@@ -161,17 +180,22 @@ def _call_production(tool: str, arguments: dict[str, Any], read_timeout_s: float
                                 timeout_for(), deadline)
     except Cancelled:
         raise
-    except httpx.ConnectError:
-        return _down("CONNECT_FAILED")
-    except (httpx.TimeoutException, _DeadlineExceeded):
-        return _unknown("TIMEOUT_AFTER_SEND") if sent else _down("TIMEOUT")
-    except httpx.HTTPError:
-        return _unknown("HTTP_ERROR_AFTER_SEND") if sent else _down("HTTP_ERROR")
-    except ValueError as exc:  # invalid JSON / UnicodeDecodeError / RESPONSE_TOO_LARGE
-        code = "RESPONSE_TOO_LARGE" if str(exc) == "RESPONSE_TOO_LARGE" else "INVALID_RESPONSE"
-        return _unknown(code + "_AFTER_SEND") if sent else _down(code)
-    except Exception:
+    except Exception as exc:
+        if expired.is_set() or isinstance(exc, (httpx.TimeoutException, _DeadlineExceeded)):
+            return _unknown("TIMEOUT_AFTER_SEND") if sent else _down("TIMEOUT")
+        if isinstance(exc, httpx.ConnectError):
+            return _down("CONNECT_FAILED")
+        if isinstance(exc, httpx.HTTPError):
+            return _unknown("HTTP_ERROR_AFTER_SEND") if sent else _down("HTTP_ERROR")
+        if isinstance(exc, ValueError):  # invalid JSON / UnicodeDecodeError / RESPONSE_TOO_LARGE
+            code = "RESPONSE_TOO_LARGE" if str(exc) == "RESPONSE_TOO_LARGE" else "INVALID_RESPONSE"
+            return _unknown(code + "_AFTER_SEND") if sent else _down(code)
         return _unknown("BRIDGE_FAILED_AFTER_SEND") if sent else _down("BRIDGE_FAILED")
+    finally:
+        with lock:
+            finished = True
+        if timer is not None:
+            timer.cancel()
     if status != 200:
         return _unknown(f"HTTP_{status}_AFTER_SEND")
     if not isinstance(msg, dict):
@@ -189,14 +213,76 @@ def _call_production(tool: str, arguments: dict[str, Any], read_timeout_s: float
         return _error(first_text if first_text is not None else "tool error")
     structured = result.get("structuredContent")
     if isinstance(structured, dict):
-        return structured
+        return _normalize_outcome(tool, structured)
     if first_text is not None:
         try:
             parsed = json.loads(first_text)
         except ValueError:
-            return {"text": first_text}
-        return parsed if isinstance(parsed, dict) else {"result": parsed}
-    return {"text": ""}
+            return _normalize_outcome(tool, {"text": first_text})
+        return _normalize_outcome(tool, parsed if isinstance(parsed, dict) else {"result": parsed})
+    return _normalize_outcome(tool, {"text": ""})
+
+
+# --- outcome normalisation: transport success is not execution success -------------------------------------
+# Production vocabulary (personal_dc/aeve_bridge.py:471-595, server.py aeve_tools_list/aeve_tools_call): the
+# AEVE tools return a top-level ``status`` that is COMPLETE only on success; BLOCKED / BUSY / ERROR / TIMEOUT /
+# INVALID are failures and UNREPORTED / UNKNOWN (and a QUARANTINED / UNCERTAIN bridge) mean the outcome is not
+# known. ``operation_status`` NOT_RUN means nothing ran. The h3_*, health, list_projects, recent_audit_log
+# and run_project_tests tools raise on failure (they arrive as isError) and have no success status field; the
+# raw process shape of run_project_tests (exit_code / timed_out) is classified by gate._result_status.
+_AEVE_TOOLS = frozenset({"aeve_tools_list", "aeve_tools_call"})
+_UNKNOWN_STATUSES = frozenset({"UNREPORTED", "UNKNOWN", "UNCERTAIN", "QUARANTINED"})
+_UPSTREAM_MAX_STR = 2000
+_UPSTREAM_MAX_ITEMS = 25
+_UPSTREAM_MAX_DEPTH = 6
+
+
+def _bounded(value: Any, depth: int = 0) -> Any:
+    """A redacted, size-bounded copy of an upstream value (keys and short scalars such as status are kept)."""
+    if isinstance(value, str):
+        return redact_text(value)[:_UPSTREAM_MAX_STR]
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    if depth >= _UPSTREAM_MAX_DEPTH:
+        return "<truncated>"
+    if isinstance(value, dict):
+        return {str(k)[:100]: _bounded(v, depth + 1) for k, v in list(value.items())[:_UPSTREAM_MAX_ITEMS * 4]}
+    if isinstance(value, (list, tuple)):
+        return [_bounded(v, depth + 1) for v in value[:_UPSTREAM_MAX_ITEMS]]
+    return redact_text(str(value))[:_UPSTREAM_MAX_STR]
+
+
+def _upper(value: Any) -> str | None:
+    return value.strip().upper() if isinstance(value, str) and value.strip() else None
+
+
+def _normalize_outcome(tool: str, result: dict[str, Any]) -> dict[str, Any]:
+    """Map an application-level failure that production returned as a normal result to UPSTREAM_ERROR, and an
+    undeterminable outcome to UPSTREAM_OUTCOME_UNKNOWN; a clean success is returned unchanged."""
+    if tool not in _AEVE_TOOLS:
+        return result
+    status = _upper(result.get("status"))
+    op_status = _upper(result.get("operation_status"))
+    bridge = _upper(result.get("bridge_status"))
+    transport = _upper(result.get("transport_status"))
+
+    unknown = (status is None or status in _UNKNOWN_STATUSES or op_status in _UNKNOWN_STATUSES
+               or bridge in _UNKNOWN_STATUSES or transport in _UNKNOWN_STATUSES)
+    if unknown:
+        label = next((v for v in (status, op_status, bridge, transport) if v in _UNKNOWN_STATUSES), "NO_STATUS")
+        return {"status": "UPSTREAM_OUTCOME_UNKNOWN", "code": "AEVE_" + label,
+                "message": "The production result does not report a definite outcome; verify its effect before any retry.",
+                "upstream": _bounded(result)}
+    failed = (status != "COMPLETE" or (op_status is not None and op_status != "COMPLETE")
+              or (bridge is not None and bridge != "COMPLETE") or transport not in (None, "RECEIVED")
+              or _upper(result.get("mcp_result_status")) not in (None, "COMPLETE")
+              or result.get("isError") is True or "error" in result)
+    if failed:
+        label = next((v for v in (status, op_status) if v and v != "COMPLETE"), "ERROR")
+        return {"status": "UPSTREAM_ERROR", "code": "AEVE_" + label,
+                "message": f"Production reported {label} for {tool}; the operation did not complete successfully.",
+                "upstream": _bounded(result)}
+    return result
 
 
 def _note(doc: str) -> str:
