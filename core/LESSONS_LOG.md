@@ -318,3 +318,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Root cause**: I judged severity by how likely the failure is, not by what a failure does to a step that cannot be undone. Layer that caught it: GPT-PM.
 - Rule next time: any gap in a step that changes or kills production state (config replace, process stop) is MAJOR until the step is transactional (temp file, validate, replace; verified identity before kill), whatever its probability.
 
+## 2026-12-02 -- A validation step that cannot fail is not a validation
+- **Kind**: SHORTCOMING
+- **Facts**: my "validate the temporary file (valid YAML)" step named no parser and the suggested `tunnel-client doctor` checks the live profile, not the temp file; the sprint reviewer found it, together with a missing rollback for a failure after the replace.
+- **Root cause**: I wrote the checks as intentions and did not ask what input would make each one fail. Layer that caught it: sprint reviewer.
+- Rule next time: for every validation step in an operator procedure name the tool, the input it reads and one input that makes it fail; a check that only reads the thing it is about to replace (or the live copy) gates nothing.
+

@@ -65,33 +65,47 @@ Procedure:
    (they only say the processes are alive); `PDC_EXT_PORT=18791 python scripts_v2/ext_mcp_client.py list` is the
    real gate (97 tools, proves the forwarder injects the token); `python scripts_v2/ext_smoke.py` all PASS;
    `python scripts_v2/ext_mcp_client.py raw-noauth` 401/401/200.
-3. Cutover (owner confirms). Before: refuse to continue if `personal-dc.yaml.bak-before-ext` already exists; copy
-   `personal-dc.yaml` to `personal-dc.yaml.bak-before-ext`; write a record next to it
-   (`personal-dc.yaml.bak-before-ext.json`) with the SHA-256 of the original file, the original
-   `mcp.server_urls[0].url` (`http://127.0.0.1:18765/mcp`), the new backup folder name, and the identity of the
-   tunnel-client to be stopped: PID, process creation time, executable path and the PID of its parent (the
-   supervisor's PowerShell running `scripts/start-autostart.ps1`), from `Get-CimInstance Win32_Process`; there may be
-   other tunnel-client processes, do not stop those.
+3. Cutover (owner confirms). Preconditions: step 2 passed, and the supervisor is running with a tunnel-client child
+   (`scripts\status-autostart.ps1`; the tunnel-client lives in a kill-on-close job of the supervisor, so with no
+   supervisor there is no child to stop and no cutover: start the supervisor first). Before: refuse to continue if
+   `personal-dc.yaml.bak-before-ext` already exists; copy `personal-dc.yaml` to `personal-dc.yaml.bak-before-ext`;
+   write a record next to it (`personal-dc.yaml.bak-before-ext.json`) with the SHA-256 of the original file, the
+   original `mcp.server_urls[0].url` (`http://127.0.0.1:18765/mcp`), the new backup folder name, and the identity of
+   the tunnel-client to be stopped: PID, process creation time, executable path and the PID of its parent (the
+   supervisor's PowerShell running `scripts/start-autostart.ps1`), from `Get-CimInstance Win32_Process`.
+   Selection rule (used for the capture, for every refresh and in Rollback B): the tunnel-client is the
+   `tunnel-client.exe` process whose parent's command line contains `start-autostart.ps1` and whose own command line
+   contains `--profile personal-dc`; exactly one process must match, otherwise stop and investigate. Other
+   tunnel-client processes are not touched.
    Change the `url` with a replace that cannot leave a half-written file: write the complete new text to a temporary
    file in the same directory (BOM-free, same line endings, for example `[IO.File]::WriteAllText(temp, text,
-   (New-Object Text.UTF8Encoding $false))`), validate the temporary file (a line-by-line comparison with the
-   original shows exactly one changed line, the url, now `http://127.0.0.1:18791/mcp`; it is still valid YAML for
-   tunnel-client, for example it loads in `tunnel-client doctor` for that profile or the owner's YAML parser), and only
+   (New-Object Text.UTF8Encoding $false))`), validate the temporary file with a named parser (Python
+   `yaml.safe_load`, or PowerShell `ConvertFrom-Yaml`): the parsed `mcp.server_urls[0].url` equals
+   `http://127.0.0.1:18791/mcp` and every other key equals the original's parsed value, and a line-by-line comparison
+   with the original shows exactly one changed line, the url (`tunnel-client doctor --profile personal-dc` reads the
+   LIVE profile, so it can only be a post-check after the replace, never the gate). Immediately before the replace
+   re-hash the destination and abort if it differs from the recorded original hash (someone edited it meanwhile). Only
    then replace the destination with `[IO.File]::Replace(temp, personal-dc.yaml, $null)` (same volume). Read the
-   destination back, confirm the new url, and add the post-edit SHA-256 to the record. If anything fails before the
-   replace, delete the temporary file and stop: nothing was changed.
-   Stop the tunnel-client only through a fresh identity check made immediately before the stop: re-read the process
-   and require that its creation time, executable path (`tunnel-client.exe`) and parent PID equal the record, and that
-   the parent's command line is the supervisor script; stop the process object returned by that very check (not a PID
-   typed earlier, which Windows may have reused after a supervisor recycle). On any mismatch refuse to stop anything,
-   refresh the process inventory and the record, and start the check again. The supervisor then restarts the stack on
-   the new target. Pass criteria (all of them, within 5 minutes): the tunnel-client has a NEW PID that started after the
-   edit; the supervisor log shows `tunnel_ready` after the restart (log directory: `$LogDirectory` in
-   `scripts/start-autostart.ps1`); `scripts\status-autostart.ps1` and tunnel `/readyz` on 18080 are healthy (these
-   two pass on either target, so they are not proof); a call THROUGH the tunnel returns an extension-only tool (for
-   example `control_status`) and discovery lists 97 tools. If any pass criterion is not met within 5 minutes, or
-   the tunnel-client exits at start (a malformed yaml), or the supervisor logs `supervisor_fatal` or loops in its
-   backoff, run Rollback B immediately.
+   destination back, confirm the new url, and add the post-edit SHA-256 to the record (write the record through a
+   temporary file and replace it the same way). Delete the temporary file in a `finally` block on every path. If
+   anything fails before the replace, or the replace itself throws, stop: nothing was changed (delete the temporary
+   file and stop). If anything fails AFTER a successful replace (read-back, record update), treat it as a cutover
+   failure and run Rollback B before leaving this step: the next supervisor recycle (a health failure or the daily
+   rollover) would otherwise cut over unattended without the pass criteria being checked.
+   Stop the tunnel-client only through a fresh identity check made immediately before the stop: apply the selection
+   rule, re-read the process and require that its creation time, executable path (`tunnel-client.exe`) and parent PID
+   equal the record, and that the parent's command line is the supervisor script; stop the process object returned by
+   that very check (not a PID typed earlier, which Windows may have reused after a supervisor recycle). Immediately
+   before `Stop-Process -InputObject`, check the creation time once more on `Get-Process -Id`; a window of
+   milliseconds remains (the check narrows it, it does not remove it). On any mismatch refuse to stop anything,
+   refresh the process inventory and the record under the selection rule, and start the check again. The supervisor
+   then restarts the stack on the new target. Pass criteria (all of them, within 5 minutes): the tunnel-client has a
+   NEW PID that started after the edit; the supervisor log shows `tunnel_ready` after the restart (log directory:
+   `$LogDirectory` in `scripts/start-autostart.ps1`); `scripts\status-autostart.ps1` and tunnel `/readyz` on 18080
+   are healthy (these two pass on either target, so they are not proof); a call THROUGH the tunnel returns an
+   extension-only tool (for example `control_status`) and discovery lists 97 tools. If any pass criterion is not met
+   within 5 minutes, or the tunnel-client exits at start (a malformed yaml), or the supervisor logs `supervisor_fatal`
+   or loops in its backoff, run Rollback B immediately.
    The forwarder rejects any Host or Origin that is not on its allow-list (default: loopback authorities for
    18791, no Origin; this is the DNS-rebinding defence). If the tunnel forwards another Host or an Origin, the
    proxy log (`tunnel-proxy.log`) shows `rejected HOST_NOT_ALLOWED '<value>'` (or ORIGIN_NOT_ALLOWED), and every
@@ -104,17 +118,21 @@ Procedure:
    (an opaque Origin), never a public site name. If safe compatibility cannot be established, run Rollback B.
 4. Rollback B: first verify the backup: the SHA-256 of `personal-dc.yaml.bak-before-ext` must equal the original hash in the
    record, otherwise do not use it (restore only the url from the record). Restore with the same temporary-file
-   procedure as the cutover (write to a temporary file in the same directory, validate it, then
-   `[IO.File]::Replace`, BOM-free, same line endings): if the current file hash equals the post-edit hash recorded in
-   step 3, replace it with the backup; if anything else changed in the file since the cutover, change only the `url`
-   back to the recorded original. Then assert that the url is `http://127.0.0.1:18765/mcp` (and, for a whole-file
-   restore, that the hash equals the recorded original). Stop only the tunnel-client child with the same fresh
-   identity check as in step 3 (creation time, `tunnel-client.exe` path, parent PID, parent command line; stop the
-   object returned by the check; refuse and refresh on any mismatch); the supervisor restarts the stack on the
-   original target. Pass criteria: a NEW tunnel-client PID, `tunnel_ready` in the supervisor log, and a
-   production-only tool (an H3/AEVE tool) answers through the tunnel. Afterwards rename
-   `personal-dc.yaml.bak-before-ext` and its `.json` record with a timestamp so the next attempt is not blocked by
-   the "refuse if it exists" guard.
+   procedure as the cutover (write to a temporary file in the same directory, validate it with the named parser,
+   re-hash the destination right before, then `[IO.File]::Replace`, BOM-free, same line endings; delete the temporary
+   file in a `finally`): if the record holds a post-edit hash and the current file hash equals it, replace the file with
+   the backup; if the current hash differs, or the record has no post-edit hash (the cutover was interrupted), change
+   only the `url` back to the recorded original. Then assert that the url is `http://127.0.0.1:18765/mcp` (and, for a
+   whole-file restore, that the hash equals the recorded original). The record holds the tunnel-client that step 3
+   stopped, so re-capture the identity under the selection rule before the stop (never reuse the old PID). Stop only
+   the tunnel-client child with the same fresh identity check as in step 3 (creation time, `tunnel-client.exe` path,
+   parent PID, parent command line; stop the object returned by the check; refuse and refresh on any mismatch); the
+   supervisor restarts the stack on the original target. If no supervisor is running (no tunnel-client child exists),
+   there is nothing to stop: restore the file, then start the supervisor through its scheduled task
+   (`Personal_DC_V2_Tunnel`, recovery task `Personal_DC_V2_Tunnel_Recovery`). Pass criteria: a NEW tunnel-client PID,
+   `tunnel_ready` in the supervisor log, and a production-only tool (an H3/AEVE tool) answers through the tunnel.
+   Afterwards rename `personal-dc.yaml.bak-before-ext` and its `.json` record with a timestamp so the next attempt
+   is not blocked by the "refuse if it exists" guard.
    If the promotion is abandoned also do this, in this order, because the tasks restart on failure: first disable
    the two Ext tasks, then stop the running forwarder and verify that
    nothing listens on 18791 any more (`Get-NetTCPConnection -LocalPort 18791 -State Listen` returns nothing;

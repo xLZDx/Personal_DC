@@ -1428,7 +1428,7 @@ def test_doc_step3_cutover_backup_hash_url_pid_and_pass_criteria():
 
 def test_doc_rollback_b_restores_verifies_hash_url_new_pid_and_production_tool():
     s = _rollback_b_section()
-    assert "replace it with the backup" in s
+    assert "replace the file with the backup" in s
     assert "that the hash equals the recorded original" in s
     assert "the url is `http://127.0.0.1:18765/mcp`" in s
     assert "NEW tunnel-client PID" in s and "`tunnel_ready`" in s
@@ -1981,7 +1981,7 @@ def test_doc_step3_sidecar_record_with_hash_original_url_backup_folder_and_pid()
     assert "PID, process creation time, executable path" in rec
     assert "the PID of its parent" in rec
     assert "supervisor's PowerShell running `scripts/start-autostart.ps1`" in rec
-    assert "Get-CimInstance Win32_Process" in rec and "do not stop those" in rec
+    assert "Get-CimInstance Win32_Process" in rec and "Other tunnel-client processes are not touched" in s
 
 
 def test_doc_step3_bom_free_write_keeping_line_endings_then_read_back():
@@ -2002,9 +2002,11 @@ def test_doc_step3_five_minute_rollback_trigger_includes_supervisor_fatal_and_ma
 
 def test_doc_rollback_b_restores_only_the_url_when_the_file_changed_and_renames_the_backup_afterwards():
     s = _rollback_b_section()
-    assert "if the current file hash equals the post-edit hash recorded in step 3, replace it with the backup" in s
-    assert "if anything else changed in the file since the cutover, change only the `url` back to the recorded original" in s
-    assert s.index("replace it with the backup") < s.index("change only the `url` back")
+    assert ("if the record holds a post-edit hash and the current file hash equals it, "
+            "replace the file with the backup") in s
+    assert ("if the current hash differs, or the record has no post-edit hash (the cutover was interrupted), "
+            "change only the `url` back to the recorded original") in s
+    assert s.index("replace the file with the backup") < s.index("change only the `url` back")
     assert "(and, for a whole-file restore, that the hash equals the recorded original)" in s
     ren = s[s.index("Afterwards rename"):]
     assert "`personal-dc.yaml.bak-before-ext` and its `.json` record with a timestamp" in ren
@@ -2026,17 +2028,18 @@ def test_doc_step3_atomic_replace_via_temp_file_validate_replace_read_back_recor
     s = _step3()
     assert "write the complete new text to a temporary file in the same directory" in s
     assert "BOM-free, same line endings" in s
-    assert "exactly one changed line, the url, now `http://127.0.0.1:18791/mcp`" in s
-    assert "still valid YAML" in s
+    assert "a line-by-line comparison with the original shows exactly one changed line, the url" in s
+    assert "equals `http://127.0.0.1:18791/mcp` and every other key equals the original's parsed value" in s
     assert "`[IO.File]::Replace(temp, personal-dc.yaml, $null)`" in s
     assert "add the post-edit SHA-256 to the record" in s
-    assert "If anything fails before the replace, delete the temporary file and stop: nothing was changed" in s
+    assert "If anything fails before the replace, or the replace itself throws, stop: nothing was changed" in s
     i_temp = s.index("write the complete new text to a temporary file")
     i_val = s.index("validate the temporary file")
+    i_rehash = s.index("re-hash the destination and abort if it differs from the recorded original hash")
     i_rep = s.index("[IO.File]::Replace(temp")
     i_back = s.index("Read the destination back")
     i_rec = s.index("add the post-edit SHA-256 to the record")
-    assert i_temp < i_val < i_rep < i_back < i_rec
+    assert i_temp < i_val < i_rehash < i_rep < i_back < i_rec
 
 
 def test_doc_step3_does_not_call_the_plain_write_atomic():
@@ -2084,11 +2087,117 @@ def test_doc_rollback_b_verifies_backup_hash_and_uses_the_same_temp_replace_proc
     assert "must equal the original hash in the record" in s
     assert "otherwise do not use it (restore only the url from the record)" in s
     assert "same temporary-file procedure as the cutover" in s
-    assert "validate it, then `[IO.File]::Replace`, BOM-free, same line endings" in s
-    assert "post-edit hash recorded in step 3" in s
+    assert ("validate it with the named parser, re-hash the destination right before, "
+            "then `[IO.File]::Replace`, BOM-free, same line endings; delete the temporary file in a `finally`") in s
+    assert "the record holds a post-edit hash" in s
     assert s.index("first verify the backup") < s.index("[IO.File]::Replace") < s.index("Then assert that the url")
     assert s.index("Then assert that the url") < s.index("Stop only the tunnel-client child") < s.index("Pass criteria")
     assert s.index("Pass criteria") < s.index("Afterwards rename")
+
+
+# ------------------------------------------------------------------ 19c. sprint review of 05b6951: six procedure gaps fixed
+def test_doc_step3_preconditions_step2_passed_and_supervisor_with_tunnel_client_child():
+    s = _step3()
+    pre = s[:s.index("Before: refuse to continue")]
+    assert "Preconditions: step 2 passed" in pre
+    assert "the supervisor is running with a tunnel-client child" in pre
+    assert "scripts\\status-autostart.ps1" in pre
+    assert "kill-on-close job of the supervisor" in pre
+    assert "with no supervisor there is no child to stop and no cutover" in pre
+
+
+def test_doc_selection_rule_is_defined_in_step3_and_reused_for_refresh_and_rollback_b():
+    s = _step3()
+    rule = s[s.index("Selection rule"):s.index("Change the `url`")]
+    assert "used for the capture, for every refresh and in Rollback B" in rule
+    assert "`tunnel-client.exe` process whose parent's command line contains `start-autostart.ps1`" in rule
+    assert "whose own command line contains `--profile personal-dc`" in rule
+    assert "exactly one process must match, otherwise stop and investigate" in rule
+    assert s.index("Selection rule") < s.index("refresh the process inventory and the record under the selection rule")
+    rb = _rollback_b_section()
+    assert "re-capture the identity under the selection rule before the stop (never reuse the old PID)" in rb
+
+
+def test_doc_step3_validation_names_parser_compares_every_key_and_doctor_is_only_a_post_check():
+    s = _step3()
+    assert "named parser (Python `yaml.safe_load`, or PowerShell `ConvertFrom-Yaml`)" in s
+    assert "the parsed `mcp.server_urls[0].url` equals `http://127.0.0.1:18791/mcp`" in s
+    assert "every other key equals the original's parsed value" in s
+    assert "`tunnel-client doctor --profile personal-dc` reads the LIVE profile" in s
+    assert "it can only be a post-check after the replace, never the gate" in s
+    assert s.index("validate the temporary file") < s.index("tunnel-client doctor") < s.index("[IO.File]::Replace(temp")
+
+
+def test_doc_step3_order_temp_validate_rehash_replace_readback_record_via_temp_and_finally_cleanup():
+    s = _step3()
+    order = [
+        "write the complete new text to a temporary file",
+        "validate the temporary file",
+        "re-hash the destination",
+        "[IO.File]::Replace(temp",
+        "Read the destination back",
+        "add the post-edit SHA-256 to the record",
+        "write the record through a temporary file and replace it the same way",
+        "Delete the temporary file in a `finally` block on every path",
+    ]
+    idx = [s.index(x) for x in order]
+    assert idx == sorted(idx), idx
+    assert "abort if it differs from the recorded original hash (someone edited it meanwhile)" in s
+
+
+def test_doc_step3_failure_before_replace_stops_and_failure_after_replace_runs_rollback_b():
+    s = _step3()
+    assert "If anything fails before the replace, or the replace itself throws, stop: nothing was changed" in s
+    after = s[s.index("If anything fails AFTER a successful replace"):s.index("Stop the tunnel-client only through")]
+    assert "(read-back, record update)" in after
+    assert "treat it as a cutover failure and run Rollback B before leaving this step" in after
+    assert "the next supervisor recycle" in after and "would otherwise cut over unattended" in after
+    assert s.index("If anything fails before the replace") < s.index("If anything fails AFTER a successful replace")
+
+
+def test_doc_step3_stop_rechecks_creation_time_on_get_process_and_states_the_residual_window():
+    s = _step3()
+    st = s[s.index("Stop the tunnel-client only through"):s.index("Pass criteria")]
+    assert "stop the process object returned by that very check" in st
+    assert "check the creation time once more on `Get-Process -Id`" in st
+    assert "Immediately before `Stop-Process -InputObject`" in st
+    assert "a window of milliseconds remains (the check narrows it, it does not remove it)" in st
+    assert "On any mismatch refuse to stop anything" in st
+    assert st.index("fresh identity check") < st.index("Stop-Process -InputObject") < st.index("a window of milliseconds")
+
+
+def test_doc_rollback_b_dead_supervisor_branch_restores_then_starts_through_the_task_and_has_pass_criteria():
+    s = _rollback_b_section()
+    br = s[s.index("If no supervisor is running"):s.index("Afterwards rename")]
+    assert "(no tunnel-client child exists), there is nothing to stop" in br
+    assert "restore the file, then start the supervisor through its scheduled task" in br
+    assert "`Personal_DC_V2_Tunnel`" in br and "recovery task `Personal_DC_V2_Tunnel_Recovery`" in br
+    assert "a NEW tunnel-client PID" in br and "`tunnel_ready`" in br
+    assert "production-only tool (an H3/AEVE tool)" in br
+    assert s.index("Then assert that the url") < s.index("If no supervisor is running")
+
+
+def test_doc_rollback_b_url_only_also_when_record_lacks_post_edit_hash_and_backup_hash_is_checked_first():
+    s = _rollback_b_section()
+    assert "or the record has no post-edit hash (the cutover was interrupted)" in s
+    assert "otherwise do not use it (restore only the url from the record)" in s
+    assert s.index("must equal the original hash in the record") < s.index("replace the file with the backup")
+    assert s.index("re-capture the identity under the selection rule") < s.index("Stop only the tunnel-client child")
+
+
+def test_review_packet_item_18_says_the_six_findings_were_fixed_in_the_procedure():
+    doc = _doc_norm("08_REVIEW_PACKET.md")
+    row = doc[doc.index("| 18 |"):]
+    row = row[:row.index(" | 19 |")] if " | 19 |" in row else row
+    assert "Fixed in the procedure" in row
+    assert "0 BLOCKER / 0 MAJOR / 6 MINOR" in row
+    for needle in ("names a parser", "`tunnel-client doctor` reads the live profile",
+                   "a failure after a successful replace triggers Rollback B",
+                   "re-hashed right before the replace", "removed in a finally block",
+                   "selection rule", "`--profile personal-dc`", "exactly one match",
+                   "checked again right before `Stop-Process`", "residual millisecond window",
+                   "a branch for a dead supervisor"):
+        assert needle in row, needle
 
 
 def test_review_packet_item_17_says_b_and_f_were_promoted_and_fixed_and_others_stay_backlog():
@@ -2097,6 +2206,8 @@ def test_review_packet_item_17_says_b_and_f_were_promoted_and_fixed_and_others_s
     row = row[:row.index(" | 18 |")] if " | 18 |" in row else row
     assert "GPT-PM round 3 promoted (b) and (f) to MAJOR and they are FIXED" in row
     assert "(a), (c), (d), (e) stay backlog" in row
+    assert (row.index("(a) pdc_ext/server.py") < row.index("(c) the %TEMP%")
+            < row.index("(d) RotatingFileHandler") < row.index("(e) the per-kind throttle"))
     assert "post-edit hash recorded" in row and "`[IO.File]::Replace`" in row
     assert "backup hash verified before use" in row
     assert "fresh identity check" in row
