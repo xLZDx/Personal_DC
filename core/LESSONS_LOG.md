@@ -236,3 +236,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the retention guard checked for the single error code REGISTRY_ENTRY_NOT_OWNED, so any other failure of the registry pass (unreadable registry) let retention delete the evidence (GPT-PM round 13).
 - **Root cause**: a deny-list of errors instead of a positive condition "every protective step completed". Layer that caught it: GPT-PM.
 - Rule next time: a destructive step runs only when every protective step reports success; compute one `all_protections_ok` flag and test each protective step failing on its own.
+
+## 2026-12-02 -- `exists()` style helpers hide access errors; use them only where absence is the safe answer
+- **Kind**: SHORTCOMING
+- **Facts**: `os.path.lexists` and `Path.is_dir` return False on access errors; the registry loader treated that as "no registry", the safe-looking empty answer that unlocks retention (GPT-PM round 14). The same pattern existed in the startup sweep.
+- **Root cause**: the helper was chosen for convenience; nobody asked what happens when it lies. Layer that caught it: GPT-PM.
+- Rule next time: in a protective path read or stat the file directly and treat only FileNotFoundError as absence; grep the module for `exists(`, `lexists(`, `is_file(`, `is_dir(` when adding a guard.

@@ -174,7 +174,7 @@ def test_r14_18_absent_or_empty_registry_file_lets_retention_run(made_records, s
     assert ("ensure", None) in spies
 
 
-@pytest.mark.parametrize("returned", [None, True])
+@pytest.mark.parametrize("returned", [True])  # R14/R15: None no longer counts as inspected (see test_ext30)
 def test_r14_18_stubbed_registry_pass_returning_none_or_true_counts_as_inspected(spies, monkeypatch, returned):
     monkeypatch.setattr(mod_terminal, "_reconcile_registry", lambda *a, **k: returned)
     mod_terminal.reconcile_orphans()

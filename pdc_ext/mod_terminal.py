@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import stat
 import subprocess
 import threading
 import time
@@ -647,7 +648,7 @@ def reconcile_orphans() -> dict[str, Any]:
         failed.append({"record": "procs", "status": "UNVERIFIABLE", "error": f"SWEEP_FAILED:{type(exc).__name__}"})
     inspected = False  # PM-S1-18-R13: retention requires a COMPLETE, successful inspection of the registry
     try:  # PM-S1-18-R6: registered identities first, even when dc_v2 no longer lists them or the record is gone
-        inspected = _reconcile_registry(stopped, failed, rejected) is not False
+        inspected = _reconcile_registry(stopped, failed, rejected) is True  # explicit success only (R14 hardening)
     except Exception as exc:
         failed.append({"record": "unresolved-procs.json", "status": "UNVERIFIABLE",
                        "error": f"REGISTRY_FAILED:{type(exc).__name__}"})
@@ -694,6 +695,17 @@ def reconcile_orphans() -> dict[str, Any]:
     return {"stopped": stopped, "failed": failed}
 
 
+def _exists_strict(path: Path, want_dir: bool = False) -> bool:
+    """PM-S1-18-R14: True when ``path`` exists (a directory when ``want_dir``), False ONLY for a confirmed
+    FileNotFoundError / NotADirectoryError / a non-directory; any other filesystem error propagates so the
+    caller treats the record as unreadable instead of absent (``os.path.lexists`` / ``is_dir`` swallow them)."""
+    try:
+        st = os.stat(path) if want_dir else os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return stat.S_ISDIR(st.st_mode) if want_dir else True
+
+
 def _register_store(failed: list[dict[str, Any]], rejected: set[Any] | None = None) -> bool:
     """PM-S1-18-R7: registration-first sweep over the managed-process store (read directly from disk, same walk
     as ``_reconcile_store``). Every record that is not a verified-clean terminal record has its identities (root,
@@ -705,10 +717,10 @@ def _register_store(failed: list[dict[str, Any]], rejected: set[Any] | None = No
     ok = True
     for directory in sorted(state_subdir("procs").iterdir()):
         try:
-            if not directory.is_dir():
+            if not _exists_strict(directory, want_dir=True):  # PM-S1-18-R14: access errors are not absence
                 continue
             meta_file = directory / "meta.json"
-            if not os.path.lexists(meta_file):
+            if not _exists_strict(meta_file):
                 if rejected is not None:  # PM-S1-18-R12: the owner of this id cannot be verified; its registry
                     rejected.add(directory.name)  # entries are never terminated automatically
                 continue  # nothing recorded; retention ignores a directory without meta.json

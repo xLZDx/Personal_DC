@@ -129,7 +129,7 @@ def test_r13_18_contrast_without_the_guard_real_retention_would_delete_the_rejec
     child, _c = _register_live_orphan(rec["id"])
     try:
         # remove the guard trigger: the registry pass no longer reports REGISTRY_ENTRY_NOT_OWNED
-        monkeypatch.setattr(mod_terminal, "_reconcile_registry", lambda *a, **k: None)
+        monkeypatch.setattr(mod_terminal, "_reconcile_registry", lambda *a, **k: True)  # R14: only True counts as inspected
         mod_terminal.reconcile_orphans()
         assert pt._RECOVERED is True, "the real retention did not run"
         assert not folder.exists(), "the contrast failed: real retention did not prune the expired record"

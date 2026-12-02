@@ -30,9 +30,11 @@ def _file() -> Path:
 def _load() -> dict[str, list[Ident]]:
     path = _file()
     try:
-        if not os.path.lexists(path):
-            return {}
-        data = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError:  # PM-S1-18-R14: only a CONFIRMED absence is an empty registry; any other
+            return {}              # filesystem error (access denied, I/O error, ...) is unverifiable
+        data = json.loads(raw)
         ids = data["ids"]
         if data.get("v") != 1 or not isinstance(ids, dict):
             raise ValueError("schema")
