@@ -348,3 +348,21 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Why it worked**: the reviewer classified by consequence instead of by novelty. Layer: sprint reviewer.
 - Rule next time: put the severity rule (what makes a finding MAJOR in this system) into every review prompt from round 1, and always ask the reviewer to confirm which items cannot cause irreversible damage.
 
+## 2026-12-02 -- Five GPT-PM rounds on a forwarder were mostly about the operator procedure, not the code
+- **Kind**: SHORTCOMING
+- **Facts**: the forwarder code was approved after two rounds; three more rounds were spent on the manual cutover and rollback text, driven by gaps I wrote (non-atomic replace, unvalidated PID, fixed backup name, a log that did not exist, a pythonw start-up crash in the merged backend).
+- **Root cause**: the cutover is a manual multi-step PowerShell transaction described in prose; prose cannot be tested, so each gap was found by review, not by a run.
+- Rule next time: when a procedure changes or kills production state, ship it as a small script with an isolated test (temp directory, fake files) instead of prose, or run each step once against a copy before asking for review.
+
+
+## 2026-12-02 -- Files written from the Claude sandbox under AppData may be invisible to real processes
+- **Kind**: SHORTCOMING
+- **Facts**: a deployment copy written to `%LOCALAPPDATA%` from the sandbox landed in `AppData\Local\Packages\Claude_*\LocalCache\...`; a scheduled task would not have seen it. The copy was moved to D: and the stray one left (deleting it is blocked by the shell policy).
+- **Root cause**: packaged-app file virtualisation; found by the unexpected path in an error message. Layer that caught it: me, by reading a traceback.
+- Rule next time: for anything a scheduled task or the supervisor must read or write (profile files, deployed code), put it outside AppData or perform the write from a scheduled task, and compare hashes from both views.
+
+## 2026-12-02 -- Running the file replace and the stop as scripted one-shot tasks worked first time
+- **Kind**: SUCCESS
+- **Facts**: the transactional profile replace and the identity-checked stop ran as two small scripts and the cutover needed no manual recovery; the rollback script was prepared but NOT executed (no rollback was needed, so it is untested against the live profile).
+- **Why it worked**: the earlier lesson (ship the procedure as a script) was applied before the production step. Layer: author.
+- Rule next time: prepare and dry-read the rollback script before the first production change, and say plainly that an unexecuted rollback is unproven.
