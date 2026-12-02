@@ -305,3 +305,10 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the file handler attached to the uvicorn loggers before `uvicorn.run` was removed by uvicorn's default log config, so uvicorn's own errors never reached the log file; the test agent proved it (handler present before `Config(...)`, absent after) and the fix is `log_config=None` plus `propagate=False`. A real `pythonw -m pdc_ext.server` start in an isolated state dir then listened and did not crash. Tests: 200 passed.
 - **Root cause**: I configured logging before the library that reconfigures it. Layer that caught it: the test agent with a before/after check.
 - Rule next time: when a library applies its own logging config, pass `log_config=None` (or configure after it) and test that the handler is still attached after the library has started.
+
+## 2026-12-02 -- Scoping the sprint reviewer to the delta made the review loop converge
+- **Kind**: SUCCESS
+- **Facts**: unscoped reviews of the forwarder kept returning new findings (3 MAJOR, then 1 MAJOR); the review limited to the delta since the previous head and to the previous findings returned 0 BLOCKER and 0 MAJOR.
+- **Why it worked**: the reviewer checked closure of named findings and hunted only regressions of the delta instead of re-opening the whole surface. Layer: sprint reviewer.
+- Rule next time: from the second review round give the sprint reviewer the previous finding list and the delta only; keep new MINOR items in the backlog instead of fixing them in the approved head.
+
