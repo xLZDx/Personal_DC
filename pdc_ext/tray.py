@@ -267,16 +267,22 @@ class Panel:
         perm = ttk.Frame(nb, padding=8)
         nb.add(perm, text="Permissions")
         ttk.Label(perm, text="Standing grants (routine operations without a prompt). Destructive, elevated and "
-                             "unmediated actions always need an operator approval.", wraplength=900).pack(anchor="w")
+                             "unmediated actions need an operator approval unless open owner mode is on (below).", wraplength=900).pack(anchor="w")
         for g in GRANT_KEYS:
             v = tk.BooleanVar(value=False)
             self.grant_vars[g] = v
             ttk.Checkbutton(perm, text=g, variable=v,
                             command=lambda k=g, var=v: self._act(self.ctrl.set_grant(k, var.get()))).pack(anchor="w")
         self.open_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(perm, text="Open owner mode: no approval prompts; hard denies stay (no deletion on C:, "
-                                   "no writes to Windows system files, own control state, protected processes). "
-                                   "Emergency Stop turns it OFF.", variable=self.open_var,
+        ttk.Checkbutton(perm, text="Open owner mode: NO approvals for any risk class (including security tools "
+                                   "that sign with your key, aeve_tools_call, run_project_tests). Hard denies "
+                                   "(no deletion on C:, no writes to Windows system files, control state, "
+                                   "protected processes) apply ONLY to the dedicated file/process tools, NOT to "
+                                   "PowerShell/cmd/interpreters/wsl/desktop input/flutter/git/bridged production "
+                                   "tools: terminal commands run as your Windows user and can change anything "
+                                   "you can, including this extension's state. replace_text on C: is refused. "
+                                   "Emergency Stop turns it OFF. Before rolling back to an older version run: "
+                                   "python -m pdc_ext.owner open-mode off", variable=self.open_var,
                         command=lambda: self._act(self.ctrl.set_open_mode(self.open_var.get()))
                         ).pack(anchor="w", pady=(8, 0))
         ttk.Label(perm, text="Scopes (one per line). Widening asks for the passphrase.").pack(anchor="w", pady=(10, 0))

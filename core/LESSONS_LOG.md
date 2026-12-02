@@ -396,3 +396,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: 16 ext24 tests failed with `CLASSIFY_FAILED:PolicyError` until the tester set TEMP=D:\Temp; they looked like regressions from the bridge.
 - **Root cause**: the production policy roots do not include the system temp folder and the tests use it. Layer that caught it: the tester, by running the base commit.
 - Rule next time: give the tester the environment (TEMP=D:\Temp) in the first brief and always compare a failing test against the base commit before calling it a defect.
+
+## 2026-12-02 -- Reviewers that hit the turn limit return nothing; ask for the report explicitly
+- **Kind**: SHORTCOMING
+- **Facts**: three of four reviewers stopped at their turn limit without a report; each needed one follow-up message to deliver it.
+- **Root cause**: broad briefs let the reviewers read widely before reporting. Layer: author of the brief.
+- Rule next time: tell a reviewer the turn budget and to write the report after about two thirds of it.

@@ -198,6 +198,8 @@ def _copy_tree(src: Path, dst: Path, replace: bool) -> int:
     """Walk ``src`` without following links; create each folder exclusively (or reuse it only on the
     approved replace path) and publish each file without overwrite unless ``replace``."""
     skipped = 0
+    if replace:
+        deny_c_delete(dst)  # open owner mode: refuse a replacing tree copy onto C: before any file is copied
     dst.parent.mkdir(parents=True, exist_ok=True)
     identities: dict[Path, os.stat_result] = {}
     for directory, files, refused in scoped_walk(src, identities=identities):

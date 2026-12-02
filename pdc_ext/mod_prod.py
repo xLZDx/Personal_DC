@@ -16,6 +16,8 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import threading
+import time
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -23,7 +25,7 @@ import httpx
 from mcp.types import ToolAnnotations
 
 from . import DEFAULT_PORT
-from .gate import gated
+from .gate import Cancelled, checkpoint, current_op, gated
 
 from dc_v2.winops.common import redact_text
 
@@ -32,6 +34,9 @@ CONNECT_TIMEOUT_S = 10.0
 READ_TIMEOUT_S = 30.0          # default per-call read timeout
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_MESSAGE_CHARS = 400
+DEADLINE_MARGIN_S = 5.0        # total call deadline = per-tool read timeout + this margin
+MAX_CONCURRENT_CALLS = 4
+_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_CALLS)
 PROTOCOL_VERSION = "2025-03-26"
 
 
@@ -67,13 +72,27 @@ def _error(message: Any) -> dict[str, Any]:
     return {"status": "UPSTREAM_ERROR", "message": text}
 
 
-def _post(client: httpx.Client, url: str, body: dict[str, Any], timeout: httpx.Timeout) -> tuple[int, Any]:
-    """One JSON-RPC POST; returns (http status, decoded message or None). Raises httpx errors / ValueError."""
+class _DeadlineExceeded(Exception):
+    """The total monotonic deadline of the whole bridged call passed."""
+
+
+def _unknown(code: str) -> dict[str, Any]:
+    """A failure after the tools/call request was sent: the production side may have executed it."""
+    return {"status": "UPSTREAM_OUTCOME_UNKNOWN", "code": code,
+            "message": "The call may have executed on the production side; verify its effect before any retry."}
+
+
+def _post(client: httpx.Client, url: str, body: dict[str, Any], timeout: httpx.Timeout,
+          deadline: float) -> tuple[int, Any]:
+    """One JSON-RPC POST; returns (http status, decoded message or None). Raises httpx errors / ValueError /
+    _DeadlineExceeded (the monotonic ``deadline`` is checked per received chunk, so a slow drip is bounded)."""
     headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
                "MCP-Protocol-Version": PROTOCOL_VERSION}
     with client.stream("POST", url, json=body, headers=headers, timeout=timeout) as resp:
         raw = bytearray()
         for chunk in resp.iter_bytes():
+            if time.monotonic() > deadline:
+                raise _DeadlineExceeded()
             raw += chunk
             if len(raw) > MAX_RESPONSE_BYTES:
                 raise ValueError("RESPONSE_TOO_LARGE")
@@ -93,43 +112,72 @@ def _post(client: httpx.Client, url: str, body: dict[str, Any], timeout: httpx.T
 
 
 def call_production(tool: str, arguments: dict[str, Any], read_timeout_s: float = READ_TIMEOUT_S) -> dict[str, Any]:
-    """initialize + tools/call against production. Never raises; failures become UPSTREAM_DOWN/UPSTREAM_ERROR."""
+    """initialize + tools/call against production. Failures become UPSTREAM_DOWN (nothing was sent),
+    UPSTREAM_OUTCOME_UNKNOWN (the tools/call was sent: it may have run), UPSTREAM_ERROR or UPSTREAM_BUSY.
+    Only a gate cancellation (Cancelled) propagates."""
+    if not _SLOTS.acquire(blocking=False):
+        return {"status": "UPSTREAM_BUSY", "code": "BRIDGE_BUSY"}
+    try:
+        return _call_production(tool, arguments, read_timeout_s)
+    finally:
+        _SLOTS.release()
+
+
+def _call_production(tool: str, arguments: dict[str, Any], read_timeout_s: float) -> dict[str, Any]:
     try:
         url = prod_url()
     except ValueError:
         return _down("PROD_URL_REFUSED")
-    timeout = httpx.Timeout(connect=CONNECT_TIMEOUT_S, read=read_timeout_s, write=CONNECT_TIMEOUT_S,
-                            pool=CONNECT_TIMEOUT_S)
+    deadline = time.monotonic() + read_timeout_s + DEADLINE_MARGIN_S
+    sent = False  # True once the tools/call POST may have reached production
+
+    def timeout_for() -> httpx.Timeout:
+        left = max(0.1, deadline - time.monotonic())
+        return httpx.Timeout(connect=CONNECT_TIMEOUT_S, read=min(read_timeout_s, left), write=CONNECT_TIMEOUT_S,
+                             pool=CONNECT_TIMEOUT_S)
+
     try:
         with httpx.Client(trust_env=False, follow_redirects=False) as client:
+            op = current_op()
+            if op is not None:  # Emergency Stop / module OFF / open-mode OFF closes the connection mid-call
+                def close_client() -> bool:
+                    client.close()
+                    return True
+                op.on_cancel(close_client)
             status, msg = _post(client, url, {
                 "jsonrpc": "2.0", "id": 1, "method": "initialize",
                 "params": {"protocolVersion": PROTOCOL_VERSION, "capabilities": {},
-                           "clientInfo": {"name": "pdc-ext-bridge", "version": "1"}}}, timeout)
+                           "clientInfo": {"name": "pdc-ext-bridge", "version": "1"}}}, timeout_for(), deadline)
             if status != 200 or not isinstance(msg, dict) or "result" not in msg:
                 return _down(f"HTTP_{status}" if status != 200 else "BAD_INITIALIZE")
+            checkpoint()  # a stop that arrived during initialize cancels the call before it is sent
+            sent = True
             status, msg = _post(client, url, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                                              "params": {"name": tool, "arguments": arguments}}, timeout)
+                                              "params": {"name": tool, "arguments": arguments}},
+                                timeout_for(), deadline)
+    except Cancelled:
+        raise
     except httpx.ConnectError:
         return _down("CONNECT_FAILED")
-    except httpx.TimeoutException:
-        return _down("TIMEOUT")
+    except (httpx.TimeoutException, _DeadlineExceeded):
+        return _unknown("TIMEOUT_AFTER_SEND") if sent else _down("TIMEOUT")
     except httpx.HTTPError:
-        return _down("HTTP_ERROR")
+        return _unknown("HTTP_ERROR_AFTER_SEND") if sent else _down("HTTP_ERROR")
     except ValueError as exc:  # invalid JSON / UnicodeDecodeError / RESPONSE_TOO_LARGE
-        return _down("RESPONSE_TOO_LARGE" if str(exc) == "RESPONSE_TOO_LARGE" else "INVALID_RESPONSE")
+        code = "RESPONSE_TOO_LARGE" if str(exc) == "RESPONSE_TOO_LARGE" else "INVALID_RESPONSE"
+        return _unknown(code + "_AFTER_SEND") if sent else _down(code)
     except Exception:
-        return _down("BRIDGE_FAILED")
+        return _unknown("BRIDGE_FAILED_AFTER_SEND") if sent else _down("BRIDGE_FAILED")
     if status != 200:
-        return _down(f"HTTP_{status}")
+        return _unknown(f"HTTP_{status}_AFTER_SEND")
     if not isinstance(msg, dict):
-        return _down("INVALID_RESPONSE")
+        return _unknown("INVALID_RESPONSE_AFTER_SEND")
     if "error" in msg:
         err = msg["error"]
         return _error(err.get("message") if isinstance(err, dict) else err)
     result = msg.get("result")
     if not isinstance(result, dict):
-        return _down("INVALID_RESPONSE")
+        return _unknown("INVALID_RESPONSE_AFTER_SEND")
     content = result.get("content")
     first_text = next((c.get("text") for c in content if isinstance(c, dict) and c.get("type") == "text"
                        and isinstance(c.get("text"), str)), None) if isinstance(content, list) else None
@@ -176,13 +224,19 @@ def recent_audit_log(limit: int = 50) -> dict[str, Any]:
     return call_production("recent_audit_log", {"limit": limit})
 
 
-@gated({"devtools", "filesystem"}, risk="unmediated")
+@gated({"devtools", "filesystem"}, risk="unmediated", cancellable=True)
 def run_project_tests(project: str, runner: str = "pytest", timeout: int = 600,
                       approval_id: str | None = None) -> dict[str, Any]:
     """Run a bounded predefined test command in a configured production project (the production backend
     refuses the pytest runner; npm_test only). Project code: needs an operator approval and every module ON."""
-    wait = min(max(int(timeout), 1), 3600) + 30
-    return call_production("run_project_tests", {"project": project, "runner": runner, "timeout": timeout}, wait)
+    try:
+        if isinstance(timeout, bool):
+            raise ValueError
+        clamped = min(max(int(timeout), 1), 3600)
+    except (TypeError, ValueError, OverflowError):
+        return {"status": "REFUSED", "code": "BAD_ARGUMENT:timeout"}
+    return call_production("run_project_tests", {"project": project, "runner": runner, "timeout": clamped},
+                           clamped + 30)
 
 
 @gated({"filesystem"}, risk="elevated")
@@ -232,7 +286,7 @@ def aeve_tools_list() -> dict[str, Any]:
     return call_production("aeve_tools_list", {}, 60)
 
 
-@gated({"network"}, risk="elevated")
+@gated({"network"}, risk="elevated", cancellable=True)
 def aeve_tools_call(tool_name: str, arguments: dict[str, Any], approval_id: str | None = None) -> dict[str, Any]:
     """Call one exact tool returned by aeve_tools_list for the fixed AEVE project (production backend)."""
     return call_production("aeve_tools_call", {"tool_name": tool_name, "arguments": arguments}, 300)

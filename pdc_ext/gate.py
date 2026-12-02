@@ -240,7 +240,8 @@ def _result_status(result: Any) -> str:
         if isinstance(code, int) and not isinstance(code, bool) and code != 0:
             return "FAILED"
         st = result.get("status")
-        if isinstance(st, str) and st.upper() in ("FAILED", "TIMEOUT", "REFUSED", "ERROR", "UNKNOWN"):
+        if isinstance(st, str) and st.upper() in ("FAILED", "TIMEOUT", "REFUSED", "ERROR", "UNKNOWN", "UPSTREAM_DOWN",
+                                            "UPSTREAM_ERROR", "UPSTREAM_BUSY", "UPSTREAM_OUTCOME_UNKNOWN"):
             return st.upper()
     return "OK"
 
@@ -472,7 +473,7 @@ class Gate:
         try:
             audit.record("admit", "OK", tool=tool, op=op.id, modules=sorted(mods), risk=risk,
                          params=clean, approval_id=approval_id if needs_approval else None,
-                         generation=list(op.generation or ()))
+                         generation=list(op.generation or ()), open_mode=op.open_mode)
         except audit.AuditError as exc:
             self._drop(op)
             return self._refusal(str(exc))
@@ -511,6 +512,7 @@ class Gate:
             details.setdefault("cancel_errors", list(op.cancel_errors))
         if op.cancel_state:
             details.setdefault("cancel_state", op.cancel_state)
+        details.setdefault("open_mode", op.open_mode)
         self._audit_safe("done", final, tool=op.tool, op=op.id, reason=op.reason, **details)
 
     def cancel(self, op: Op, reason: str) -> None:

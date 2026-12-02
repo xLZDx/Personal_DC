@@ -94,7 +94,8 @@ def control_status() -> dict[str, Any]:
                       "(python, node, pwsh, cmd, wscript...) or of any executable outside the catalog",
                       "terminal_session_*", "wsl_exec",
                       "desktop_mouse/desktop_keyboard into an app outside scopes.desktop_input_apps"],
-            "rule": "each call needs an operator approval and is refused while any module is OFF",
+            "rule": "outside open owner mode each call needs an operator approval; every call is refused while "
+                    "any module is OFF (in open owner mode there are no approvals, see the open_mode note)",
             "notes": ["desktop input (desktop_mouse, desktop_keyboard) is routine only into apps whose process "
                       "the owner listed in scopes.desktop_input_apps (default empty); input into any other "
                       "window is unmediated: one operator approval per call, bound to the foreground window "
@@ -105,11 +106,17 @@ def control_status() -> dict[str, Any]:
                       "Manager, the tray panel and UAC/credential windows",
                       "what a listed GUI application does with routine input is not mediated by the Module "
                       "Control Center",
-                      "control.open_mode=true (owner-set, Emergency Stop clears it): no approval prompts. "
-                      "Hard denies stay: no deletion on drive C: and no writes to Windows system folders "
-                      "through the file tools, the control state, protected processes. Terminal commands "
-                      "(PowerShell, cmd, interpreters) are NOT file-scoped: the no-deletion-on-C: rule "
-                      "cannot be enforced for them and applies only to the dedicated file tools"],
+                      "control.open_mode=true (owner-set, Emergency Stop clears it and refuses turning it on "
+                      "again while set): there are NO approvals for any risk class, including security tools "
+                      "such as h3_receipt_issue (it signs with the owner's key), aeve_tools_call and "
+                      "run_project_tests. The hard denies (DELETE_ON_C_DENIED, Windows system write prefixes, "
+                      "control state and secrets, protected pids) are enforced only by the dedicated "
+                      "file/process tools, NOT for PowerShell/cmd/interpreters, wsl, desktop input, flutter, "
+                      "git or the bridged production tools: terminal commands run as the owner's Windows user "
+                      "and can read or change anything that user can, including the extension's own state. "
+                      "replace_text on drive C: is refused in open mode",
+                      "rollback: an older extension version keeps open_mode in the sealed state, so run "
+                      "`python -m pdc_ext.owner open-mode off` BEFORE a rollback"],
         },
         "not_haltable": ["remote ssh commands already sent", "containers left running by docker_compose_up",
                          "work inside WSL after the wsl.exe client is killed"],

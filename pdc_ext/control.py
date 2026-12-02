@@ -473,6 +473,8 @@ class ControlStore:
             if newly_stopped:
                 new["grants"] = {g: False for g in GRANT_KEYS}
                 new["open_mode"] = False  # Emergency Stop also ends open owner mode until the owner sets it again
+                if old["open_mode"] and "open_mode:off" not in restricting:
+                    restricting.append("open_mode:off")  # the stop forced it off: record it as a restriction
                 new["epoch"] = max(old["epoch"], hwm_epoch) + 1
             new["seq"] = max(old["seq"], hwm_seq) + 1
             new["updated_at"] = _now()
@@ -547,6 +549,8 @@ class ControlStore:
     def set_open_mode(self, on: bool, actor: str, passphrase: str | None = None) -> dict[str, Any]:
         """Owner-only (passphrase when turning ON). Never reachable from an MCP tool."""
         def m(s: dict[str, Any]) -> None:
+            if on and s["emergency_stop"]:
+                raise ControlError("OPEN_MODE_REFUSED_EMERGENCY_STOP")
             s["open_mode"] = bool(on)
         return self.update(m, actor, passphrase)
 
