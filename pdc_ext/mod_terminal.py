@@ -650,7 +650,10 @@ def reconcile_orphans() -> dict[str, Any]:
     except Exception as exc:
         failed.append({"record": "unresolved-procs.json", "status": "UNVERIFIABLE",
                        "error": f"REGISTRY_FAILED:{type(exc).__name__}"})
-    if not swept:  # retention (and every get_managed) would prune records whose identities are not registered
+    # PM-S1-18-R12: a record rejected for ownership that still has registry entries is evidence: legacy retention
+    # (ensure_recovered) must not delete it, or the next start would see a registry-only identity and kill it.
+    owner_blocked = any(f.get("error") == "REGISTRY_ENTRY_NOT_OWNED" for f in failed)
+    if not swept or owner_blocked:  # retention (and every get_managed) would prune records whose identities are not registered
         GATE._audit_safe("reconcile", "FAILED", stopped=stopped, failed=failed)
         return {"stopped": stopped, "failed": failed}
     try:

@@ -224,3 +224,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: after the round-11 finding the whole `_register_store` loop was walked for every `continue` and found one more unguarded exit (directory without meta.json), closed in the same batch with tests instead of waiting for another round.
 - **Why it worked**: the fix was driven by the list of exits, not by the reviewer's example.
 - Rule next time: on any bypass finding, enumerate all exits of the function and close every one in one commit.
+
+## 2026-12-02 -- Evidence preserved for one start must be preserved for the next start
+- **Kind**: SHORTCOMING
+- **Facts**: rounds 9-11 stopped automatic termination for ownership-rejected ids, but the legacy retention that ran afterwards could delete the rejected record, turning its registry entry into a registry-only identity at the next start (GPT-PM round 12). The tests spied retention and used records inside the retention period, so the sequence over two starts was never run.
+- **Root cause**: guard tested for one start only, and a destructive legacy step was replaced by a spy. Layer that caught it: GPT-PM.
+- Rule next time: for any "refuse and keep the evidence" rule, run the real destructive neighbour (retention, pruning) over two consecutive starts with an expired record, in an isolated state dir.
