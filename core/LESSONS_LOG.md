@@ -366,3 +366,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the transactional profile replace and the identity-checked stop ran as two small scripts and the cutover needed no manual recovery; the rollback script was prepared but NOT executed (no rollback was needed, so it is untested against the live profile).
 - **Why it worked**: the earlier lesson (ship the procedure as a script) was applied before the production step. Layer: author.
 - Rule next time: prepare and dry-read the rollback script before the first production change, and say plainly that an unexecuted rollback is unproven.
+
+## 2026-12-02 -- Mapping the system before delegating the change kept the briefs short and exact
+- **Kind**: SUCCESS
+- **Facts**: a read-only code-explorer run first listed every approval site, scope layer and the 16 name collisions; both implementation briefs then named files, lines and decisions, and both agents finished without scope creep.
+- **Why it worked**: the briefs carried decided design, not open questions. Layer: author.
+- Rule next time: map first with a read-only agent, then write briefs that separate files per agent.

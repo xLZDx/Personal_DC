@@ -66,6 +66,8 @@ REGISTERED: dict[str, dict[str, Any]] = {}
 
 
 def _register(fn: Callable[..., Any], annotations: ToolAnnotations) -> None:
+    if fn.__name__ in REGISTERED:  # a bridged or new tool must never shadow an existing one
+        raise RuntimeError(f"TOOL_NAME_COLLISION:{fn.__name__}")
     @functools.wraps(fn)
     async def threaded(*args: Any, **kwargs: Any) -> Any:
         return await asyncio.to_thread(fn, *args, **kwargs)
@@ -102,7 +104,12 @@ def control_status() -> dict[str, Any]:
                       "shell/terminal windows, the Run dialog, Explorer/desktop/taskbar, Start, Search, Task "
                       "Manager, the tray panel and UAC/credential windows",
                       "what a listed GUI application does with routine input is not mediated by the Module "
-                      "Control Center"],
+                      "Control Center",
+                      "control.open_mode=true (owner-set, Emergency Stop clears it): no approval prompts. "
+                      "Hard denies stay: no deletion on drive C: and no writes to Windows system folders "
+                      "through the file tools, the control state, protected processes. Terminal commands "
+                      "(PowerShell, cmd, interpreters) are NOT file-scoped: the no-deletion-on-C: rule "
+                      "cannot be enforced for them and applies only to the dedicated file tools"],
         },
         "not_haltable": ["remote ssh commands already sent", "containers left running by docker_compose_up",
                          "work inside WSL after the wsl.exe client is killed"],
@@ -118,7 +125,7 @@ def _load_modules() -> None:
     groups: list[tuple[list[Callable[..., Any]], dict[str, ToolAnnotations]]] = [
         (mod_terminal.TOOLS, {}), (mod_android.TOOLS, {}),
     ]
-    for name in ("mod_fs", "mod_desktop", "mod_system", "mod_dev", "mod_net"):
+    for name in ("mod_fs", "mod_desktop", "mod_system", "mod_dev", "mod_net", "mod_prod"):
         try:
             mod = __import__(f"pdc_ext.{name}", fromlist=["TOOLS"])
         except ModuleNotFoundError as exc:
