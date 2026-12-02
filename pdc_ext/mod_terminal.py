@@ -55,6 +55,8 @@ def _bound_files(argv: list[str], exe: str, cwd: str) -> dict[str, str]:
 def _verify_bound(argv: list[str], exe: str, cwd: str) -> None:
     """Right before the process starts: the approved executable/script content is unchanged."""
     op = current_op()
+    if op is not None and op.open_mode:
+        return  # open owner mode: nothing was approved, so there is no approved content to compare with
     expected = op.params.get("bound_files_sha256") if op is not None else None
     if expected is not None and expected != _bound_files(argv, exe, cwd):
         raise PermissionError("CONTENT_CHANGED_SINCE_APPROVAL:bound_files_sha256")

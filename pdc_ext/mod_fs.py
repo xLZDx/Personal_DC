@@ -20,9 +20,9 @@ from pathlib import Path
 from typing import Any
 
 from .gate import checkpoint, current_op, gated
-from .scope import (NAMESPACE_LOCK, copy_file_new, entry_ok, existing_dest_classify, fs_path, is_link,
-                    lstat_identity, open_verified, _pre_publish, publish, publish_new, rename_new, scoped_walk,
-                    temp_beside, write_bytes_new, write_reservation)
+from .scope import (NAMESPACE_LOCK, _on_c_drive, copy_file_new, deny_c_delete, entry_ok, existing_dest_classify,
+                    fs_path, is_link, lstat_identity, open_verified, _pre_publish, publish, publish_new, rename_new,
+                    scoped_walk, temp_beside, write_bytes_new, write_reservation)
 
 import personal_dc.server as v1
 from dc_v2 import binary_transfer as bt
@@ -88,6 +88,7 @@ def replace_text(path: str, old: str, new: str, expected_replacements: int = 1,
     p = fs_path(path, write=True)
     if not _replace_ok(True):  # the file did not exist at classification: no routine modification
         raise ValueError("NOT_FOUND_AT_ADMISSION")
+    deny_c_delete(p)  # open owner mode: an in-place edit destroys the old content
     with write_reservation(p):  # PM-S1-08-R4: held through the in-place modification
         _pre_publish(p)
         return v1.replace_text(path, old, new, expected_replacements)
@@ -228,6 +229,10 @@ def fs_move(source: str, destination: str, overwrite: bool = False, approval_id:
         dst = fs_path(destination, write=True)
         with write_reservation(src, dst):  # PM-S1-08-R4: held from the checks through the move
             replace = _replace_ok(overwrite)
+            if replace:
+                deny_c_delete(dst)  # open owner mode: replacing a file on C: destroys it
+            if not _on_c_drive(dst):
+                deny_c_delete(src)  # open owner mode: a move that leaves C: removes the data from C:
             checkpoint()
             if src.is_dir() and not is_link(src):
                 # PM-S1-03-R2: a directory move carries every descendant; refuse when the walk skipped anything.
@@ -523,6 +528,7 @@ def fs_delete(path: str, approval_id: str | None = None) -> dict[str, Any]:
     File Deletion switch. Drive roots and the owner's scope roots themselves are refused."""
     with NAMESPACE_LOCK:
         p = fs_path(path, write=True)
+        deny_c_delete(p)  # open owner mode: no deletion on drive C: (allowed on D:)
         if p.parent == p or len(p.parts) <= 2:
             raise ValueError("REFUSED_SHALLOW_PATH")
         if not p.exists():

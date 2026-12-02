@@ -372,3 +372,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: a read-only code-explorer run first listed every approval site, scope layer and the 16 name collisions; both implementation briefs then named files, lines and decisions, and both agents finished without scope creep.
 - **Why it worked**: the briefs carried decided design, not open questions. Layer: author.
 - Rule next time: map first with a read-only agent, then write briefs that separate files per agent.
+
+## 2026-12-02 -- A weaker approval model needs its brakes named before it is built
+- **Kind**: SUCCESS
+- **Facts**: the open-mode brief listed what stays (bearer, switches, Emergency Stop, audit, control-state protection, hard denies) before the change; the implementer reported the one rule that cannot be enforced (deletion on C: through the terminal) instead of hiding it.
+- **Why it worked**: the limits were requested explicitly in the brief and in the control_status text. Layer: author.
+- Rule next time: when removing a control, write down the controls that remain and the guarantee that no longer holds, in the same commit.

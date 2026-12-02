@@ -3,7 +3,7 @@
     pythonw -m pdc_ext.tray
 
 Left-click / "Open panel" shows the panel; right-click menu has Emergency Stop and Exit. Restricting actions
-(switch OFF, Disable All, Emergency Stop, grant OFF) apply at once; permitting actions (switch ON, Enable All,
+(switch OFF, Disable All, Emergency Stop, grant OFF, open owner mode OFF) apply at once; permitting actions (switch ON, Enable All,
 clear Emergency Stop, grant ON, wider scope) ask for the owner passphrase. The panel reads the backend's
 status file (running operations) and the audit tail (recent activity) once per second.
 """
@@ -86,6 +86,9 @@ class PanelController:
 
     def set_grant(self, grant: str, on: bool) -> tuple[bool, str]:
         return self._with_pass(lambda p: self.s.set_grant(grant, on, ACTOR, p))
+
+    def set_open_mode(self, on: bool) -> tuple[bool, str]:
+        return self._with_pass(lambda p: self.s.set_open_mode(on, ACTOR, p))
 
     def set_scope(self, scope: str, values: list[str]) -> tuple[bool, str]:
         ok, msg = self._with_pass(lambda p: self.s.set_scope(scope, values, ACTOR, p))
@@ -270,6 +273,12 @@ class Panel:
             self.grant_vars[g] = v
             ttk.Checkbutton(perm, text=g, variable=v,
                             command=lambda k=g, var=v: self._act(self.ctrl.set_grant(k, var.get()))).pack(anchor="w")
+        self.open_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(perm, text="Open owner mode: no approval prompts; hard denies stay (no deletion on C:, "
+                                   "no writes to Windows system files, own control state, protected processes). "
+                                   "Emergency Stop turns it OFF.", variable=self.open_var,
+                        command=lambda: self._act(self.ctrl.set_open_mode(self.open_var.get()))
+                        ).pack(anchor="w", pady=(8, 0))
         ttk.Label(perm, text="Scopes (one per line). Widening asks for the passphrase.").pack(anchor="w", pady=(10, 0))
         self.scope_text: dict[str, Any] = {}
         for sc in SCOPE_KEYS:
@@ -338,6 +347,7 @@ class Panel:
             v.set(bool(st["modules"][k]))
         for g, v in self.grant_vars.items():
             v.set(bool(st["grants"][g]))
+        self.open_var.set(bool(st.get("open_mode")))
         status = read_status()
         self.running.delete(0, "end")
         if status.get("stale"):
