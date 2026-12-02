@@ -267,3 +267,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Root cause**: I treated the forwarder as plumbing and the backend as the only boundary, and wrote tests that confirmed my design instead of attacking it. Layer that caught it: GPT-PM review (tests, author and the two earlier gates missed it).
 - Rule next time: any component that adds a credential on the caller's behalf gets its own admission rules (Host, Origin, duplicates) before the credential is attached, an HTTP client that carries a credential gets `trust_env=False`, and the plan for it is read against the process supervisor that will own it. Write the abuse tests (rebinding, stalled upload, disconnect, failure after headers) in the same commit as the feature.
 
+
+## 2026-12-02 -- Independent read-only review found no blocker in the fixed forwarder
+- **Kind**: SUCCESS
+- **Facts**: after the five GPT-PM findings were fixed together with abuse tests (rebinding, env proxy, stalled upload, disconnect, failure after headers), silent-failure-hunter found 0 BLOCKER/MAJOR and 6 MINOR items; the old code failed 51 of the new tests, so the tests can fail.
+- **Why it worked**: the regression tests were written against the finding text and run against the old code first. Layer that caught the minors: sprint reviewer.
+- Rule next time: run the new abuse tests against the previous commit to prove they fail before trusting them.

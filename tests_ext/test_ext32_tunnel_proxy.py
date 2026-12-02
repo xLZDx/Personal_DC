@@ -1190,6 +1190,18 @@ def test_migration_doc_keeps_the_supervisor_procedure():
         assert needle in doc, needle
 
 
+def test_migration_doc_orders_backup_before_cutover_and_backend_before_proxy():
+    from pathlib import Path
+    doc = (Path(__file__).resolve().parents[1] / "docs" / "v2_2_ext" / "05_MIGRATION_AND_ROLLBACK.md").read_text(
+        encoding="utf-8")
+    b = doc.index("Option B")
+    sec = doc[b:]
+    assert sec.index("Start the backend first") < sec.index("then the proxy")
+    assert sec.index("copy `personal-dc.yaml` to `personal-dc.yaml.bak-before-ext`") < sec.index("Rollback B:")
+    assert "Never use wildcards" in sec
+    assert "stop only the tunnel-client" in sec
+
+
 # ------------------------------------------------------------------ 13. real FastMCP backend behind the forwarder
 def test_real_fastmcp_backend_through_forwarder_in_tmp_state():
     """pdc_ext.server.create_app (real BearerGuard + real FastMCP streamable app, real lifespan) on an ephemeral
