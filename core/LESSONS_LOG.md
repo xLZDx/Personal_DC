@@ -384,3 +384,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the extension added its own protected-prefix check, but dc_v2's check raised first and the gate wrapper turned it into a generic `CLASSIFY_FAILED:PolicyError`; only the tester's code-level assertion noticed.
 - **Root cause**: the author tested the refusal, not the code carried to the client. Layer that caught it: functional-test-reviewer.
 - Rule next time: every refusal gets a test on the exact error code in the tool envelope, for every layer that can raise first.
+
+## 2026-12-02 -- Proxy error reporting should check the status before parsing the body
+- **Kind**: SHORTCOMING
+- **Facts**: the bridge decoded JSON before looking at the HTTP status, so HTML error pages from an upstream layer lost their status code.
+- **Root cause**: the implementer handled the happy path and JSON error bodies only. Layer that caught it: functional-test-reviewer with a fake upstream.
+- Rule next time: in any client wrapper decide on the status first, then parse; test with a non-JSON error body.

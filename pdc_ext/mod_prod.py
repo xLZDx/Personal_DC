@@ -81,6 +81,8 @@ def _post(client: httpx.Client, url: str, body: dict[str, Any], timeout: httpx.T
         ctype = resp.headers.get("content-type", "")
     if status == 202 or not raw:
         return status, None
+    if status != 200:  # the status code decides first; a non-JSON error body must not mask it
+        return status, None
     text = raw.decode("utf-8")
     if "text/event-stream" in ctype:  # tolerate SSE framing: first data event carrying a JSON-RPC response
         for line in text.splitlines():

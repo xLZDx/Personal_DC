@@ -420,3 +420,6 @@ Durable decisions and evidence only. Newest entries at the bottom. Full per-comm
 
 ## 2026-12-02 -- S4 tests for open mode: one defect fixed (stable refusal code), tests added
 * **Evidence:** functional-test-reviewer on 6993a8e: new tests_ext/test_ext40_open_mode.py; defect: writes under C:\Windows, Program Files, Program Files (x86) and ProgramData were refused (nothing written) but with the generic code `CLASSIFY_FAILED:PolicyError` instead of `PROTECTED_WINDOWS_LOCATION`. Fixed in `pdc_ext/gate.py` (classify wrapper maps exactly that PolicyError message to the stable code; no production file touched). Re-run of the tests is the next step.
+
+## 2026-12-02 -- S4 tests for the bridge: one defect fixed (HTTP status lost), tests added
+* **Evidence:** functional-test-reviewer on 6993a8e: new tests_ext/test_ext41_prod_bridge.py, 149 tests, 143 passed, 6 failed on one defect: a non-200 reply with a non-JSON body returned `INVALID_RESPONSE` instead of `HTTP_<n>`. Fixed in `pdc_ext/mod_prod.py` (status checked before decoding). The existing `test_ext24_module_matrix.py` needs `mod_prod` in its module list; the owner approved that one-line change in chat.
