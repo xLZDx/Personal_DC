@@ -635,7 +635,7 @@ def test_c4_down_never_raises_and_extension_tools_keep_working(owner_store, monk
 def test_c4_unexpected_internal_failure_becomes_bridge_failed_without_traceback(owner_store, fake, monkeypatch):
     def boom(*a, **k):
         raise RuntimeError("secret-internal password=hunter2")
-    monkeypatch.setattr(mod_prod.httpx, "Client", boom)
+    monkeypatch.setattr(mod_prod.httpx, "AsyncClient", boom)
     res = mod_prod.health()
     _assert_down(res, "BRIDGE_FAILED")
     assert "hunter2" not in json.dumps(res)
@@ -890,13 +890,13 @@ def test_c7_proxy_environment_is_ignored(owner_store, fake, monkeypatch):
 
 def test_c7_client_is_built_with_trust_env_false_and_no_redirects(owner_store, fake, monkeypatch):
     seen: dict[str, Any] = {}
-    real = mod_prod.httpx.Client
+    real = mod_prod.httpx.AsyncClient
 
     def spy(*a, **k):
         seen.update(k)
         return real(*a, **k)
 
-    monkeypatch.setattr(mod_prod.httpx, "Client", spy)
+    monkeypatch.setattr(mod_prod.httpx, "AsyncClient", spy)
     assert mod_prod.health()["ok"] is True
     assert seen.get("trust_env") is False and seen.get("follow_redirects") is False
 

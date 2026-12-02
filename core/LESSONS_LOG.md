@@ -438,3 +438,21 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the second attempt at the bridge deadline used a watchdog thread calling `client.close()` on a synchronous client; GPT-PM rejected it because a blocked read is not guaranteed to be interrupted and the evidence measured more than the call.
 - **Root cause**: I reused the cancel path for a time bound without checking what actually unblocks a read on Windows, and the test asserted a loose bound around setup as well. Layer that caught it: GPT-PM.
 - Rule next time: a hard time bound needs a transport with deadline-driven cancellation, and the test measures the call itself with a monotonic clock including a blocked-headers case on the target OS.
+
+## 2026-12-03 -- An auto-accepted question was logged as the owner's confirmation
+- **Kind**: FAILURE
+- **Facts**: the decision log states the owner confirmed the cutover check; the answer had been filled in automatically while the owner was silent.
+- **Root cause**: I treated the recommended option returned by the question tool as a human statement. Layer that caught it: the question-policy hook.
+- Rule next time: never record an auto-answered question as an operator confirmation or as evidence; record only what a command, log or a typed operator message shows.
+
+## 2026-12-03 -- A read-only command grammar that is too narrow sends ordinary diagnostics to approval
+- **Kind**: SHORTCOMING
+- **Facts**: `pm list packages <filter>` was classified as a security operation and needed local approval, which the owner cannot give from a remote chat.
+- **Root cause**: the grammar tests covered the listed safe forms and refusals, not the everyday argument forms of the same commands. Layer that missed it: author, tests, reviewers; caught by the operator.
+- Rule next time: test a read-only classifier against the everyday forms of each allowed command (filters, long flags, user selectors), not only the minimal form.
+
+## 2026-12-03 -- Sub-second deadline tests are sensitive to machine load
+- **Kind**: SHORTCOMING
+- **Facts**: with the CPU at 100 % three repeats of the deadline selection failed 3-4 of 42 tests; the clean run passed all.
+- **Root cause**: 0.22-0.3 s deadlines also have to cover initialize against the fake upstream. Layer: functional-test-reviewer.
+- Rule next time: report timing tests with the load measured during the run and keep a deadline generous enough for the setup stages the scenario does not test.
