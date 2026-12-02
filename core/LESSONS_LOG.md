@@ -378,3 +378,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the open-mode brief listed what stays (bearer, switches, Emergency Stop, audit, control-state protection, hard denies) before the change; the implementer reported the one rule that cannot be enforced (deletion on C: through the terminal) instead of hiding it.
 - **Why it worked**: the limits were requested explicitly in the brief and in the control_status text. Layer: author.
 - Rule next time: when removing a control, write down the controls that remain and the guarantee that no longer holds, in the same commit.
+
+## 2026-12-02 -- A second layer's error hid the stable refusal code
+- **Kind**: SHORTCOMING
+- **Facts**: the extension added its own protected-prefix check, but dc_v2's check raised first and the gate wrapper turned it into a generic `CLASSIFY_FAILED:PolicyError`; only the tester's code-level assertion noticed.
+- **Root cause**: the author tested the refusal, not the code carried to the client. Layer that caught it: functional-test-reviewer.
+- Rule next time: every refusal gets a test on the exact error code in the tool envelope, for every layer that can raise first.

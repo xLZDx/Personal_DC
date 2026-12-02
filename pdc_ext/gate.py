@@ -909,8 +909,12 @@ def gated(modules: set[str] | frozenset[str], risk: str = "routine", *, grant: s
                     try:
                         extra, eff_risk = classify(params)
                     except Exception as exc:
-                        code = str(exc) if isinstance(exc, ValueError) and str(exc) else \
-                            f"CLASSIFY_FAILED:{type(exc).__name__}"
+                        if isinstance(exc, ValueError) and str(exc):
+                            code = str(exc)
+                        elif type(exc).__name__ == "PolicyError" and str(exc) == "PROTECTED_WINDOWS_LOCATION":
+                            code = "PROTECTED_WINDOWS_LOCATION"  # dc_v2's own protected-prefix refusal, stable code
+                        else:
+                            code = f"CLASSIFY_FAILED:{type(exc).__name__}"
                         GATE._audit_safe("refuse", code, tool=tool, modules=sorted(modules), stage="classify")
                         return {"status": "REFUSED", "code": code}
                     finally:
