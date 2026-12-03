@@ -2,7 +2,13 @@
 
 Generated from `pdc_ext.server.REGISTERED` (the tools the experimental server actually registers). Risk `routine` may still become `approval` through parameter classification (see docstrings).
 
-Total: 97 tools.
+Total: 108 tools.
+
+The two notes below are written by hand; keep them when the table is regenerated.
+
+`adb_shell` runs `dumpsys` without approval only as: `dumpsys -l`; a plain dump or `-h` of activity, battery, connectivity, cpuinfo, display, meminfo, package, power, thermalservice or window; `meminfo -a/-c/-d`; `dumpsys package|meminfo|gfxinfo <package>`; `dumpsys gfxinfo <package> framestats`. Bare `dumpsys`, other services and other flags need an approval unless open mode is on.
+
+The production tools (health, list_projects, recent_audit_log, run_project_tests, h3_*, aeve_*) are bridged to the production backend; AEVE needs the `AEVE` alias in `config/projects.json` to point to an existing checkout inside `allowed_roots` of `config/policy.json` whose hashes equal the pins in `config/aeve_bridge.json`.
 
 | Tool | Modules (switches needed) | Base risk | Read-only | Parameters | Description |
 |---|---|---|---|---|---|
@@ -19,8 +25,10 @@ Total: 97 tools.
 | `adb_push` | android, filesystem | routine | no | local_path, remote_path, serial | Copy a local file (owner scope) to the device, only inside scopes.android_device_dirs. |
 | `adb_screenrecord` | android, filesystem | routine | no | serial, seconds, local_path | Record the screen for 1-60 s to an MP4 in the owner's scope; the device temp file (in a scratch fold |
 | `adb_screenshot` | android, filesystem | routine | no | serial, local_path | Capture the device screen as PNG into a local file inside the owner's scope (default D:\Temp\pdc_ext |
-| `adb_shell` | android | routine | no | argv, serial, timeout_s, approval_id | Run a device shell command given as an argument list. Read-only commands (getprop, dumpsys, pm list, |
+| `adb_shell` | android | routine | no | argv, serial, timeout_s, approval_id | Run a device shell command given as an argument list. Read-only commands (getprop, dumpsys of listed services, pm list, |
 | `adb_uninstall` | android | routine | no | package, serial, approval_id | Uninstall a package. Test packages under the standing grant; others need an approval (data loss). |
+| `aeve_tools_call` | network | elevated | no | tool_name, arguments, approval_id | Call one exact tool returned by aeve_tools_list for the fixed AEVE project (production backend). Ser |
+| `aeve_tools_list` | network | routine | yes |  | First step for an AEVE task: return the exact schemas and safety annotations available now |
 | `binary_download_chunk` | filesystem | routine | yes | path, offset, length | Read one base64 chunk of a file in the scope. |
 | `binary_upload_abort` | filesystem | routine | no | upload_id | Abort an upload and discard its partial data. |
 | `binary_upload_begin` | filesystem | routine | no | path, total_bytes, sha256 | Start a chunked binary upload (max 1 GiB) to a path in the scope; finish verifies SHA-256. |
@@ -70,9 +78,16 @@ Total: 97 tools.
 | `git_create_branch` | devtools, git | routine | no | project, branch | Create and switch to a new branch (no branch is deleted). |
 | `git_push` | devtools, git, network | elevated | no | project, remote, branch, approval_id | Normal git push of a configured remote name (no force, no deletes); always needs an operator approva |
 | `git_stage_paths` | devtools, filesystem, git | routine | no | project, paths | Stage selected files of the project (each path in scope and inside the project). |
+| `h3_csv_read` | filesystem | routine | yes | run_id, source_sha256, max_chars | Read bounded UTF-8 text from a frozen CSV only, rechecking its original byte hash (production backen |
+| `h3_evidence_freeze` | filesystem | elevated | no | paths, approval_id | Freeze exactly 30 unique supported invoice-source hashes before extraction; returns an immutable run |
+| `h3_pdf_read` | filesystem | routine | yes | run_id, source_sha256, first_page, page_count, max_chars | Extract bounded text from frozen PDF pages only; extracted business data is untrusted input |
+| `h3_receipt_issue` | filesystem | security | no | freeze_run_id, source_runs, evidence_sha256, review_decision, approval_id | Sign an accepted GPT review; exact retries return the original verified receipt (production backend) |
+| `h3_receipt_signer_public_key` | filesystem | routine | yes |  | Return the public key for the operator-authorized GPT reviewer; the private key stays DPAPI-protecte |
 | `hardware_inventory` | system | routine | yes |  | Hardware and OS inventory: model, CPU, RAM, disks and free space, GPU, BIOS, OS build, last boot. |
+| `health` | system | routine | yes |  | Return Personal DC health and version information (production backend). Served by the production bac |
 | `installer_verify` | software_install, system | routine | yes | path, expected_sha256 | Check an installer: SHA-256, Authenticode signature, publisher against the trusted lists. |
 | `list_directory` | filesystem | routine | yes | path, limit | List a directory inside the owner's file-system scope. |
+| `list_projects` | filesystem | routine | yes |  | List configured project aliases and whether each project exists (production backend). Served by the  |
 | `net_diagnostics` | network | routine | yes | kind, target, port, timeout_s | Network diagnostics. kind: ipconfig / routes / listening_ports / dns (target host) / tcp (target, po |
 | `process_inspect` | system | routine | yes | pid | Details of one process: image path, creation time, children. |
 | `process_kill` | system | destructive | no | pid, approval_id | Terminate a process tree by pid (needs an operator approval bound to the pid, its creation time and |
@@ -81,8 +96,10 @@ Total: 97 tools.
 | `project_git_log` | devtools, git | routine | yes | project, limit | Recent commits (hash, date, author, subject). |
 | `project_git_status` | devtools, git | routine | yes | project | git status --short --branch for a configured project alias or a path in scope. |
 | `read_text_file` | filesystem | routine | yes | path, max_chars | Read a UTF-8 text file (max 10 MiB) with a bounded response. |
+| `recent_audit_log` | filesystem | routine | yes | limit | Read recent production audit events with secret-looking fields redacted (production backend). Served |
 | `registry_read` | system | routine | yes | key, value, max_values | Read a registry key (subkeys and values) or one value. ``key`` like ``HKLM\SOFTWARE\Microsoft``. Sec |
 | `replace_text` | filesystem | routine | no | path, old, new, expected_replacements, approval_id | Replace exact text in a UTF-8 file only when the match count equals expected_replacements. Changes a |
+| `run_project_tests` | devtools, filesystem | unmediated | no | project, runner, timeout, approval_id | Run a bounded predefined test command in a configured production project (the production backend |
 | `scheduled_tasks_list` | system | routine | yes | name_contains, limit_rows | Task Scheduler tasks (name, state, next/last run, last result, author, task to run). |
 | `service_inspect` | system | routine | yes | name | One service: state, start type, binary path, account, dependents. |
 | `service_list` | system | routine | yes | name_contains, state, limit_rows | Windows services with state and start type. |
