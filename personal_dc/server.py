@@ -884,7 +884,8 @@ def ssh_download(host: str, remote_path: str, local_path: str, overwrite: bool =
         name = check_remote_path(remote_path).rsplit("/", 1)[-1]
         if name in ("", ".", "~"):
             raise ValueError("Invalid remote path.")
-        local = policy.resolve_path(local / name, write=True)
+        # Join onto the requested spelling, so a junctioned folder name still reaches the name-based refusals.
+        local = policy.resolve_path(Path(local_path) / name, write=True)
         check_file_destination(local)
         if local.is_dir():
             raise ValueError("local_path must be a file path.")

@@ -534,3 +534,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the new PowerShell profile refusal compared the parent folder name after resolution, so a junction named PowerShell pointing to another folder let the write through. Found by a functional-test-reviewer probe before commit.
 - **Root cause**: the rule was written against one spelling of the path. Layer that missed it: author; caught by tests.
 - Rule next time: evaluate a name-based path refusal on both the requested and the resolved path, and test it through a junction in each direction.
+
+## 2026-12-04 -- A new read refusal was added without the matching write refusal
+- **Kind**: SHORTCOMING
+- **Facts**: `%APPDATA%\tunnel-client` became unreadable in round two but stayed writable, although the tunnel reads its target from there at every start. Found by security-reviewer before the push.
+- **Root cause**: the read and write lists are separate and only one was updated. Layer that missed it: author, tests; caught by security-reviewer.
+- Rule next time: when a location is added to a read refusal list, decide its write refusal in the same change and test both.

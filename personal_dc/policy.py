@@ -256,7 +256,7 @@ class Policy:
             return True
         startup = Path("Microsoft") / "Windows" / "Start Menu" / "Programs" / "Startup"
         program_data = Path(os.environ.get("ProgramData") or "C:/ProgramData")
-        targets = [home / ".codex", home / ".gemini", roaming / "Claude", home / ".gitconfig",
+        targets = [home / ".codex", home / ".gemini", roaming / "Claude", roaming / "tunnel-client", home / ".gitconfig",
                    home / ".config" / "git", roaming / startup,
                    home / "AppData" / "Roaming" / startup, program_data / startup,
                    *_env_paths("CODEX_HOME", "GIT_CONFIG_GLOBAL")]

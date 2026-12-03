@@ -564,3 +564,7 @@ Durable decisions and evidence only. Newest entries at the bottom. Full per-comm
 ## 2026-12-03 -- S9: junction bypass of the PowerShell profile refusal found by the tester and closed
 * **Evidence:** functional-test-reviewer on the uncommitted round-two fixes: groups acceptance 468 passed 11 skipped, policy/H3/AEVE/ssh 135, extension 327, transfer and gate 122, 0 failed. A probe wrote `work\PowerShell\profile.ps1` through a junction because the rule saw only the resolved folder name.
 * **Decision:** apply the name rule to the requested path as well as the resolved one, and refuse a profile written into the resolved target of the default `Documents` PowerShell folders. A redirected, junctioned folder elsewhere, written through its target path, stays uncovered.
+
+## 2026-12-04 -- S9 review round 3 on 6fe226b: two minor findings fixed
+* **Evidence:** functional-test-reviewer on the clean commit: 1067 passed, 11 skipped (8.3 names 10, long paths 1), 0 failed. code-reviewer: no findings. security-reviewer: no BLOCKER or MAJOR, 2 MINOR (static reading): ssh_download into a directory dropped the requested folder spelling; `%APPDATA%\tunnel-client` was read-refused but writable.
+* **Decision:** fix both. A redirected, junctioned PowerShell folder outside the default Documents folders, written through its target path, remains accepted and is listed in BL-13.

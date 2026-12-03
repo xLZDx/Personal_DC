@@ -1685,3 +1685,124 @@ def test_ordinary_files_in_the_target_of_a_default_folder_junction_stay_writable
     beside = work / "dotfiles-old" / "profile.ps1"         # a sibling of the target is not the target
     server.write_text_file(str(beside), "ok")
     assert beside.read_text(encoding="utf-8") == "ok"
+
+
+# =========================================================================== S9 review round 3
+
+# --------------------------------------------------------------------------- 1: scp into a junctioned PowerShell folder
+
+def _recorded_scp(monkeypatch) -> list:
+    started = []
+    monkeypatch.setattr(server, "run_scp", lambda *a, **k: started.append((a, k)) or {"ok": True})
+    return started
+
+
+@pytest.mark.parametrize("remote", ["r/profile.ps1", "r/Microsoft.PowerShell_profile.ps1", "/srv/x/PROFILE.PS1"])
+@pytest.mark.parametrize("folder", ["PowerShell", "WindowsPowerShell", "pOwErShElL"])
+def test_ssh_download_into_a_junction_named_powershell_refuses_a_profile_name(
+        fake_user, work, make_junction, monkeypatch, folder, remote):
+    started = _recorded_scp(monkeypatch)
+    real = work / "dotfiles"
+    real.mkdir()
+    make_junction(work / folder, real)                      # outside the default Documents folders
+    link = str(work / folder)
+    for spelled in (link, link + "\\", link.replace("\\", "/")):
+        with pytest.raises(PolicyError, match="AGENT_OR_STARTUP_LOCATION_PROTECTED"):
+            server.ssh_download("any", remote, spelled, overwrite=True)
+    assert started == []
+    assert list(real.iterdir()) == []
+
+
+def test_ssh_download_into_a_junction_named_powershell_keeps_an_existing_profile(
+        fake_user, work, make_junction, monkeypatch):
+    started = _recorded_scp(monkeypatch)
+    real = work / "dotfiles"
+    real.mkdir()
+    keep = real / "profile.ps1"
+    keep.write_text("original", encoding="utf-8")
+    make_junction(work / "PowerShell", real)
+    with pytest.raises(PolicyError, match="AGENT_OR_STARTUP_LOCATION_PROTECTED"):
+        server.ssh_download("any", "r/profile.ps1", str(work / "PowerShell"), overwrite=True)
+    assert started == []
+    assert keep.read_text(encoding="utf-8") == "original"
+
+
+@pytest.mark.parametrize("folder,junction,name", [
+    ("downloads", False, "data.txt"),                       # ordinary folder, ordinary name
+    ("downloads", False, "profile.ps1"),                    # a profile name outside any PowerShell folder
+    ("alias", True, "profile.ps1"),                         # a junction that is not named PowerShell
+    ("PowerShell", True, "script.ps1"),                     # PowerShell junction, not a profile name
+])
+def test_ssh_download_into_an_ordinary_directory_passes_the_policy(
+        fake_user, work, make_junction, monkeypatch, folder, junction, name):
+    started = _recorded_scp(monkeypatch)
+    real = work / ("target" if junction else folder)
+    real.mkdir()
+    if junction:
+        make_junction(work / folder, real)
+    server.ssh_download("any", "r/" + name, str(work / folder), overwrite=True)
+    assert len(started) == 1
+    args = started[0][0]
+    assert os.path.samefile(Path(args[1]).parent, real)     # run_scp(host, local, remote, ...)
+    assert Path(args[1]).name == name
+    assert args[2] == "r/" + name
+    assert started[0][1]["upload"] is False
+
+
+# --------------------------------------------------------------------------- 2: tunnel-client settings writes
+
+@pytest.mark.parametrize("alias", ["direct", "upper", "junction"])
+def test_v1_and_v2_writes_refuse_tunnel_client_settings(fake_user, work, make_junction, monkeypatch, alias):
+    started = _recorded_scp(monkeypatch)
+    real = fake_user.roaming / "tunnel-client"
+    (real / "inner").mkdir(parents=True)
+    keep_file = real / "inner" / "keep.txt"
+    keep_file.write_text("original", encoding="utf-8")
+    base = str(real / "inner")
+    if alias == "upper":
+        base = base.upper()
+    elif alias == "junction":
+        make_junction(work / "alias", real)
+        base = str(work / "alias" / "inner")
+    keep, new = base + "\\keep.txt", base + "\\new.txt"
+    digest = hashlib.sha256(b"abc").hexdigest()
+    attempts = {
+        "v1 overwrite": lambda: server.write_text_file(keep, "forged", overwrite=True),
+        "v1 create": lambda: server.write_text_file(new, "forged"),
+        "v1 replace": lambda: server.replace_text(keep, "original", "forged"),
+        "v1 mkdir": lambda: server.create_directory(base + "\\newdir"),
+        "v1 download new": lambda: server.ssh_download("any", "r/new.txt", new),
+        "v1 download over": lambda: server.ssh_download("any", "r/keep.txt", keep, overwrite=True),
+        "v1 download dir": lambda: server.ssh_download("any", "r/keep.txt", base, overwrite=True),
+        "v2 upload new": lambda: bt.binary_upload_begin(new, 3, digest),
+        "v2 upload existing": lambda: bt.binary_upload_begin(keep, 3, digest),
+        "v2 safe_path": lambda: safe_path(new, write=True),
+    }
+    for label, attempt in attempts.items():
+        with pytest.raises(PolicyError, match=WRITE_REFUSALS):
+            attempt()
+            pytest.fail(label + " was accepted")
+    assert started == []
+    assert keep_file.read_text(encoding="utf-8") == "original"
+    assert [p.name for p in (real / "inner").iterdir()] == ["keep.txt"]
+    assert [p.name for p in real.iterdir()] == ["inner"]
+
+
+def test_a_tunnel_client_folder_that_does_not_exist_yet_cannot_be_created(fake_user):
+    target = fake_user.roaming / "tunnel-client"
+    for attempt in (lambda: server.create_directory(str(target)),
+                    lambda: server.write_text_file(str(target / "a.yaml"), "forged"),
+                    lambda: bt.binary_upload_begin(str(target / "a.yaml"), 3, hashlib.sha256(b"abc").hexdigest()),
+                    lambda: safe_path(str(target / "a.yaml"), write=True)):
+        with pytest.raises(PolicyError, match=WRITE_REFUSALS):
+            attempt()
+    assert not target.exists()
+
+
+def test_v1_and_v2_writes_beside_tunnel_client_settings_stay_allowed(fake_user):
+    folder = fake_user.roaming / "tunnel-client-notes"
+    folder.mkdir()
+    server.write_text_file(str(folder / "a.txt"), "ok")
+    assert (folder / "a.txt").read_text(encoding="utf-8") == "ok"
+    assert safe_path(str(folder / "b.txt"), write=True) == (folder / "b.txt").resolve(strict=False)
+    assert bt.binary_upload_begin(str(folder / "c.bin"), 3, hashlib.sha256(b"abc").hexdigest())
