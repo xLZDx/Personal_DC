@@ -66,6 +66,8 @@ REGISTERED: dict[str, dict[str, Any]] = {}
 
 
 def _register(fn: Callable[..., Any], annotations: ToolAnnotations) -> None:
+    if fn.__name__ in REGISTERED:  # a bridged or new tool must never shadow an existing one
+        raise RuntimeError(f"TOOL_NAME_COLLISION:{fn.__name__}")
     @functools.wraps(fn)
     async def threaded(*args: Any, **kwargs: Any) -> Any:
         return await asyncio.to_thread(fn, *args, **kwargs)
@@ -92,7 +94,8 @@ def control_status() -> dict[str, Any]:
                       "(python, node, pwsh, cmd, wscript...) or of any executable outside the catalog",
                       "terminal_session_*", "wsl_exec",
                       "desktop_mouse/desktop_keyboard into an app outside scopes.desktop_input_apps"],
-            "rule": "each call needs an operator approval and is refused while any module is OFF",
+            "rule": "outside open owner mode each call needs an operator approval; every call is refused while "
+                    "any module is OFF (in open owner mode there are no approvals, see the open_mode note)",
             "notes": ["desktop input (desktop_mouse, desktop_keyboard) is routine only into apps whose process "
                       "the owner listed in scopes.desktop_input_apps (default empty); input into any other "
                       "window is unmediated: one operator approval per call, bound to the foreground window "
@@ -102,10 +105,23 @@ def control_status() -> dict[str, Any]:
                       "shell/terminal windows, the Run dialog, Explorer/desktop/taskbar, Start, Search, Task "
                       "Manager, the tray panel and UAC/credential windows",
                       "what a listed GUI application does with routine input is not mediated by the Module "
-                      "Control Center"],
+                      "Control Center",
+                      "control.open_mode=true (owner-set, Emergency Stop clears it and refuses turning it on "
+                      "again while set): there are NO approvals for any risk class, including security tools "
+                      "such as h3_receipt_issue (it signs with the owner's key), aeve_tools_call and "
+                      "run_project_tests. The hard denies (DELETE_ON_C_DENIED, Windows system write prefixes, "
+                      "control state and secrets, protected pids) are enforced only by the dedicated "
+                      "file/process tools, NOT for PowerShell/cmd/interpreters, wsl, desktop input, flutter, "
+                      "git or the bridged production tools: terminal commands run as the owner's Windows user "
+                      "and can read or change anything that user can, including the extension's own state. "
+                      "replace_text on drive C: is refused in open mode",
+                      "rollback: an older extension version keeps open_mode in the sealed state, so run "
+                      "`python -m pdc_ext.owner open-mode off` BEFORE a rollback"],
         },
         "not_haltable": ["remote ssh commands already sent", "containers left running by docker_compose_up",
-                         "work inside WSL after the wsl.exe client is killed"],
+                         "work inside WSL after the wsl.exe client is killed",
+                         "bridged production tool calls already sent keep running on the production side "
+                         "after Emergency Stop"],
         "trust_boundary": "control state is tamper-evident (HMAC, fail closed), not an OS boundary, while the "
                           "backend runs as the owner's Windows user; the production profile on 18765 is a "
                           "separate, more permissive endpoint not governed by these switches "
@@ -118,7 +134,7 @@ def _load_modules() -> None:
     groups: list[tuple[list[Callable[..., Any]], dict[str, ToolAnnotations]]] = [
         (mod_terminal.TOOLS, {}), (mod_android.TOOLS, {}),
     ]
-    for name in ("mod_fs", "mod_desktop", "mod_system", "mod_dev", "mod_net"):
+    for name in ("mod_fs", "mod_desktop", "mod_system", "mod_dev", "mod_net", "mod_prod"):
         try:
             mod = __import__(f"pdc_ext.{name}", fromlist=["TOOLS"])
         except ModuleNotFoundError as exc:

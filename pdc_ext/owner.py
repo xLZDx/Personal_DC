@@ -6,6 +6,7 @@
     python -m pdc_ext.owner all on|off
     python -m pdc_ext.owner estop | clear-estop
     python -m pdc_ext.owner grant <name> on|off
+    python -m pdc_ext.owner open-mode on|off     # open owner mode: no approvals except hard denies
     python -m pdc_ext.owner scope <name> <value> [<value> ...]
     python -m pdc_ext.owner recover | reset
     python -m pdc_ext.owner audit-rotate         # AUDIT_CHAIN_CORRUPT: keep the broken log, start a new chain
@@ -83,6 +84,8 @@ def main(argv: list[str] | None = None) -> int:
             out = s.clear_emergency(ACTOR, _ask())
         elif cmd == "grant" and len(args) == 3:
             out = _apply(lambda p: s.set_grant(args[1], args[2] == "on", ACTOR, p), True)
+        elif cmd == "open-mode" and len(args) == 2 and args[1] in ("on", "off"):
+            out = _apply(lambda p: s.set_open_mode(args[1] == "on", ACTOR, p), True)
         elif cmd == "scope" and len(args) >= 3:
             out = _apply(lambda p: s.set_scope(args[1], args[2:], ACTOR, p), True)
             if args[1] == "trusted_projects" and isinstance(out, dict):

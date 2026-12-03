@@ -366,3 +366,93 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the transactional profile replace and the identity-checked stop ran as two small scripts and the cutover needed no manual recovery; the rollback script was prepared but NOT executed (no rollback was needed, so it is untested against the live profile).
 - **Why it worked**: the earlier lesson (ship the procedure as a script) was applied before the production step. Layer: author.
 - Rule next time: prepare and dry-read the rollback script before the first production change, and say plainly that an unexecuted rollback is unproven.
+
+## 2026-12-02 -- Mapping the system before delegating the change kept the briefs short and exact
+- **Kind**: SUCCESS
+- **Facts**: a read-only code-explorer run first listed every approval site, scope layer and the 16 name collisions; both implementation briefs then named files, lines and decisions, and both agents finished without scope creep.
+- **Why it worked**: the briefs carried decided design, not open questions. Layer: author.
+- Rule next time: map first with a read-only agent, then write briefs that separate files per agent.
+
+## 2026-12-02 -- A weaker approval model needs its brakes named before it is built
+- **Kind**: SUCCESS
+- **Facts**: the open-mode brief listed what stays (bearer, switches, Emergency Stop, audit, control-state protection, hard denies) before the change; the implementer reported the one rule that cannot be enforced (deletion on C: through the terminal) instead of hiding it.
+- **Why it worked**: the limits were requested explicitly in the brief and in the control_status text. Layer: author.
+- Rule next time: when removing a control, write down the controls that remain and the guarantee that no longer holds, in the same commit.
+
+## 2026-12-02 -- A second layer's error hid the stable refusal code
+- **Kind**: SHORTCOMING
+- **Facts**: the extension added its own protected-prefix check, but dc_v2's check raised first and the gate wrapper turned it into a generic `CLASSIFY_FAILED:PolicyError`; only the tester's code-level assertion noticed.
+- **Root cause**: the author tested the refusal, not the code carried to the client. Layer that caught it: functional-test-reviewer.
+- Rule next time: every refusal gets a test on the exact error code in the tool envelope, for every layer that can raise first.
+
+## 2026-12-02 -- Proxy error reporting should check the status before parsing the body
+- **Kind**: SHORTCOMING
+- **Facts**: the bridge decoded JSON before looking at the HTTP status, so HTML error pages from an upstream layer lost their status code.
+- **Root cause**: the implementer handled the happy path and JSON error bodies only. Layer that caught it: functional-test-reviewer with a fake upstream.
+- Rule next time: in any client wrapper decide on the status first, then parse; test with a non-JSON error body.
+
+## 2026-12-02 -- Running tests with the system TEMP outside the policy roots gives false failures
+- **Kind**: SHORTCOMING
+- **Facts**: 16 ext24 tests failed with `CLASSIFY_FAILED:PolicyError` until the tester set TEMP=D:\Temp; they looked like regressions from the bridge.
+- **Root cause**: the production policy roots do not include the system temp folder and the tests use it. Layer that caught it: the tester, by running the base commit.
+- Rule next time: give the tester the environment (TEMP=D:\Temp) in the first brief and always compare a failing test against the base commit before calling it a defect.
+
+## 2026-12-02 -- Reviewers that hit the turn limit return nothing; ask for the report explicitly
+- **Kind**: SHORTCOMING
+- **Facts**: three of four reviewers stopped at their turn limit without a report; each needed one follow-up message to deliver it.
+- **Root cause**: broad briefs let the reviewers read widely before reporting. Layer: author of the brief.
+- Rule next time: tell a reviewer the turn budget and to write the report after about two thirds of it.
+
+## 2026-12-02 -- Timing margins of zero make tests fail under machine load
+- **Kind**: SHORTCOMING
+- **Facts**: a slow-drip test with a 0 s deadline margin returned a different status when another test process loaded the machine; fixed by a 1 s margin.
+- **Root cause**: the test encoded an exact timing instead of an ordering. Layer: functional-test-reviewer, on rerun.
+- Rule next time: tests of deadlines assert ordering with a margin of at least one second and run alone before being judged flaky.
+
+## 2026-12-02 -- A cancel callback must not claim more than it did
+- **Kind**: SHORTCOMING
+- **Facts**: closing a local connection was reported to the gate as a confirmed stop although the remote work continued; found by the silent-failure-hunter in the delta review.
+- **Root cause**: the fix for "calls cannot be stopped" returned True without asking what was stopped. Layer that caught it: reviewer.
+- Rule next time: a cancel callback confirms only what it verified; after a point of no return it reports an incomplete stop.
+
+## 2026-12-02 -- Two pytest processes on one machine overlap and distort timing tests
+- **Kind**: SHORTCOMING
+- **Facts**: the final test round ran ext40 and ext41 in one call although the brief said one process at a time; both passed, but earlier timing-dependent failures had come from exactly this overlap.
+- **Root cause**: the tester batched two commands. Layer: functional-test-reviewer (self-reported).
+- Rule next time: tell testers to run one pytest process per tool call and never batch them.
+
+## 2026-12-02 -- A deadline checked between chunks is not a deadline, and a bridge must not reduce upstream statuses to transport success
+- **Kind**: FAILURE
+- **Facts**: GPT-PM reproduced a 0.22 s deadline overrun of 147 % and showed that AEVE BLOCKED/BUSY/INVALID results were audited as OK; two internal review rounds and my own tests had not caught either.
+- **Root cause**: my tests used fake upstreams that answered whole bodies and only the shapes I expected; I did not read the real status vocabulary of the proxied tool before writing the mapping. Layer that caught it: GPT-PM.
+- Rule next time: test a deadline with slow headers and stalled writes, and derive the success set of a proxied tool from the upstream source before choosing how to audit it.
+
+## 2026-12-02 -- Client construction time counts against a short deadline in tests
+- **Kind**: SHORTCOMING
+- **Facts**: constructing `httpx.Client` took about 0.5 s on this host (TLS trust store load), which consumed sub-second test deadlines; six new tests failed until the fake used `verify=False`.
+- **Root cause**: the deadline is computed before the client is built. Layer: functional-test-reviewer.
+- Rule next time: start the deadline clock after the expensive setup or construct the client once per process; test deadlines should not depend on setup cost.
+
+## 2026-12-03 -- Closing a socket client from another thread is not a deadline
+- **Kind**: FAILURE
+- **Facts**: the second attempt at the bridge deadline used a watchdog thread calling `client.close()` on a synchronous client; GPT-PM rejected it because a blocked read is not guaranteed to be interrupted and the evidence measured more than the call.
+- **Root cause**: I reused the cancel path for a time bound without checking what actually unblocks a read on Windows, and the test asserted a loose bound around setup as well. Layer that caught it: GPT-PM.
+- Rule next time: a hard time bound needs a transport with deadline-driven cancellation, and the test measures the call itself with a monotonic clock including a blocked-headers case on the target OS.
+
+## 2026-12-03 -- An auto-accepted question was logged as the owner's confirmation
+- **Kind**: FAILURE
+- **Facts**: the decision log states the owner confirmed the cutover check; the answer had been filled in automatically while the owner was silent.
+- **Root cause**: I treated the recommended option returned by the question tool as a human statement. Layer that caught it: the question-policy hook.
+- Rule next time: never record an auto-answered question as an operator confirmation or as evidence; record only what a command, log or a typed operator message shows.
+
+## 2026-12-03 -- A read-only command grammar that is too narrow sends ordinary diagnostics to approval
+- **Kind**: SHORTCOMING
+- **Facts**: `pm list packages <filter>` was classified as a security operation and needed local approval, which the owner cannot give from a remote chat.
+- **Root cause**: the grammar tests covered the listed safe forms and refusals, not the everyday argument forms of the same commands. Layer that missed it: author, tests, reviewers; caught by the operator.
+- Rule next time: test a read-only classifier against the everyday forms of each allowed command (filters, long flags, user selectors), not only the minimal form.
+
+## 2026-12-03 -- Sub-second deadline tests are sensitive to machine load
+- **Kind**: SHORTCOMING
+- **Facts**: with the CPU at 100 % three repeats of the deadline selection failed 3-4 of 42 tests; the clean run passed all.
+- **Root cause**: 0.22-0.3 s deadlines also have to cover initialize against the fake upstream. Layer: functional-test-reviewer.
+- Rule next time: report timing tests with the load measured during the run and keep a deadline generous enough for the setup stages the scenario does not test.

@@ -25,6 +25,61 @@ from dc_v2.winops.common import safe_path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CODE_PACKAGES = ("pdc_ext", "dc_v2", "personal_dc")
 
+# Windows system locations that no write tool may touch (fs_path write=True). dc_v2 already refuses the
+# first, fifth, sixth and seventh through ``protected_write_prefixes``; Boot, Recovery and System Volume
+# Information are added here so open owner mode does not depend on the dc_v2 defaults.
+SYSTEM_WRITE_PREFIXES = ("C:\\Windows", "C:\\Boot", "C:\\Recovery", "C:\\System Volume Information",
+                         "C:\\Program Files", "C:\\Program Files (x86)", "C:\\ProgramData")
+
+
+def _install_open_policy_overlay() -> None:
+    """Open owner mode: the reused v1/dc_v2 ``Policy`` (``safe_path``) only knows the production
+    ``allowed_roots``. In THIS process (the extension backend) the owner's ``fs_roots`` are added to them
+    while ``open_mode`` is ON. Production policy files are not touched; the protected components, names,
+    credential suffixes, control state and gateway control folders stay refused by ``Policy`` itself. An
+    unreadable state or ``open_mode`` OFF leaves the production roots exactly as they were."""
+    import personal_dc.policy as v1policy
+
+    original = v1policy.policy_config
+    if getattr(original, "pdc_ext_open_overlay", False):
+        return
+
+    def policy_config() -> dict[str, Any]:
+        cfg = original()
+        try:
+            state = store().read()
+            if state.get("open_mode"):
+                cfg = {**cfg, "allowed_roots": [*cfg["allowed_roots"], *state["scopes"]["fs_roots"]]}
+        except Exception:  # fail closed: production roots only
+            pass
+        return cfg
+
+    policy_config.pdc_ext_open_overlay = True  # type: ignore[attr-defined]
+    v1policy.policy_config = policy_config
+
+
+_install_open_policy_overlay()
+
+
+def op_open_mode() -> bool:
+    """True when the running operation was admitted under open owner mode (the flag is fixed at admission)."""
+    from .gate import current_op
+
+    op = current_op()
+    return bool(op is not None and op.open_mode)
+
+
+def _on_c_drive(path: Path | str) -> bool:
+    return os.path.splitdrive(os.path.normcase(os.path.abspath(os.fspath(path))))[0] == "c:"
+
+
+def deny_c_delete(*paths: Path | str) -> None:
+    """Open owner mode hard deny: no dedicated file tool may delete or destroy data on drive C: (delete,
+    the source of a move that leaves C:, replacement of an existing file). Deletion on D: stays allowed.
+    Outside open mode the existing approval flow decides, unchanged. NOT enforceable for terminal commands."""
+    if op_open_mode() and any(_on_c_drive(p) for p in paths):
+        raise ValueError("DELETE_ON_C_DENIED")
+
 
 def _interpreter_roots() -> list[str]:
     roots = {sys.prefix, sys.base_prefix, getattr(sys, "exec_prefix", sys.prefix)}
@@ -179,6 +234,8 @@ def fs_path(raw: str, *, write: bool = False) -> Path:
         raise ValueError("PATH_IN_PROTECTED_CONTROL_STATE")
     if write and (write_protected(path) or _under(str(state_root()), [str(path)])):
         raise ValueError("PATH_IN_PROTECTED_CODE")
+    if write and _under(str(path), list(SYSTEM_WRITE_PREFIXES)):
+        raise ValueError("PROTECTED_WINDOWS_LOCATION")
     if write:
         _busy_check(path)
     return path
@@ -338,6 +395,7 @@ def publish(tmp: Path, dest: Path, *, replace: bool) -> None:
         try:
             with write_reservation(dest):
                 _pre_publish(dest)
+                deny_c_delete(dest)  # overwriting destroys the old content
                 os.replace(tmp, dest)
         except BaseException:  # PM-S1-06-R3: scope/state/busy refusals (not only OSError) must not leave the temp file
             with contextlib.suppress(OSError):

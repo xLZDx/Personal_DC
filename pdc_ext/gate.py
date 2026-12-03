@@ -128,6 +128,7 @@ class Op:
     grant: str | None = None   # standing grant the admission relied on (None: no grant needed)
     approved: bool = False     # admitted with a one-time operator approval (the grant was not relied on)
     scopes_digest: str | None = None  # PM-S1-06-R3: digest of the owner scopes the op was admitted under
+    open_mode: bool = False    # admitted under open owner mode (no approval); fixed at admission
     cancel_state: str = CANCEL_NONE
     cancel_attempts: int = 0
     fail_error: str | None = None  # done_check failure waiting for a confirmed cancel before finishing
@@ -239,7 +240,8 @@ def _result_status(result: Any) -> str:
         if isinstance(code, int) and not isinstance(code, bool) and code != 0:
             return "FAILED"
         st = result.get("status")
-        if isinstance(st, str) and st.upper() in ("FAILED", "TIMEOUT", "REFUSED", "ERROR", "UNKNOWN"):
+        if isinstance(st, str) and st.upper() in ("FAILED", "TIMEOUT", "REFUSED", "ERROR", "UNKNOWN", "UPSTREAM_DOWN",
+                                            "UPSTREAM_ERROR", "UPSTREAM_BUSY", "UPSTREAM_OUTCOME_UNKNOWN"):
             return st.upper()
     return "OK"
 
@@ -367,6 +369,8 @@ class Gate:
             if s["epoch"] != epoch or (strict and s["seq"] != seq):
                 return self._refusal("ADMISSION_STALE", admitted_generation=[seq, epoch],
                                      current_generation=[s["seq"], s["epoch"]])
+        if op.open_mode and not s["open_mode"]:  # the owner (or Emergency Stop) ended open owner mode
+            return self._refusal("OPEN_MODE_OFF")
         if op.grant is not None and not op.approved and not s["grants"].get(op.grant, False):
             return self._refusal(f"GRANT_OFF:{op.grant}")
         return None
@@ -426,6 +430,7 @@ class Gate:
             if refusal is None:
                 epoch = s["epoch"]
                 grants = s["grants"]
+                open_mode = bool(s["open_mode"])
                 op.generation = (s["seq"], s["epoch"])
                 op.scopes_digest = scopes_digest(s.get("scopes"))
         if refusal is not None:
@@ -433,9 +438,14 @@ class Gate:
             self._audit_safe("refuse", refusal["code"], tool=tool, modules=sorted(mods),
                              stage=refusal.get("stage"))
             return refusal
-        needs_approval = risk in APPROVAL_RISKS or (grant is not None and not grants.get(grant, False))
+        # Open owner mode: no approval prompt for any risk or grant. Module switches, Emergency Stop and the
+        # per-tool hard denies (scope.py, mod_system.py, classify.py) are unchanged. The op relies on neither
+        # an approval nor a grant, so ``approved`` is set to keep recheck() from reporting GRANT_OFF.
+        needs_approval = not open_mode and (risk in APPROVAL_RISKS
+                                            or (grant is not None and not grants.get(grant, False)))
         op.grant = grant
-        op.approved = needs_approval
+        op.open_mode = open_mode
+        op.approved = needs_approval or open_mode
         clean = {k: v for k, v in params.items() if k != "approval_id"}
         op.params = dict(clean)
 
@@ -463,7 +473,7 @@ class Gate:
         try:
             audit.record("admit", "OK", tool=tool, op=op.id, modules=sorted(mods), risk=risk,
                          params=clean, approval_id=approval_id if needs_approval else None,
-                         generation=list(op.generation or ()))
+                         generation=list(op.generation or ()), open_mode=op.open_mode)
         except audit.AuditError as exc:
             self._drop(op)
             return self._refusal(str(exc))
@@ -498,10 +508,13 @@ class Gate:
             self.recent.insert(0, {**op.public(), "result": final,
                                    "ended": datetime.now(timezone.utc).isoformat(timespec="seconds")})
             del self.recent[50:]
+        if final != status:  # cancellation replaced the tool's raw status (e.g. UPSTREAM_OUTCOME_UNKNOWN)
+            details.setdefault("raw_status", status)
         if op.cancel_errors:
             details.setdefault("cancel_errors", list(op.cancel_errors))
         if op.cancel_state:
             details.setdefault("cancel_state", op.cancel_state)
+        details.setdefault("open_mode", op.open_mode)
         self._audit_safe("done", final, tool=op.tool, op=op.id, reason=op.reason, **details)
 
     def cancel(self, op: Op, reason: str) -> None:
@@ -662,7 +675,8 @@ class Gate:
         op = Op(id="job-" + uuid.uuid4().hex[:12], tool=f"{parent.tool}:{label}", modules=parent.modules,
                 risk=parent.risk, started=time.time(), cancellable=True, background=True,
                 done_check=done_check, generation=parent.generation, grant=parent.grant,
-                approved=parent.approved, scopes_digest=parent.scopes_digest)
+                approved=parent.approved, scopes_digest=parent.scopes_digest,
+                open_mode=parent.open_mode)
         op.on_cancel(cancel_cb)
         with self.lock:
             self.ops[op.id] = op
@@ -899,8 +913,12 @@ def gated(modules: set[str] | frozenset[str], risk: str = "routine", *, grant: s
                     try:
                         extra, eff_risk = classify(params)
                     except Exception as exc:
-                        code = str(exc) if isinstance(exc, ValueError) and str(exc) else \
-                            f"CLASSIFY_FAILED:{type(exc).__name__}"
+                        if isinstance(exc, ValueError) and str(exc):
+                            code = str(exc)
+                        elif type(exc).__name__ == "PolicyError" and str(exc) == "PROTECTED_WINDOWS_LOCATION":
+                            code = "PROTECTED_WINDOWS_LOCATION"  # dc_v2's own protected-prefix refusal, stable code
+                        else:
+                            code = f"CLASSIFY_FAILED:{type(exc).__name__}"
                         GATE._audit_safe("refuse", code, tool=tool, modules=sorted(modules), stage="classify")
                         return {"status": "REFUSED", "code": code}
                     finally:

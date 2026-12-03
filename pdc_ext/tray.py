@@ -3,7 +3,7 @@
     pythonw -m pdc_ext.tray
 
 Left-click / "Open panel" shows the panel; right-click menu has Emergency Stop and Exit. Restricting actions
-(switch OFF, Disable All, Emergency Stop, grant OFF) apply at once; permitting actions (switch ON, Enable All,
+(switch OFF, Disable All, Emergency Stop, grant OFF, open owner mode OFF) apply at once; permitting actions (switch ON, Enable All,
 clear Emergency Stop, grant ON, wider scope) ask for the owner passphrase. The panel reads the backend's
 status file (running operations) and the audit tail (recent activity) once per second.
 """
@@ -86,6 +86,9 @@ class PanelController:
 
     def set_grant(self, grant: str, on: bool) -> tuple[bool, str]:
         return self._with_pass(lambda p: self.s.set_grant(grant, on, ACTOR, p))
+
+    def set_open_mode(self, on: bool) -> tuple[bool, str]:
+        return self._with_pass(lambda p: self.s.set_open_mode(on, ACTOR, p))
 
     def set_scope(self, scope: str, values: list[str]) -> tuple[bool, str]:
         ok, msg = self._with_pass(lambda p: self.s.set_scope(scope, values, ACTOR, p))
@@ -264,12 +267,24 @@ class Panel:
         perm = ttk.Frame(nb, padding=8)
         nb.add(perm, text="Permissions")
         ttk.Label(perm, text="Standing grants (routine operations without a prompt). Destructive, elevated and "
-                             "unmediated actions always need an operator approval.", wraplength=900).pack(anchor="w")
+                             "unmediated actions need an operator approval unless open owner mode is on (below).", wraplength=900).pack(anchor="w")
         for g in GRANT_KEYS:
             v = tk.BooleanVar(value=False)
             self.grant_vars[g] = v
             ttk.Checkbutton(perm, text=g, variable=v,
                             command=lambda k=g, var=v: self._act(self.ctrl.set_grant(k, var.get()))).pack(anchor="w")
+        self.open_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(perm, text="Open owner mode: NO approvals for any risk class (including security tools "
+                                   "that sign with your key, aeve_tools_call, run_project_tests). Hard denies "
+                                   "(no deletion on C:, no writes to Windows system files, control state, "
+                                   "protected processes) apply ONLY to the dedicated file/process tools, NOT to "
+                                   "PowerShell/cmd/interpreters/wsl/desktop input/flutter/git/bridged production "
+                                   "tools: terminal commands run as your Windows user and can change anything "
+                                   "you can, including this extension's state. replace_text on C: is refused. "
+                                   "Emergency Stop turns it OFF. Before rolling back to an older version run: "
+                                   "python -m pdc_ext.owner open-mode off", variable=self.open_var,
+                        command=lambda: self._act(self.ctrl.set_open_mode(self.open_var.get()))
+                        ).pack(anchor="w", pady=(8, 0))
         ttk.Label(perm, text="Scopes (one per line). Widening asks for the passphrase.").pack(anchor="w", pady=(10, 0))
         self.scope_text: dict[str, Any] = {}
         for sc in SCOPE_KEYS:
@@ -338,6 +353,7 @@ class Panel:
             v.set(bool(st["modules"][k]))
         for g, v in self.grant_vars.items():
             v.set(bool(st["grants"][g]))
+        self.open_var.set(bool(st.get("open_mode")))
         status = read_status()
         self.running.delete(0, "end")
         if status.get("stale"):

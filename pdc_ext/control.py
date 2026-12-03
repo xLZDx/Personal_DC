@@ -69,11 +69,11 @@ def _now() -> str:
 
 
 def default_scopes() -> dict[str, list[str]]:
-    home = str(Path.home())
     root = state_root()
     repo = Path(__file__).resolve().parents[1]
     return {
-        "fs_roots": [home, "D:\\"],
+        # Every drive C: and D: for NEW state; an existing saved state keeps its own roots.
+        "fs_roots": ["C:\\", "D:\\"],
         # PM-S1-12-R2: canonical device paths only (/sdcard is a link to /storage/emulated/0 on real phones;
         # a configured root that is or passes through a link is refused with DEVICE_ROOT_REDIRECTED).
         "android_device_dirs": ["/storage/emulated/0/Download/pdc_test", "/data/local/tmp/pdc"],
@@ -152,12 +152,15 @@ class ControlStore:
         if isinstance(body.get("scopes"), dict):
             for key in LATER_SCOPE_KEYS:
                 body["scopes"].setdefault(key, [])
+        # open_mode was added after the first release: a sealed state written before it reads as False.
+        body.setdefault("open_mode", False)
         ok = (
             body.get("schema") == SCHEMA
             and isinstance(body.get("seq"), int) and isinstance(body.get("epoch"), int)
             and isinstance(body.get("modules"), dict) and set(body["modules"]) == set(KEYS)
             and all(isinstance(v, bool) for v in body["modules"].values())
             and isinstance(body.get("emergency_stop"), bool)
+            and isinstance(body.get("open_mode"), bool)
             and isinstance(body.get("grants"), dict) and set(body["grants"]) == set(GRANT_KEYS)
             and all(isinstance(v, bool) for v in body["grants"].values())
             and isinstance(body.get("scopes"), dict) and set(body["scopes"]) == set(SCOPE_KEYS)
@@ -216,7 +219,7 @@ class ControlStore:
                     "code": exc.code, "all_operations_refused": True, "guarantees": GUARANTEES}
         return {"state": "OK", "seq": s["seq"], "epoch": s["epoch"], "emergency_stop": s["emergency_stop"],
                 "modules": s["modules"], "grants": s["grants"], "scopes": s["scopes"],
-                "updated_at": s["updated_at"], "updated_by": s["updated_by"], "guarantees": GUARANTEES}
+                "open_mode": s["open_mode"], "updated_at": s["updated_at"], "updated_by": s["updated_by"], "guarantees": GUARANTEES}
 
     # ------------------------------------------------------------------- owner
     def _read_owner(self) -> dict[str, Any]:
@@ -392,7 +395,8 @@ class ControlStore:
                 now = _now()
                 body = {"schema": SCHEMA, "seq": seq, "epoch": epoch, "initialized_at": now, "updated_at": now,
                         "updated_by": actor, "modules": {k: True for k in KEYS}, "emergency_stop": False,
-                        "grants": {g: True for g in GRANT_KEYS}, "scopes": default_scopes()}
+                        "grants": {g: True for g in GRANT_KEYS}, "open_mode": False,
+                        "scopes": default_scopes()}
                 self._write_state(body)
             except Exception as exc:
                 with contextlib.suppress(Exception):
@@ -423,6 +427,10 @@ class ControlStore:
                 restricting.append(f"grant:{g}:off")
             elif b and not a:
                 permitting.append(f"grant:{g}:on")
+        if old["open_mode"] and not new["open_mode"]:
+            restricting.append("open_mode:off")
+        elif new["open_mode"] and not old["open_mode"]:
+            permitting.append("open_mode:on")
         if new["emergency_stop"] and not old["emergency_stop"]:
             restricting.append("emergency_stop:set")
         elif old["emergency_stop"] and not new["emergency_stop"]:
@@ -464,6 +472,9 @@ class ControlStore:
             hwm_seq, hwm_epoch = self._read_hwm()
             if newly_stopped:
                 new["grants"] = {g: False for g in GRANT_KEYS}
+                new["open_mode"] = False  # Emergency Stop also ends open owner mode until the owner sets it again
+                if old["open_mode"] and "open_mode:off" not in restricting:
+                    restricting.append("open_mode:off")  # the stop forced it off: record it as a restriction
                 new["epoch"] = max(old["epoch"], hwm_epoch) + 1
             new["seq"] = max(old["seq"], hwm_seq) + 1
             new["updated_at"] = _now()
@@ -535,6 +546,14 @@ class ControlStore:
             s["grants"][grant] = bool(on)
         return self.update(m, actor, passphrase)
 
+    def set_open_mode(self, on: bool, actor: str, passphrase: str | None = None) -> dict[str, Any]:
+        """Owner-only (passphrase when turning ON). Never reachable from an MCP tool."""
+        def m(s: dict[str, Any]) -> None:
+            if on and s["emergency_stop"]:
+                raise ControlError("OPEN_MODE_REFUSED_EMERGENCY_STOP")
+            s["open_mode"] = bool(on)
+        return self.update(m, actor, passphrase)
+
     def set_scope(self, scope: str, values: list[str], actor: str, passphrase: str | None = None) -> dict[str, Any]:
         if scope not in SCOPE_KEYS:
             raise ControlError(f"UNKNOWN_SCOPE:{scope}")
@@ -568,7 +587,7 @@ class ControlStore:
                                                                                    str) else now,
                     "updated_at": now, "updated_by": actor, "modules": {k: False for k in KEYS},
                     "emergency_stop": True, "grants": {g: False for g in GRANT_KEYS},
-                    "scopes": copy.deepcopy(good["scopes"]) if good else default_scopes()}
+                    "open_mode": False, "scopes": copy.deepcopy(good["scopes"]) if good else default_scopes()}
             last_good_error = self._write_state(body)
         return {**self.status(), "restored": restored,
                 **_after_safe_write("control.recover", actor, last_good_error, restored=restored,
@@ -614,7 +633,8 @@ class ControlStore:
             seq, epoch = self._monotonic_generation()  # raw files: unaffected by the key replacement
             body = {"schema": SCHEMA, "seq": seq, "epoch": epoch, "initialized_at": now,
                     "updated_at": now, "updated_by": actor, "modules": {k: False for k in KEYS},
-                    "emergency_stop": True, "grants": {g: False for g in GRANT_KEYS}, "scopes": scopes}
+                    "emergency_stop": True, "grants": {g: False for g in GRANT_KEYS}, "open_mode": False,
+                    "scopes": scopes}
             last_good_error = self._write_state(body)
         return {**self.status(), **_after_safe_write("control.owner_reset", actor, last_good_error)}
 
