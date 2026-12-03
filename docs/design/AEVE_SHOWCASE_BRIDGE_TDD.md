@@ -56,10 +56,10 @@ source disclosure, but local Personal DC HTTP currently has no per-host authenti
 `aeve.source.*`, `aeve.analyzer.*`, and `aeve.memory.*` capabilities at catalog and call time,
 regardless of those flags. Source reads on separately authorized routes remain bound to a begun
 task, selected profile, clean snapshot, tracked file and secret scan. Memory is read-only through
-AEVE's explicit tool where a host is authorized. The fixed `AEVE` alias points to clean detached
-snapshot `D:\Temp\AEVE-clean-runtime-6787c8db` at commit
-`6787c8db1037fe5dc735d422b38006ee2b36f43a`; it creates no local branch and leaves the dirty
-integration checkout untouched. `expected_runtime_file_sha256` pins `profile_runtime.py`;
+AEVE's explicit tool where a host is authorized. The fixed `AEVE` alias points to the standalone
+clone `D:\Repo\AEVE_runtime\6787c8db`, detached at commit
+`6787c8db1037fe5dc735d422b38006ee2b36f43a`; it is not a worktree of the integration checkout and
+leaves that checkout untouched. `expected_runtime_file_sha256` pins `profile_runtime.py`;
 `expected_aeve_source_tree_sha256` is
 `f6fed079a821b403e7cc7c5fa51d919d010e2d206b15a91c485c74f3252bf3fe` for the 58 Python files under
 `src/aeve` and excludes
@@ -69,7 +69,7 @@ AEVE Python package source tree, not external Python dependencies or data files 
 The bridge reads this config on first invocation; pin or access-policy changes require restarting
 Personal DC. A missing or mismatched pin fails closed. Do not loosen the dirty-snapshot guard.
 
-> 2026-12-03 (PDC-AEVE-01): the `D:\Temp\AEVE-clean-runtime-6787c8db` snapshot no longer exists; the `AEVE` alias now names `D:\Repo\AEVE_runtime\6787c8db`.
+> 2026-12-03 (PDC-AEVE-01): the earlier snapshot `D:\Temp\AEVE-clean-runtime-6787c8db` vanished and was replaced by the clone named above.
 
 The call response distinguishes `bridge_status` (wrapper policy/execution), `transport_status`
 (whether an MCP result was received), `mcp_result_status` (the MCP tool-error flag), and

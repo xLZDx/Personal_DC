@@ -504,3 +504,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the first alias test checked only the path policy and passed with the old vanished alias under D:\Temp; three reviewers found it. It now also requires an absolute non-temp alias and an existing runtime matching the pins; the old alias fails 3 of 6.
 - **Root cause**: the test was written for the second defect (allowed roots) and not for the original outage. Layer that missed it: author's request to the tester, tester; caught by reviewers.
 - Rule next time: state both the original incident and any later defect in the test request, and show the test failing on each.
+
+## 2026-12-03 -- A background reviewer can stop without reporting
+- **Kind**: SHORTCOMING
+- **Facts**: the silent-failure-hunter delta review stopped writing at 15:35 and never reported; I kept answering that I was waiting until the operator asked at about 17:00 whether I had fallen asleep. A resume message did not revive it; a fresh run finished in two minutes.
+- **Root cause**: I relied on the completion notification and did not check whether the agent was still writing. Layer that missed it: author (orchestrator); caught by the operator.
+- Rule next time: when waiting for a background agent, arm a watchdog on its log modification time and start a fresh run when it goes idle without a report.

@@ -1,15 +1,20 @@
-"""PDC-AEVE-01 regression: the AEVE alias committed in this repository.
+"""PDC-AEVE-01 regression: the AEVE alias configured in this checkout.
 
-``config/projects.json``, ``config/policy.json`` and ``config/aeve_bridge.json`` of the checkout that
-contains this file are read as they are. The checks, on the machine running them:
+``config/projects.json``, ``config/policy.json`` and ``config/aeve_bridge.json`` are read from the
+working tree of the checkout that contains this file, including any uncommitted edits. A run is evidence
+about a commit only when it is made in a clean worktree of that commit. The checks, on the machine
+running them:
 
 * the alias is an absolute path that does not lie under ``D:\\Temp``;
-* the shipped path policy accepts it;
+* the configured path policy accepts it;
+* ``src``, ``src\\aeve`` and ``profile_runtime.py`` do not resolve (for example through a junction) out of
+  the resolved alias root;
 * it holds ``src\\aeve\\profile_runtime.py``, whose file hash and whose ``src\\aeve`` Python source tree
-  hash equal the committed pins.
+  hash equal the configured pins.
 
-Not checked here: importing or starting the AEVE runtime, the bridge's reparse point rejection, and the
-git state of the runtime clone. Windows only, because the alias and the policy roots are Windows paths.
+Not checked here: importing or starting the AEVE runtime, the bridge's rejection of reparse points inside
+the package, and the git state of the runtime clone. Windows only, because the alias and the policy roots
+are Windows paths.
 """
 from __future__ import annotations
 
@@ -25,7 +30,7 @@ from personal_dc.policy import Policy, PolicyError
 from personal_dc.projects import all_projects, project_path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-# The first location chosen for the pinned clone; verification showed the shipped policy refuses it.
+# The first location chosen for the pinned clone; verification showed the repository's path policy refuses it.
 REJECTED_CLONE = r"D:\AEVE_runtime\6787c8db"
 # A temporary snapshot placed here vanished and caused the outage.
 VOLATILE_ROOT = PureWindowsPath(r"D:\Temp")
@@ -41,13 +46,13 @@ class AeveAliasPolicyTests(unittest.TestCase):
         os.environ.pop("PERSONAL_DC_HOME", None)
         self.assertEqual(config.home(), REPO_ROOT, "configuration must come from this checkout")
 
-    def _committed_alias(self) -> str:
+    def _configured_alias(self) -> str:
         aliases = {name.casefold(): path for name, path in all_projects().items()}
         self.assertIn("aeve", aliases)
         return aliases["aeve"]
 
     def _runtime_package(self) -> Path:
-        alias = self._committed_alias()
+        alias = self._configured_alias()
         package = Path(alias) / "src" / "aeve"
         self.assertTrue(
             (package / "profile_runtime.py").is_file(),
@@ -55,12 +60,12 @@ class AeveAliasPolicyTests(unittest.TestCase):
         )
         return package.resolve(strict=True)
 
-    def test_shipped_aeve_alias_is_absolute(self) -> None:
-        alias = self._committed_alias()
+    def test_configured_aeve_alias_is_absolute(self) -> None:
+        alias = self._configured_alias()
         self.assertTrue(PureWindowsPath(alias).is_absolute(), f"AEVE alias {alias!r} is not absolute")
 
-    def test_shipped_aeve_alias_is_not_under_temp(self) -> None:
-        alias = self._committed_alias()
+    def test_configured_aeve_alias_is_not_under_temp(self) -> None:
+        alias = self._configured_alias()
         # Both the written form (with ".." collapsed) and the link-resolved target must be durable.
         for candidate in (os.path.normpath(alias), str(Path(alias).resolve())):
             self.assertFalse(
@@ -68,22 +73,32 @@ class AeveAliasPolicyTests(unittest.TestCase):
                 f"AEVE alias {alias!r} lies under {VOLATILE_ROOT}: {candidate}",
             )
 
-    def test_shipped_aeve_alias_is_accepted_by_shipped_policy(self) -> None:
-        alias = self._committed_alias()
+    def test_configured_aeve_alias_is_accepted_by_configured_policy(self) -> None:
+        alias = self._configured_alias()
         try:
             resolved = project_path("AEVE")
         except PolicyError as exc:
             self.fail(f"AEVE alias {alias!r} is refused by config/policy.json: {exc}")
         self.assertEqual(resolved, Path(alias).resolve())
 
-    def test_resolved_runtime_file_matches_committed_pin(self) -> None:
+    def test_resolved_runtime_package_stays_inside_resolved_alias_root(self) -> None:
+        # The alias root can be durable while "src" or "src\aeve" is a junction leading elsewhere. The
+        # bridge refuses that, so each resolved level must stay inside the one the bridge requires.
+        package = self._runtime_package()
+        root = Path(self._configured_alias()).resolve(strict=True)
+        source_root = (root / "src").resolve(strict=True)
+        runtime = (package / "profile_runtime.py").resolve(strict=True)
+        for inner, outer in ((source_root, root), (package, source_root), (runtime, source_root)):
+            self.assertTrue(inner.is_relative_to(outer), f"{inner} resolves outside {outer}")
+
+    def test_resolved_runtime_file_matches_configured_pin(self) -> None:
         runtime = self._runtime_package() / "profile_runtime.py"
         self.assertEqual(
             hashlib.sha256(runtime.read_bytes()).hexdigest(),
             config.load_json("aeve_bridge.json")["expected_runtime_file_sha256"],
         )
 
-    def test_resolved_source_tree_matches_committed_pin(self) -> None:
+    def test_resolved_source_tree_matches_configured_pin(self) -> None:
         # The bridge's own manifest function: it reads and hashes sources without importing them.
         _, tree_sha256 = AeveBridge._source_manifest(self._runtime_package())
         self.assertEqual(
@@ -91,7 +106,7 @@ class AeveAliasPolicyTests(unittest.TestCase):
             config.load_json("aeve_bridge.json")["expected_aeve_source_tree_sha256"],
         )
 
-    def test_shipped_policy_refuses_the_rejected_clone_location(self) -> None:
+    def test_configured_policy_refuses_the_rejected_clone_location(self) -> None:
         with self.assertRaisesRegex(PolicyError, "outside allowed roots"):
             Policy().resolve_path(REJECTED_CLONE)
 
