@@ -1806,3 +1806,35 @@ def test_v1_and_v2_writes_beside_tunnel_client_settings_stay_allowed(fake_user):
     assert (folder / "a.txt").read_text(encoding="utf-8") == "ok"
     assert safe_path(str(folder / "b.txt"), write=True) == (folder / "b.txt").resolve(strict=False)
     assert bt.binary_upload_begin(str(folder / "c.bin"), 3, hashlib.sha256(b"abc").hexdigest())
+
+
+# --------------------------------------------------------------------------- ssh_download: folder form and "~"
+
+@pytest.fixture()
+def tilde_download(tmp_path, monkeypatch, fake_user, set_policy):
+    """Isolated home in which "~name" is a live home reference, and a recorder in place of scp."""
+    monkeypatch.setenv("USERNAME", fake_user.user.name)     # otherwise ntpath leaves "~name" unexpanded
+    assert Path(os.path.expanduser("~foo")) == tmp_path / "foo"
+    set_policy(tmp_path)        # the wrong, expanded destination is allowed too, so only the right one passes
+    calls = []
+
+    def record(host, local, remote_path, upload, timeout=600):
+        calls.append((host, Path(local), remote_path, upload))
+        return {"exit_code": 0}
+
+    monkeypatch.setattr(server, "run_scp", record)
+    return types.SimpleNamespace(user=fake_user.user, calls=calls)
+
+
+@pytest.mark.parametrize("local_path", [".", "./"])
+def test_ssh_download_into_the_working_directory_keeps_a_tilde_remote_name(tilde_download, work, monkeypatch,
+                                                                          local_path):
+    monkeypatch.chdir(work)
+    server.ssh_download("any", "/x/~foo", local_path, overwrite=True)     # an existing folder needs it
+    assert tilde_download.calls == [("any", work.resolve() / "~foo", "/x/~foo", False)]
+
+
+@pytest.mark.parametrize("local_path,expected", [("~", ("~foo",)), ("~/saved.txt", ("saved.txt",))])
+def test_ssh_download_local_path_starting_with_tilde_still_means_the_home(tilde_download, local_path, expected):
+    server.ssh_download("any", "/x/~foo", local_path, overwrite=True)
+    assert tilde_download.calls == [("any", tilde_download.user.resolve().joinpath(*expected), "/x/~foo", False)]

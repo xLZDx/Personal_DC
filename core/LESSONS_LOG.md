@@ -540,3 +540,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: `%APPDATA%\tunnel-client` became unreadable in round two but stayed writable, although the tunnel reads its target from there at every start. Found by security-reviewer before the push.
 - **Root cause**: the read and write lists are separate and only one was updated. Layer that missed it: author, tests; caught by security-reviewer.
 - Rule next time: when a location is added to a read refusal list, decide its write refusal in the same change and test both.
+
+## 2026-12-04 -- Joining an untrusted file name onto a relative path before user expansion
+- **Kind**: SHORTCOMING
+- **Facts**: the third-round fix joined the remote file name onto the unexpanded local folder; with a folder of `.` a name starting with `~` became the first path component and was expanded. Found by code-reviewer before the push.
+- **Root cause**: the fix changed which string reaches user expansion. Layer that missed it: author, tests; caught by code-reviewer.
+- Rule next time: expand and absolutize the caller's folder first, then join any remote or user supplied name.

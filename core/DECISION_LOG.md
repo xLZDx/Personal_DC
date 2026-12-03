@@ -568,3 +568,7 @@ Durable decisions and evidence only. Newest entries at the bottom. Full per-comm
 ## 2026-12-04 -- S9 review round 3 on 6fe226b: two minor findings fixed
 * **Evidence:** functional-test-reviewer on the clean commit: 1067 passed, 11 skipped (8.3 names 10, long paths 1), 0 failed. code-reviewer: no findings. security-reviewer: no BLOCKER or MAJOR, 2 MINOR (static reading): ssh_download into a directory dropped the requested folder spelling; `%APPDATA%\tunnel-client` was read-refused but writable.
 * **Decision:** fix both. A redirected, junctioned PowerShell folder outside the default Documents folders, written through its target path, remains accepted and is listed in BL-13.
+
+## 2026-12-04 -- S9: a regression in the directory download fix, found by review and closed
+* **Evidence:** code-reviewer on 810a9b8 (static reading): with `local_path` of `.` a remote name beginning with `~` was expanded as a home reference.
+* **Decision:** expand and absolutize the requested folder spelling before joining the remote name.
