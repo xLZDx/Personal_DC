@@ -40,11 +40,17 @@ NAME_ARG = re.compile(r"^[A-Za-z0-9_.\-]{1,128}$")
 ABS_PATH = re.compile(r"^/[A-Za-z0-9_./\-]*$")
 SETTINGS_NS = {"system", "secure", "global"}
 PM_LIST = {"packages", "features", "libraries", "permission-groups", "permissions", "instrumentation", "users"}
+PM_LIST_FLAG = re.compile(r"^-(3|[A-Za-z]{1,8})$")
+USER_ID = re.compile(r"^[0-9]{1,9}$")
+# dumpsys arguments are interpreted by each service and some of them change state, so a word after the service
+# name is routine only for the services listed here and only for a package name.
+DUMPSYS_PACKAGE_SERVICES = {"package", "meminfo", "gfxinfo"}
 # PM-S1-15: every read-only command has an explicit argument grammar (see readonly_shell).
 READONLY_SHELL = {
     "getprop": None, "dumpsys": None, "pidof": None, "ps": None, "df": None, "uptime": None, "id": None,
-    "whoami": None, "uname": None, "ls": None, "date": None, "service": {"list"}, "wm": {"size", "density"},
-    "pm": {"list", "path", "dump"}, "cmd": {"package"}, "settings": {"get", "list"}, "top": None,  # cmd: see below
+    "whoami": None, "uname": None, "ls": None, "date": None, "service": {"list"},
+    "wm": {"size", "density"}, "pm": {"list", "path", "dump"}, "cmd": {"package"},  # cmd: see below
+    "settings": None, "top": None,  # settings: see _settings_readonly
     "cat": None, "getenforce": None, "nproc": None, "free": None, "logcat": None,
 }
 START_FAILURE_MARKERS = ("Error:", "aborted", "No activities found")
@@ -156,7 +162,7 @@ def list_devices() -> list[dict[str, Any]]:
 def _device(serial: str | None) -> dict[str, Any]:
     devices = [d for d in list_devices() if d["state"] == "device"]
     if serial:
-        if not SERIAL_RE.match(serial):
+        if not SERIAL_RE.fullmatch(serial):
             raise ValueError("INVALID_SERIAL")
         for d in devices:
             if d["serial"] == serial:
@@ -454,7 +460,7 @@ def adb_logcat(serial: str = "", lines: int = 500, package: str = "", filterspec
     s = _serial(serial or None)
     args = ["logcat", "-d", "-v", "threadtime", "-t", str(max(1, min(int(lines), 5000)))]
     if package:
-        if not PACKAGE_RE.match(package):
+        if not PACKAGE_RE.fullmatch(package):
             raise ValueError("INVALID_PACKAGE")
         pid = _sh(s, f"pidof {package} || true").strip().split()
         if not pid:
@@ -462,7 +468,7 @@ def adb_logcat(serial: str = "", lines: int = 500, package: str = "", filterspec
         args += [f"--pid={pid[0]}"]
     if filterspec:
         specs = filterspec.split()
-        if not all(re.match(r"^[A-Za-z0-9_.*\-]+:[VDIWEFS]$", x) for x in specs):
+        if not all(re.fullmatch(r"(?!-)[A-Za-z0-9_.*\-]+:[VDIWEFS]", x) for x in specs):
             raise ValueError("INVALID_FILTERSPEC")
         args += specs
     res = _adb(args, s, timeout=30, max_out=max(1000, min(int(max_chars), 200000)))
@@ -530,7 +536,7 @@ def adb_install(apk_path: str, serial: str = "", approval_id: str | None = None)
 
 def _pkg_classify(params: dict[str, Any], destructive: bool = False) -> tuple[set[str], str]:
     pkg = params.get("package") or ""
-    if not PACKAGE_RE.match(pkg):
+    if not PACKAGE_RE.fullmatch(pkg):
         raise ValueError("INVALID_PACKAGE")
     if test_package_ok(pkg):
         return set(), "routine"
@@ -549,7 +555,7 @@ def adb_app_start(package: str, serial: str = "", activity: str = "", approval_i
     """Launch an app (launcher intent, or ``activity`` like ``.MainActivity``). Non-test apps need an approval."""
     s = _serial(serial or None)
     if activity:
-        if not re.match(r"^[A-Za-z0-9_.$]+$", activity):
+        if not re.fullmatch(r"[A-Za-z0-9_.$]+", activity):
             raise ValueError("INVALID_ACTIVITY")
         res = _adb(["shell", "am", "start", "-W", "-n", f"{package}/{activity}"], s, timeout=60)
     else:
@@ -629,7 +635,7 @@ def adb_pull(remote_path: str, local_path: str, serial: str = "", overwrite: boo
 
 
 def readonly_shell(argv: list[str]) -> bool:
-    if not argv or not all(isinstance(a, str) and SAFE_ARG.match(a) for a in argv):
+    if not argv or not all(isinstance(a, str) and SAFE_ARG.fullmatch(a) for a in argv):
         return False
     if any(".." in a.split("/") for a in argv):
         return False
@@ -640,51 +646,100 @@ def readonly_shell(argv: list[str]) -> bool:
     if subs is not None and (len(argv) < 2 or argv[1] not in subs):
         return False
     rest = argv[1:]
-    if head == "cmd":  # only "cmd package list <what> [flags]"; every other cmd package verb mutates
-        return len(argv) >= 4 and argv[2] == "list" and argv[3] in PM_LIST and all(FLAG.match(a) for a in argv[4:])
+    if head == "cmd":  # only "cmd package list|path|dump ..."; every other cmd package verb stays unlisted
+        return len(argv) >= 4 and argv[2] in READONLY_SHELL["pm"] and _pm_readonly(argv[2], argv[3:])
     if head == "wm":
         return len(argv) == 2
     if head == "dumpsys":
-        if len(argv) > 3:
-            return False
-        low = [a.casefold() for a in rest]
-        if any(a in DUMPSYS_REFUSED or a.lstrip("-").startswith("force") for a in low):
-            return False
-        if rest and not (NAME_ARG.match(rest[0]) or FLAG.match(rest[0])):
-            return False
-        return len(argv) < 3 or bool(FLAG.match(argv[2]))
+        return _dumpsys_readonly(rest)
     if head == "cat":
         return len(argv) >= 2 and all(any(a == p or a.startswith(p) for p in CAT_OK) for a in rest)
     if head == "top":
         return _top_readonly(rest)
     if head == "logcat":
         return _logcat_readonly(rest)
-    if head == "settings":  # settings get <ns> <key> | settings list <ns>
-        if argv[1] == "get":
-            return len(argv) == 4 and argv[2] in SETTINGS_NS and bool(NAME_ARG.match(argv[3]))
-        return len(argv) == 3 and argv[2] in SETTINGS_NS
-    if head == "pm":  # pm list <what> [flags] | pm path <pkg> | pm dump <pkg>
-        if argv[1] == "list":
-            return len(argv) >= 3 and argv[2] in PM_LIST and all(FLAG.match(a) for a in argv[3:])
-        return len(argv) == 3 and bool(PACKAGE_RE.match(argv[2]))
+    if head == "settings":
+        return _settings_readonly(rest)
+    if head == "pm":
+        return _pm_readonly(argv[1], argv[2:])
     if head == "service":
         return len(argv) == 2
     if head == "date":  # no argument or one +FORMAT (a bare argument would set the clock)
         return not rest or (len(rest) == 1 and rest[0].startswith("+"))
     if head == "getprop":  # one property name at most; never setprop-like forms
-        return len(rest) <= 1 and all(NAME_ARG.match(a) for a in rest)
-    if head == "pidof":
-        return bool(rest) and all(NAME_ARG.match(a) for a in rest)
+        return len(rest) <= 1 and all(NAME_ARG.fullmatch(a) for a in rest)
+    if head == "pidof":  # names and flags; -o takes a comma separated list of pids to omit
+        return bool(rest) and all(NAME_ARG.fullmatch(a) or (i > 0 and rest[i - 1] == "-o" and PID_LIST.fullmatch(a))
+                                  for i, a in enumerate(rest))
     if head in ("ls", "df"):
-        return all(FLAG.match(a) or ABS_PATH.match(a) for a in rest)
+        return all(FLAG.fullmatch(a) or ABS_PATH.fullmatch(a) for a in rest)
     if head == "ps":
-        return all(FLAG.match(a) or re.match(r"^[A-Za-z0-9_,]{1,128}$", a) for a in rest)
+        return all(FLAG.fullmatch(a) or re.fullmatch(r"[A-Za-z0-9_,]{1,128}", a) for a in rest)
     # id, whoami, uname, uptime, getenforce, nproc, free: flags only
-    return all(FLAG.match(a) for a in rest)
+    return all(FLAG.fullmatch(a) for a in rest)
+
+
+def _user_option(args: list[str]) -> list[str] | None:
+    """``args`` without one ``--user <non-negative number>`` pair; None when --user is malformed or repeated."""
+    if "--user" not in args:
+        return args
+    i = args.index("--user")
+    if i + 1 >= len(args) or not USER_ID.fullmatch(args[i + 1]):
+        return None
+    left = args[:i] + args[i + 2:]
+    return None if "--user" in left else left
+
+
+def _pm_readonly(verb: str, args: list[str]) -> bool:
+    """pm and cmd package: list <kind> [flags] [--user N] [filter] | path [--user N] <pkg> | dump <pkg>."""
+    if verb == "dump":
+        return len(args) == 1 and bool(PACKAGE_RE.fullmatch(args[0]))
+    left = _user_option(args)
+    if left is None:
+        return False
+    if verb == "path":
+        return len(left) == 1 and bool(PACKAGE_RE.fullmatch(left[0]))
+    if verb != "list" or not args or args[0] not in PM_LIST:
+        return False
+    names = [a for a in left[1:] if not (a == "--show-versioncode" or PM_LIST_FLAG.fullmatch(a))]
+    return len(names) <= 1 and all(NAME_ARG.fullmatch(a) and not a.startswith("-") for a in names)
+
+
+def _dumpsys_readonly(args: list[str]) -> bool:
+    """dumpsys [<service> [flag]] | package|meminfo|gfxinfo <package> | gfxinfo <package> framestats."""
+    low = [a.casefold() for a in args]
+    bare = [a.lstrip("-") for a in low]  # "-reset" is refused like "reset" and "--reset"
+    if any(a in DUMPSYS_REFUSED or a.startswith("force") for a in bare):
+        return False
+    if args and not (NAME_ARG.fullmatch(args[0]) or FLAG.fullmatch(args[0])):
+        return False
+    if len(args) < 2:
+        return True
+    service, word = args[0], args[1]
+    if len(args) == 3:
+        return service == "gfxinfo" and bool(PACKAGE_RE.fullmatch(word)) and args[2] == "framestats"
+    if len(args) > 3:
+        return False
+    if FLAG.fullmatch(word):
+        return True
+    return service in DUMPSYS_PACKAGE_SERVICES and bool(PACKAGE_RE.fullmatch(word))  # dotted: never a subcommand
+
+
+def _settings_readonly(args: list[str]) -> bool:
+    """settings [--user N] get <ns> <key> | settings [--user N] list <ns>; --user may also follow the verb."""
+    if "--user" in args and args.index("--user") > 1:
+        return False
+    left = _user_option(args)
+    if not left:
+        return False
+    if left[0] == "get":
+        return len(left) == 3 and left[1] in SETTINGS_NS and bool(NAME_ARG.fullmatch(left[2]))
+    return left[0] == "list" and len(left) == 2 and left[1] in SETTINGS_NS
 
 
 TOP_VALUE_FLAGS = {"-n", "-d", "-m", "-o", "-p", "-s"}
 TOP_BARE_FLAGS = {"-b", "-H", "-q"}
+PID_LIST = re.compile(r"^[0-9]{1,10}(,[0-9]{1,10}){0,63}$")
 
 
 def _top_readonly(args: list[str]) -> bool:
@@ -695,7 +750,7 @@ def _top_readonly(args: list[str]) -> bool:
     while i < len(args):
         a = args[i]
         if a in TOP_VALUE_FLAGS:
-            if i + 1 >= len(args) or not re.match(r"^[A-Za-z0-9_,.%]{1,64}$", args[i + 1]):
+            if i + 1 >= len(args) or not re.fullmatch(r"[A-Za-z0-9_,.%]{1,64}", args[i + 1]):
                 return False
             i += 2
             continue
@@ -706,9 +761,10 @@ def _top_readonly(args: list[str]) -> bool:
     return True
 
 
-LOGCAT_VALUE_FLAGS = {"-v", "-t", "-T", "-b", "-e", "--pid"}
-LOGCAT_BARE_FLAGS = {"-d", "-s"}
-LOGCAT_FILTERSPEC = re.compile(r"^[A-Za-z0-9_.\-*]+:[VDIWEFS*]$")
+LOGCAT_VALUE_FLAGS = {"-v", "-t", "-T", "-b", "-e", "-m", "--pid", "--regex", "--max-count"}
+LOGCAT_BARE_FLAGS = {"-d", "-s", "-D"}
+LOGCAT_ATTACHED = re.compile(r"^--(pid|max-count)=[0-9]{1,10}$")
+LOGCAT_FILTERSPEC = re.compile(r"^(?!-)[A-Za-z0-9_.\-*]+:[VDIWEFS*]$")
 
 
 def _logcat_readonly(args: list[str]) -> bool:
@@ -724,7 +780,7 @@ def _logcat_readonly(args: list[str]) -> bool:
                 return False
             i += 2
             continue
-        if a in LOGCAT_BARE_FLAGS or LOGCAT_FILTERSPEC.match(a):
+        if a in LOGCAT_BARE_FLAGS or LOGCAT_ATTACHED.fullmatch(a) or LOGCAT_FILTERSPEC.fullmatch(a):
             i += 1
             continue
         return False
@@ -754,7 +810,7 @@ def _perf_classify(params: dict[str, Any]) -> tuple[set[str], str]:
     """PM-S1-15: sampling is read-only (routine); resetting another app's gfxinfo counters changes its state,
     so ``reset_frames=true`` is routine only for the owner's test packages and needs an approval otherwise."""
     pkg = params.get("package") or ""
-    if not PACKAGE_RE.match(pkg):
+    if not PACKAGE_RE.fullmatch(pkg):
         raise ValueError("INVALID_PACKAGE")
     if params.get("reset_frames") and not test_package_ok(pkg):
         return set(), "security"
@@ -768,7 +824,7 @@ def adb_perf_sample(package: str, serial: str = "", reset_frames: bool = False, 
     (total, janky %, 50/90/95/99th percentile frame times) from gfxinfo. Frame counters are NOT reset by
     default (they then cover the app's lifetime); ``reset_frames=true`` is routine for test packages only and
     needs an operator approval for any other app."""
-    if not PACKAGE_RE.match(package or ""):
+    if not PACKAGE_RE.fullmatch(package or ""):
         raise ValueError("INVALID_PACKAGE")
     s = _serial(serial or None)
     op = current_op()

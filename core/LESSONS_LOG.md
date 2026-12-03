@@ -456,3 +456,15 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: with the CPU at 100 % three repeats of the deadline selection failed 3-4 of 42 tests; the clean run passed all.
 - **Root cause**: 0.22-0.3 s deadlines also have to cover initialize against the fake upstream. Layer: functional-test-reviewer.
 - Rule next time: report timing tests with the load measured during the run and keep a deadline generous enough for the setup stages the scenario does not test.
+
+## 2026-12-03 -- An environment fact went into a review packet without being checked
+- **Kind**: FAILURE
+- **Facts**: the GPT-PM packet stated Python 3.12; `python --version` shows 3.14.3.
+- **Root cause**: I copied the version from a reviewer's file path instead of running the command. Layer that missed it: author; found by me during deployment.
+- Rule next time: every environment fact in a review packet comes from a command run for that packet.
+
+## 2026-12-03 -- Authorization grammar anchored with `$` accepts a trailing newline
+- **Kind**: FAILURE
+- **Facts**: `re.match(r"^...$")` classified `pm list packages "spotter\n"` and other argv as read-only; `logcat -d -f:V` passed the filter-spec pattern although `-f` writes a file. Found by functional-test-reviewer before commit; part of both defects already existed on base.
+- **Root cause**: patterns used `match` with `$`, and a value pattern allowed a leading `-`. Layer that missed it: author of the original grammar, earlier reviews and tests.
+- Rule next time: validate authorization arguments with `fullmatch`, and no positional value pattern may start with `-`.
