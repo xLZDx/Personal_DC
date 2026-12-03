@@ -498,3 +498,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: I pointed the AEVE alias at `D:\AEVE_runtime`, saw the live call succeed and reported it fixed; with the committed config/policy.json the path is outside allowed_roots and the same masked error returns. Found by functional-test-reviewer before commit; all 23 existing bridge tests passed because they patch the configuration.
 - **Root cause**: the live backend reads a main checkout whose policy.json has an uncommitted widening, and I did not compare it with the committed file. Layer that missed it: author.
 - Rule next time: verify a configuration change against the committed files in a clean worktree, not only against the running checkout.
+
+## 2026-12-03 -- A regression test must fail on the incident it is named after
+- **Kind**: SHORTCOMING
+- **Facts**: the first alias test checked only the path policy and passed with the old vanished alias under D:\Temp; three reviewers found it. It now also requires an absolute non-temp alias and an existing runtime matching the pins; the old alias fails 3 of 6.
+- **Root cause**: the test was written for the second defect (allowed roots) and not for the original outage. Layer that missed it: author's request to the tester, tester; caught by reviewers.
+- Rule next time: state both the original incident and any later defect in the test request, and show the test failing on each.

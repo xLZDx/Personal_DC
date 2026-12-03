@@ -69,6 +69,8 @@ AEVE Python package source tree, not external Python dependencies or data files 
 The bridge reads this config on first invocation; pin or access-policy changes require restarting
 Personal DC. A missing or mismatched pin fails closed. Do not loosen the dirty-snapshot guard.
 
+> 2026-12-03 (PDC-AEVE-01): the `D:\Temp\AEVE-clean-runtime-6787c8db` snapshot no longer exists; the `AEVE` alias now names `D:\Repo\AEVE_runtime\6787c8db`.
+
 The call response distinguishes `bridge_status` (wrapper policy/execution), `transport_status`
 (whether an MCP result was received), `mcp_result_status` (the MCP tool-error flag), and
 `operation_status` (the AEVE outcome parsed from its structured result). The compatibility `status`

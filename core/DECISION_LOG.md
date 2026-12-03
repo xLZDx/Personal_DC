@@ -505,3 +505,9 @@ Durable decisions and evidence only. Newest entries at the bottom. Full per-comm
 
 ## 2026-12-03 -- PDC-AEVE-01 verification before commit
 * **Evidence:** functional-test-reviewer, TEMP=D:\Temp, committed worktree config: tests/test_aeve_alias_policy.py (new) and tests/test_aeve_bridge.py 25 passed; the new test fails with the rejected first location. In-process bridge from D:\Repo\AEVE_runtime\6787c8db: list COMPLETE, 8 tools, source/analyzer/memory refused, routes.list AVAILABLE; inventory 108 tools matches the registry. First run FAILED criterion 2 (path outside allowed roots). NOT_RUN: aeve.task.begin, phone checks, ext_smoke.
+
+## 2026-12-03 -- S6 sprint review: 0 BLOCKER, 0 MAJOR, MINOR findings fixed or recorded
+* **Evidence:** code-reviewer, silent-failure-hunter and python-reviewer on 8d30503. GPT-PM per-commit request 2f6c8a14-7b3d-4e92-a5c1-9d0e4b8f6a27: APPROVE 8d30503, PM-S6-01 MAJOR (inherited, non-blocking; `pdc_ext/mod_prod.py` reports AEVE `AVAILABLE` successes as errors; fixed in sprint S7), MINOR PM-S6-02..05.
+* **Fixed:** the regression test now also checks an absolute alias, existence and pins of the runtime; documents note the replaced snapshot and the allowed-roots condition.
+* **NOT_RUN:** a production backend restart and a live bridged aeve_tools_list from `D:\Repo\AEVE_runtime\6787c8db`. The only live COMPLETE came from the first location before the move, and the running backend still answers from that cached root. After the next restart require `project_root` to equal the new path, and only then remove the copy at `D:\AEVE_runtime`.
+* **Backlog:** the bridge keeps answering COMPLETE from a cached root that has vanished (existing behaviour); masked initialization errors (PM-S6-05).

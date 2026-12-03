@@ -4,9 +4,11 @@ Generated from `pdc_ext.server.REGISTERED` (the tools the experimental server ac
 
 Total: 108 tools.
 
+The two notes below are written by hand; keep them when the table is regenerated.
+
 `adb_shell` runs `dumpsys` without approval only as: `dumpsys -l`; a plain dump or `-h` of activity, battery, connectivity, cpuinfo, display, meminfo, package, power, thermalservice or window; `meminfo -a/-c/-d`; `dumpsys package|meminfo|gfxinfo <package>`; `dumpsys gfxinfo <package> framestats`. Bare `dumpsys`, other services and other flags need an approval unless open mode is on.
 
-The production tools (health, list_projects, recent_audit_log, run_project_tests, h3_*, aeve_*) are bridged to the production backend; AEVE needs the `AEVE` alias in `config/projects.json` to point to a checkout whose hashes equal the pins in `config/aeve_bridge.json`.
+The production tools (health, list_projects, recent_audit_log, run_project_tests, h3_*, aeve_*) are bridged to the production backend; AEVE needs the `AEVE` alias in `config/projects.json` to point to an existing checkout inside `allowed_roots` of `config/policy.json` whose hashes equal the pins in `config/aeve_bridge.json`.
 
 | Tool | Modules (switches needed) | Base risk | Read-only | Parameters | Description |
 |---|---|---|---|---|---|
