@@ -572,3 +572,11 @@ Durable decisions and evidence only. Newest entries at the bottom. Full per-comm
 ## 2026-12-04 -- S9: a regression in the directory download fix, found by review and closed
 * **Evidence:** code-reviewer on 810a9b8 (static reading): with `local_path` of `.` a remote name beginning with `~` was expanded as a home reference.
 * **Decision:** expand and absolutize the requested folder spelling before joining the remote name.
+
+## 2026-12-04 -- S9: one folder derivation for both directory download checks
+* **Evidence:** code-reviewer on 71c9d70 (static reading): for `./~x` the first check and the final path expanded the folder differently.
+* **Decision:** derive the folder through pathlib user expansion at both points.
+
+## 2026-12-04 -- S9: `./~name` stays a home reference
+* **Evidence:** functional-test-reviewer: four new cases expecting a literal `./~x` folder failed; the first policy check (unchanged since before this sprint) reads it as a home reference in every v1 tool.
+* **Decision:** keep one rule for all tools in this sprint; the download only has to use the same folder the check used. Changing the shared expansion is recorded in BL-13. The tests are corrected to that contract.

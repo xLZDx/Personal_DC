@@ -1838,3 +1838,32 @@ def test_ssh_download_into_the_working_directory_keeps_a_tilde_remote_name(tilde
 def test_ssh_download_local_path_starting_with_tilde_still_means_the_home(tilde_download, local_path, expected):
     server.ssh_download("any", "/x/~foo", local_path, overwrite=True)
     assert tilde_download.calls == [("any", tilde_download.user.resolve().joinpath(*expected), "/x/~foo", False)]
+
+
+def _dot_tilde_folders(tilde_download, work, monkeypatch) -> Path:
+    """<cwd>\\~x exists; returns what "~x" means as a home reference ("./~x" keeps that meaning, BL-13)."""
+    monkeypatch.chdir(work)
+    (work / "~x").mkdir()
+    home = tilde_download.user.resolve().parent / "x"       # sibling of the isolated profile
+    assert home != work.resolve() / "~x"
+    return home
+
+
+@pytest.mark.parametrize("name", ["data.txt", "~foo"])
+@pytest.mark.parametrize("local_path", ["./~x", ".\\~x"])
+def test_ssh_download_dot_tilde_path_downloads_into_the_checked_home_folder(tilde_download, work, monkeypatch,
+                                                                           local_path, name):
+    home = _dot_tilde_folders(tilde_download, work, monkeypatch)
+    home.mkdir()
+    server.ssh_download("any", "/x/" + name, local_path, overwrite=True)     # an existing folder needs it
+    assert tilde_download.calls == [("any", home / name, "/x/" + name, False)]
+
+
+@pytest.mark.parametrize("name", ["data.txt", "~foo"])
+@pytest.mark.parametrize("local_path", ["./~x", ".\\~x"])
+def test_ssh_download_dot_tilde_path_without_a_home_folder_targets_the_checked_path(tilde_download, work,
+                                                                                   monkeypatch, local_path, name):
+    home = _dot_tilde_folders(tilde_download, work, monkeypatch)
+    assert not home.exists()
+    server.ssh_download("any", "/x/" + name, local_path, overwrite=True)
+    assert tilde_download.calls == [("any", home, "/x/" + name, False)]

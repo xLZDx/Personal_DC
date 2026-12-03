@@ -546,3 +546,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the third-round fix joined the remote file name onto the unexpanded local folder; with a folder of `.` a name starting with `~` became the first path component and was expanded. Found by code-reviewer before the push.
 - **Root cause**: the fix changed which string reaches user expansion. Layer that missed it: author, tests; caught by code-reviewer.
 - Rule next time: expand and absolutize the caller's folder first, then join any remote or user supplied name.
+
+## 2026-12-04 -- Two spellings of the same user expansion disagreed
+- **Kind**: SHORTCOMING
+- **Facts**: `os.path.expanduser` and `Path.expanduser` treat `./~x` differently, so the checked folder and the used folder could differ. Found by code-reviewer before the push.
+- **Root cause**: the fix introduced a second way to derive a path that was already derived once. Layer that missed it: author, tests; caught by code-reviewer.
+- Rule next time: derive a path one way and reuse that value or the identical expression everywhere it is checked and used.
