@@ -5,8 +5,7 @@ import json
 import sys
 from io import BytesIO
 
-from pypdf import PdfReader
-
+EXIT_DEPENDENCY_MISSING = 3
 MAX_INPUT_BYTES = 64 * 1024 * 1024
 MAX_PAGES_PER_READ = 5
 MAX_TEXT_CHARS = 30000
@@ -20,6 +19,11 @@ def _emit(result: dict) -> None:
 
 
 def main(argv: list[str]) -> int:
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        _emit({"error": "PDF_PARSER_DEPENDENCY_MISSING"})
+        return EXIT_DEPENDENCY_MISSING
     try:
         first_page, page_count, max_chars = map(int, argv)
         if first_page < 1 or not 1 <= page_count <= MAX_PAGES_PER_READ:

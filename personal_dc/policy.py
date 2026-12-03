@@ -64,6 +64,7 @@ def state_protected(v2_state: Path) -> list[Path]:
 
 # Agent settings folders: never writable wherever they are. CLAUDE.md / AGENTS.md outside them stay writable.
 AGENT_DIR_COMPONENTS = {".claude", ".codex", ".gemini"}
+POWERSHELL_PROFILE_DIRS = ("powershell", "windowspowershell")
 # Browser credential / session stores, matched on the file name.
 SENSITIVE_STORE_NAMES = {
     base + suffix
@@ -88,6 +89,28 @@ def _under_any(path: Path, roots: Iterable[Path]) -> bool:
     return any(Policy._inside(path, root.expanduser().resolve(strict=False)) for root in roots)
 
 
+def _is_packaged_claude(path: Path, local: Path) -> bool:
+    """Settings of a packaged (MSIX) Claude Desktop live under %LOCALAPPDATA%\\Packages\\Claude_*."""
+    packages = (local / "Packages").resolve(strict=False)
+    if not Policy._inside(path, packages):
+        return False
+    depth = len(packages.parts)
+    return len(path.parts) > depth and path.parts[depth].casefold().startswith("claude_")
+
+
+def _is_powershell_profile(path: Path) -> bool:
+    """PowerShell profiles run at the owner's next shell; matched by name so redirected Documents count too."""
+    if not path.name.casefold().endswith("profile.ps1"):
+        return False
+    if path.parent.name.casefold() in POWERSHELL_PROFILE_DIRS:
+        return True
+    # The default folders may be junctions to a differently named folder, written by its own path.
+    home, _local, _roaming = _user_dirs()
+    documents = [home / "Documents", home / "OneDrive" / "Documents"]
+    folders = [(base / name).resolve(strict=False) for base in documents for name in POWERSHELL_PROFILE_DIRS]
+    return str(path.parent).casefold() in {str(folder).casefold() for folder in folders}
+
+
 def refuse_sensitive_read(path: Path) -> None:
     """Refuse reading gateway state, agent / cloud / SSH settings and credential stores.
 
@@ -98,9 +121,10 @@ def refuse_sensitive_read(path: Path) -> None:
                *(home / name for name in (".claude", ".codex", ".gemini", ".ssh", ".docker", ".kube")),
                home / ".config" / "gcloud", roaming / "gcloud",
                home / ".config" / "gh", roaming / "GitHub CLI",
+               roaming / "Claude", roaming / "tunnel-client",
                *_env_paths("PDC_V2_STATE_DIR", "PDC_EXT_STATE_DIR", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
                            "CLOUDSDK_CONFIG", "DOCKER_CONFIG", "GH_CONFIG_DIR")]
-    if _under_any(path, folders):
+    if _under_any(path, folders) or _is_packaged_claude(path, local):
         raise PolicyError("SENSITIVE_LOCATION_READ_REFUSED")
     name = path.name.casefold()
     if (name in SENSITIVE_STORE_NAMES or name.endswith(".env")) and not path.is_dir():
@@ -215,7 +239,9 @@ class Policy:
         if write and (any(self._inside(path, root) for root in self.system_write_protected)
                       or "system volume information" in parts):
             raise PolicyError("PROTECTED_WINDOWS_LOCATION")
-        if write and self.is_agent_or_startup_path(path):
+        # The requested spelling matters too: resolving a junctioned PowerShell folder changes the folder name.
+        requested = Path(os.path.abspath(os.path.expanduser(str(raw))))
+        if write and (self.is_agent_or_startup_path(path) or _is_powershell_profile(requested)):
             raise PolicyError("AGENT_OR_STARTUP_LOCATION_PROTECTED")
         return path
 
@@ -223,7 +249,11 @@ class Policy:
         """Agent settings, the user's global git configuration and the Startup folders (write refusal)."""
         if {part.casefold() for part in path.parts} & AGENT_DIR_COMPONENTS:
             return True
-        home, _local, roaming = _user_dirs()
+        if _is_powershell_profile(path):
+            return True
+        home, local, roaming = _user_dirs()
+        if _is_packaged_claude(path, local):
+            return True
         startup = Path("Microsoft") / "Windows" / "Start Menu" / "Programs" / "Startup"
         program_data = Path(os.environ.get("ProgramData") or "C:/ProgramData")
         targets = [home / ".codex", home / ".gemini", roaming / "Claude", home / ".gitconfig",

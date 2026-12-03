@@ -1165,7 +1165,7 @@ def _key_file(state: Path, name: str) -> Path:
 
 
 @pytest.mark.parametrize("leftover", [b"", bytes(200)], ids=["empty", "all-zero"])
-@pytest.mark.parametrize("name", list(KEYS))
+@pytest.mark.parametrize("name", ["h3-manifest-key"])      # the signing key contract changed: see the S9 round 2 block
 def test_blank_key_leftover_is_kept_aside_and_a_key_is_created(isolated_state, name, leftover):
     path = _key_file(isolated_state, name)
     path.write_bytes(leftover)
@@ -1306,3 +1306,382 @@ def test_failed_freeze_publication_leaves_no_manifest_and_no_temp_file(h3, isola
         with pytest.raises(PermissionError, match="injected"):
             _freeze(h3)
     assert [p for p in (isolated_state / "h3").rglob("*") if p.is_file()] == []
+
+
+# =========================================================================== S9 review round 2
+
+# --------------------------------------------------------------------------- 1: Claude / tunnel-client reads
+
+CLAUDE_READ_FOLDERS = [
+    ("roaming", "Claude"), ("roaming", "tunnel-client"),
+    ("local", "Packages\\Claude_pzs8sxrjxfjjc"), ("local", "Packages\\Claude_x"),
+]
+
+
+@pytest.mark.parametrize("alias", ["direct", "upper", "junction"])
+@pytest.mark.parametrize("filename", ["claude_desktop_config.json", "LocalCache\\Roaming\\Claude\\deep\\notes.txt"])
+@pytest.mark.parametrize("base,relative", CLAUDE_READ_FOLDERS, ids=[f"{b}-{r}" for b, r in CLAUDE_READ_FOLDERS])
+def test_claude_and_tunnel_settings_refuse_v1_read_and_binary_download(
+        fake_user, work, make_junction, base, relative, filename, alias):
+    folder = getattr(fake_user, base) / relative
+    target = folder / filename
+    target.parent.mkdir(parents=True)
+    target.write_text("secret-material", encoding="utf-8")
+    seen = str(target)
+    if alias == "upper":
+        seen = seen.upper()
+    elif alias == "junction":
+        make_junction(work / "alias", folder)
+        seen = str(work / "alias" / filename)
+    with pytest.raises(PolicyError, match="SENSITIVE_LOCATION_READ_REFUSED"):
+        server.read_text_file(seen)
+    with pytest.raises(PolicyError, match=BINARY_READ_REFUSALS):
+        bt.binary_download_chunk(seen)
+
+
+@pytest.mark.parametrize("base,relative", [
+    ("local", "Packages\\Other_x"), ("local", "Packages\\NotClaude_x"), ("local", "Packages\\Other_x\\Claude_x"),
+    ("local", "Claude_x"), ("roaming", "Claude-notes"), ("roaming", "tunnel-client-notes"),
+])
+def test_siblings_of_claude_and_tunnel_settings_stay_readable(fake_user, base, relative):
+    target = getattr(fake_user, base) / relative / "a.txt"
+    target.parent.mkdir(parents=True)
+    target.write_text("plain", encoding="utf-8")
+    assert server.read_text_file(str(target))["content"] == "plain"
+    assert base64.b64decode(bt.binary_download_chunk(str(target))["data_base64"]) == b"plain"
+
+
+# --------------------------------------------------------------------------- 2: packaged Claude and PowerShell writes
+
+@pytest.mark.parametrize("alias", ["direct", "upper", "junction"])
+@pytest.mark.parametrize("package", ["Claude_pzs8sxrjxfjjc", "Claude_x", "CLAUDE_Y"])
+def test_v1_write_tools_refuse_packaged_claude(fake_user, work, make_junction, monkeypatch, package, alias):
+    started = []
+    monkeypatch.setattr(server, "run_scp", lambda *a, **k: started.append(a))
+    real = fake_user.local / "Packages" / package / "inner"
+    real.mkdir(parents=True)
+    keep = real / "keep.txt"
+    keep.write_text("original", encoding="utf-8")
+    base = str(real)
+    if alias == "upper":
+        base = base.upper()
+    elif alias == "junction":
+        make_junction(work / "alias", real.parent)
+        base = str(work / "alias" / "inner")
+    for attempt in (
+            lambda: server.write_text_file(base + "\\keep.txt", "forged", overwrite=True),
+            lambda: server.write_text_file(base + "\\new.txt", "forged"),
+            lambda: server.replace_text(base + "\\keep.txt", "original", "forged"),
+            lambda: server.create_directory(base + "\\newdir"),
+            lambda: server.ssh_download("any", "r/new.txt", base + "\\new.txt")):
+        with pytest.raises(PolicyError, match=WRITE_REFUSALS):
+            attempt()
+    assert started == []
+    assert keep.read_text(encoding="utf-8") == "original"
+    assert [p.name for p in real.iterdir()] == ["keep.txt"]
+
+
+def test_v1_cannot_create_a_packaged_claude_folder_that_does_not_exist_yet(fake_user):
+    target = fake_user.local / "Packages" / "Claude_new"
+    for attempt in (lambda: server.create_directory(str(target)),
+                    lambda: server.write_text_file(str(target / "a.txt"), "forged")):
+        with pytest.raises(PolicyError, match=WRITE_REFUSALS):
+            attempt()
+    assert not target.exists()
+
+
+def test_v1_writes_in_a_sibling_package_stay_allowed(fake_user):
+    target = fake_user.local / "Packages" / "Other_x" / "a.txt"
+    server.write_text_file(str(target), "ok")
+    assert target.read_text(encoding="utf-8") == "ok"
+
+
+PROFILE_CASES = [
+    ("PowerShell", "profile.ps1"), ("WindowsPowerShell", "profile.ps1"),
+    ("PowerShell", "Microsoft.PowerShell_profile.ps1"), ("WindowsPowerShell", "Microsoft.VSCode_profile.ps1"),
+    ("POWERSHELL", "PROFILE.PS1"), ("windowspowershell", "Profile.Ps1"), ("pOwErShElL", "myprofile.PS1"),
+]
+
+
+@pytest.mark.parametrize("where", ["work", "documents", "c"])
+@pytest.mark.parametrize("folder,name", PROFILE_CASES, ids=[f"{f}-{n}" for f, n in PROFILE_CASES])
+def test_v1_refuses_creating_a_powershell_profile_anywhere(
+        fake_user, work, cdir, monkeypatch, folder, name, where):
+    started = []
+    monkeypatch.setattr(server, "run_scp", lambda *a, **k: started.append(a))
+    root = {"work": work, "documents": fake_user.user / "Documents", "c": cdir}[where]
+    parent = root / "deep" / folder
+    parent.mkdir(parents=True)
+    target = str(parent / name)
+    for attempt in (lambda: server.write_text_file(target, "forged"),
+                    lambda: server.write_text_file(target, "forged", overwrite=True),
+                    lambda: server.ssh_download("any", "r/" + name, target),
+                    lambda: server.ssh_download("any", "r/" + name, str(parent), overwrite=True)):
+        with pytest.raises(PolicyError, match=WRITE_REFUSALS):
+            attempt()
+    assert started == []
+    assert list(parent.iterdir()) == []
+
+
+def test_v1_refuses_a_powershell_profile_whose_folder_does_not_exist_yet(fake_user, work):
+    target = work / "fresh" / "PowerShell" / "profile.ps1"
+    with pytest.raises(PolicyError, match=WRITE_REFUSALS):
+        server.write_text_file(str(target), "forged")
+    assert not target.exists()
+
+
+def test_v1_refuses_a_powershell_profile_reached_through_a_junction(fake_user, work, make_junction):
+    real = work / "PowerShell"
+    real.mkdir()
+    make_junction(work / "alias", real)
+    with pytest.raises(PolicyError, match=WRITE_REFUSALS):
+        server.write_text_file(str(work / "alias" / "profile.ps1"), "forged")
+    assert list(real.iterdir()) == []
+
+
+@pytest.mark.parametrize("relative", [
+    "side docs\\profile.ps1", "PowerShell\\script.ps1", "WindowsPowerShell\\script.ps1",
+    "PowerShell\\Scripts\\profile.ps1", "PowerShellx\\profile.ps1", "My PowerShell\\profile.ps1",
+    "PowerShell\\profile.ps1.txt", "PowerShell\\profile.psm1",
+])
+def test_v1_other_scripts_are_not_refused_by_the_profile_rule(fake_user, work, relative):
+    target = work / relative
+    server.write_text_file(str(target), "ok")
+    assert target.read_text(encoding="utf-8") == "ok"
+
+
+# --------------------------------------------------------------------------- 3: size limits of what gets published
+
+LIMIT = 64 * 1024       # "larger than 64 KiB" is refused
+
+
+def _padded_runs(paths, extra: int):
+    """Lane run ids with ``extra`` more ASCII characters, each of which adds exactly one byte to the JSON."""
+    runs = _runs(paths)
+    runs[0][1] += "x" * extra
+    return runs
+
+
+def test_receipt_size_limit_is_exactly_64_kib_and_an_oversize_one_publishes_nothing(h3, isolated_state):
+    frozen = _freeze(h3)
+    server.h3_receipt_issue(frozen["run_id"], _runs(h3), "a" * 64, "ACCEPTED")
+    first = _receipts(isolated_state)[0]
+    room = LIMIT - first.stat().st_size
+    before = _tree(isolated_state / "h3")
+
+    for _ in range(2):                                  # a retry gets the same refusal, not a replay conflict
+        with pytest.raises(ValueError, match="H3_RECEIPT_TOO_LARGE"):
+            server.h3_receipt_issue(frozen["run_id"], _padded_runs(h3, room + 1), "b" * 64, "ACCEPTED")
+        assert _receipts(isolated_state) == [first]     # no receipt and no temporary file
+        after = _tree(isolated_state / "h3")
+        after.pop("receipts.lock", None)
+        assert after == {k: v for k, v in before.items() if k != "receipts.lock"}
+
+    exact = _padded_runs(h3, room)
+    issued = server.h3_receipt_issue(frozen["run_id"], exact, "b" * 64, "ACCEPTED")
+    assert (isolated_state / "h3" / "receipts" / f"{frozen['run_id']}-{'b' * 64}.json").stat().st_size == LIMIT
+    assert server.h3_receipt_issue(frozen["run_id"], exact, "b" * 64, "ACCEPTED") == issued
+
+
+def test_far_oversize_first_receipt_is_refused_and_no_file_is_published(h3, isolated_state):
+    frozen = _freeze(h3)
+    with pytest.raises(ValueError, match="H3_RECEIPT_TOO_LARGE"):
+        server.h3_receipt_issue(frozen["run_id"], _padded_runs(h3, 4 * LIMIT), "a" * 64, "ACCEPTED")
+    assert _receipts(isolated_state) == []
+
+
+def _manifests(state: Path):
+    folder = state / "h3"
+    return sorted(p.name for p in folder.iterdir() if p.is_file()) if folder.exists() else []
+
+
+def _pad_first_source_path(monkeypatch, first: Path, extra: int):
+    """Lengthen only the recorded path of one source; hashing and policy checks stay real."""
+    real = server._stable_source_bytes
+
+    def padded(raw):
+        safe, data, digest, file_format = real(raw)
+        if safe.name == first.name:
+            safe = Path(str(safe) + "x" * extra)
+        return safe, data, digest, file_format
+
+    monkeypatch.setattr(server, "_stable_source_bytes", padded)
+
+
+def test_manifest_size_limit_is_exactly_64_kib(h3, isolated_state, monkeypatch):
+    base = _freeze(h3)
+    room = LIMIT - (isolated_state / "h3" / f"{base['run_id']}.json").stat().st_size
+    published = _manifests(isolated_state)
+
+    with monkeypatch.context() as patch:
+        _pad_first_source_path(patch, h3[0], room + 1)
+        with pytest.raises(ValueError, match="H3_FREEZE_MANIFEST_TOO_LARGE"):
+            _freeze(h3)
+    assert _manifests(isolated_state) == published      # no manifest and no temporary file
+
+    with monkeypatch.context() as patch:
+        _pad_first_source_path(patch, h3[0], room)
+        exact = _freeze(h3)
+    assert (isolated_state / "h3" / f"{exact['run_id']}.json").stat().st_size == LIMIT
+    assert server.h3_csv_read(exact["run_id"], _digest(h3[1]))["content"].startswith("id,amount")
+
+
+def test_oversize_manifest_from_real_long_paths_is_refused_and_not_published(h3, isolated_state, work):
+    # 30 real paths of more than 2400 UTF-8 bytes each exceed 64 KiB (30 * 2400 = 72000 > 65536).
+    deep = work / "long"
+    for level in range(4):
+        deep = deep / (chr(0x6587 + level) * 200)
+    try:
+        deep.mkdir(parents=True)
+        paths = []
+        for index, source in enumerate(h3):
+            path = deep / source.name
+            path.write_bytes(source.read_bytes())
+            paths.append(path)
+    except OSError as exc:
+        pytest.skip(f"NOT_RUN: long paths unavailable on this volume ({exc.winerror})")
+    assert sum(len(str(p).encode("utf-8")) for p in paths) > LIMIT
+    with pytest.raises(ValueError, match="H3_FREEZE_MANIFEST_TOO_LARGE"):
+        _freeze(paths)
+    assert _manifests(isolated_state) == []
+
+
+# --------------------------------------------------------------------------- 4: a blank signing key is the owner's call
+
+SIGNING_KEY = "h3-gpt-reviewer-ed25519"
+
+
+@pytest.mark.parametrize("leftover", [b"", b"\0", bytes(200)], ids=["empty", "one-zero", "all-zero"])
+def test_blank_signing_key_is_not_replaced(isolated_state, leftover):
+    path = _key_file(isolated_state, SIGNING_KEY)
+    path.write_bytes(leftover)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="H3_SIGNING_KEY_INVALID"):
+            server.h3_receipt_signer_public_key()
+        assert path.read_bytes() == leftover
+    assert [p.name for p in path.parent.iterdir() if p.suffix != ".lock"] == [path.name]
+
+
+@pytest.mark.parametrize("leftover", [b"", bytes(200)], ids=["empty", "all-zero"])
+def test_issue_with_a_blank_signing_key_fails_and_publishes_no_receipt(h3, isolated_state, leftover):
+    frozen = _freeze(h3)
+    path = _key_file(isolated_state, SIGNING_KEY)
+    path.write_bytes(leftover)
+    with pytest.raises(RuntimeError, match="H3_SIGNING_KEY_INVALID"):
+        server.h3_receipt_issue(frozen["run_id"], _runs(h3), "a" * 64, "ACCEPTED")
+    assert path.read_bytes() == leftover
+    assert _receipts(isolated_state) == []
+    path.rename(path.with_name("moved-by-owner"))           # the owner's decision restores signing
+    _verify(server.h3_receipt_issue(frozen["run_id"], _runs(h3), "a" * 64, "ACCEPTED"))
+
+
+# --------------------------------------------------------------------------- 5: parser dependency versus bad input
+
+def _wrap_worker(tmp_path, monkeypatch, *, block_pypdf: bool) -> None:
+    """Start the REAL worker file in the real child, optionally with ``import pypdf`` made to fail there."""
+    real = str(Path(server.__file__).with_name("pdf_worker.py"))
+    fake = tmp_path / "wrapped" / "personal_dc"
+    fake.mkdir(parents=True)
+    lines = ["import runpy, sys"]
+    if block_pypdf:
+        lines.append("sys.modules['pypdf'] = None")
+    lines.append(f"runpy.run_path({real!r}, run_name='__main__')")
+    (fake / "pdf_worker.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    monkeypatch.setattr(server, "__file__", str(fake / "server.py"))
+
+
+def test_missing_pypdf_in_the_child_is_reported_as_a_missing_dependency(h3, tmp_path, monkeypatch):
+    run_id, digest = _frozen_pdf(h3, ["Invoice 42"])
+    with monkeypatch.context() as patch:
+        _wrap_worker(tmp_path, patch, block_pypdf=True)
+        for _ in range(2):                              # the parser slot is released after the failure
+            with pytest.raises(RuntimeError, match="^PDF_PARSER_DEPENDENCY_MISSING$"):
+                server.h3_pdf_read(run_id, digest)
+    assert server.h3_pdf_read(run_id, digest)["pages"][0]["text"].strip() == "Invoice 42"
+
+
+def test_the_worker_wrapper_itself_does_not_break_parsing(h3, tmp_path, monkeypatch):
+    run_id, digest = _frozen_pdf(h3, ["Invoice 42"])
+    _wrap_worker(tmp_path, monkeypatch, block_pypdf=False)
+    assert server.h3_pdf_read(run_id, digest)["pages"][0]["text"].strip() == "Invoice 42"
+
+
+@pytest.mark.parametrize("content", [b"%PDF-1.7\ngarbage", b"not a pdf at all"], ids=["broken-body", "no-header"])
+def test_corrupt_pdf_is_still_a_parser_failure(h3, content):
+    bad = h3[0].with_name("bad.pdf")
+    bad.write_bytes(content)
+    frozen = _freeze([*h3[:29], bad])
+    with pytest.raises(RuntimeError, match="^PDF_PARSER_FAILED$"):
+        server.h3_pdf_read(frozen["run_id"], _digest(bad))
+
+
+# --------------------------------------------------------------------------- 2b: junctioned PowerShell folders
+
+@pytest.mark.parametrize("folder", ["PowerShell", "WindowsPowerShell", "POWERSHELL"])
+def test_junction_named_powershell_to_another_folder_refuses_profiles(fake_user, work, make_junction, folder):
+    real = work / "dotfiles"
+    real.mkdir()
+    keep = real / "Microsoft.PowerShell_profile.ps1"
+    keep.write_text("original", encoding="utf-8")
+    make_junction(work / folder, real)
+    link = str(work / folder)
+    for attempt in (
+            lambda: server.write_text_file(link + "\\profile.ps1", "forged"),
+            lambda: server.write_text_file(link + "\\" + keep.name, "forged", overwrite=True),
+            lambda: server.replace_text(link + "\\" + keep.name, "original", "forged"),
+            lambda: server.create_directory(link + "\\profile.ps1")):
+        with pytest.raises(PolicyError, match="AGENT_OR_STARTUP_LOCATION_PROTECTED"):
+            attempt()
+    assert keep.read_text(encoding="utf-8") == "original"
+    assert [p.name for p in real.iterdir()] == [keep.name]
+
+
+DEFAULT_PROFILE_FOLDERS = [(documents, folder) for documents in ("Documents", "OneDrive\\Documents")
+                           for folder in ("PowerShell", "WindowsPowerShell")]
+
+
+def _redirected_profile_folder(fake_user, work, make_junction, documents, folder) -> Path:
+    """<isolated home>\\<documents>\\<folder> is a junction to a differently named folder."""
+    real = work / "dotfiles"
+    real.mkdir()
+    parent = fake_user.user / documents
+    parent.mkdir(parents=True)
+    make_junction(parent / folder, real)
+    return real
+
+
+@pytest.mark.parametrize("alias", ["direct", "upper"])
+@pytest.mark.parametrize("documents,folder", DEFAULT_PROFILE_FOLDERS)
+def test_profile_in_the_target_of_a_default_folder_junction_is_refused_by_target_path(
+        fake_user, work, make_junction, documents, folder, alias):
+    real = _redirected_profile_folder(fake_user, work, make_junction, documents, folder)
+    keep = real / "profile.ps1"
+    keep.write_text("original", encoding="utf-8")
+    base = str(real).upper() if alias == "upper" else str(real)
+    new = base + "\\Microsoft.PowerShell_profile.ps1"
+    for attempt in (
+            lambda: server.write_text_file(base + "\\profile.ps1", "forged", overwrite=True),
+            lambda: server.replace_text(base + "\\profile.ps1", "original", "forged"),
+            lambda: server.write_text_file(new, "forged"),
+            lambda: server.create_directory(new)):
+        with pytest.raises(PolicyError, match="AGENT_OR_STARTUP_LOCATION_PROTECTED"):
+            attempt()
+    assert keep.read_text(encoding="utf-8") == "original"
+    assert [p.name for p in real.iterdir()] == ["profile.ps1"]
+
+
+@pytest.mark.parametrize("documents,folder", DEFAULT_PROFILE_FOLDERS)
+def test_ordinary_files_in_the_target_of_a_default_folder_junction_stay_writable(
+        fake_user, work, make_junction, documents, folder):
+    real = _redirected_profile_folder(fake_user, work, make_junction, documents, folder)
+    for relative in ("script.ps1", "notes.txt", "profile.ps1.txt", "Modules\\profile.ps1"):
+        target = real / relative
+        server.write_text_file(str(target), "one")
+        server.replace_text(str(target), "one", "two")
+        server.write_text_file(str(target), "three", overwrite=True)
+        assert target.read_text(encoding="utf-8") == "three"
+    server.create_directory(str(real / "newdir"))
+    assert (real / "newdir").is_dir()
+    beside = work / "dotfiles-old" / "profile.ps1"         # a sibling of the target is not the target
+    server.write_text_file(str(beside), "ok")
+    assert beside.read_text(encoding="utf-8") == "ok"

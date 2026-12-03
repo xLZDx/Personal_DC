@@ -256,18 +256,24 @@ def _h3_quarantine(path: Path, reason: str) -> None:
     record("h3.file.quarantine", "OK", file=path.name, moved_to=aside.name, reason=reason)
 
 
-def _h3_load_key(name: str, generate: Callable[[], bytes], invalid_code: str) -> bytes:
+def _h3_load_key(name: str, generate: Callable[[], bytes], invalid_code: str,
+                 recover_blank: bool = True) -> bytes:
     """Load a 32-byte DPAPI-protected key, creating it atomically when absent.
 
-    Recovery: an empty or all-zero file (an interrupted write) never held a key, so it is moved aside and a key
-    is created. Any other unreadable content may be a valid key (for example a DPAPI failure): it is never
-    replaced automatically; the call fails until the owner moves the file aside.
+    Recovery: an empty or all-zero file (an interrupted write) never held a key, so with ``recover_blank`` it is
+    moved aside and a key is created. Any other unreadable content may be a valid key (for example a DPAPI
+    failure): it is never replaced automatically; the call fails until the owner moves the file aside. Without
+    ``recover_blank`` a blank file fails the same way.
     """
     path = secret_path(name)
     with _H3_LOCK:
         path.parent.mkdir(parents=True, exist_ok=True)
         with file_lock(path.with_suffix(".lock")):
             if path.exists() and not path.read_bytes().strip(b"\0"):
+                if not recover_blank:
+                    # A new signing key is a new signer identity: only the owner may decide that.
+                    _h3_audit("h3.key.load", "ERROR", key_name=name, reason=invalid_code)
+                    raise RuntimeError(invalid_code)
                 _h3_quarantine(path, "BLANK_KEY_FILE")
             if not path.exists() and _h3_publish_new(path, dpapi_protect(generate())):
                 record("h3.key.create", "OK", key_name=name)
@@ -327,7 +333,7 @@ def _h3_signing_key():
         )
 
     return Ed25519PrivateKey.from_private_bytes(
-        _h3_load_key("h3-gpt-reviewer-ed25519", generate, "H3_SIGNING_KEY_INVALID"))
+        _h3_load_key("h3-gpt-reviewer-ed25519", generate, "H3_SIGNING_KEY_INVALID", recover_blank=False))
 
 
 def _h3_signer_identity() -> tuple[str, str, bytes]:
@@ -362,6 +368,8 @@ def _parse_pdf_isolated(data: bytes, first_page: int, page_count: int, max_chars
             raise RuntimeError("PDF_PARSER_JOB_ASSIGNMENT_FAILED")
         procs.resume_process(int(process._handle))
         output, _ = process.communicate(input=data, timeout=_H3_PARSER_TIMEOUT_S)
+        if process.returncode == 3:
+            raise RuntimeError("PDF_PARSER_DEPENDENCY_MISSING")
         if process.returncode != 0 or len(output) > _H3_MAX_TEXT_CHARS * 8:
             raise RuntimeError("PDF_PARSER_FAILED")
         try:
@@ -385,6 +393,11 @@ def _parse_pdf_isolated(data: bytes, first_page: int, page_count: int, max_chars
                     process.wait(timeout=5)
         finally:
             job.close()
+            if process is not None:
+                for pipe in (process.stdin, process.stdout):
+                    if pipe is not None:
+                        with contextlib.suppress(OSError):
+                            pipe.close()
 
 
 @_tool(LOCAL_ADDITIVE)
@@ -411,6 +424,8 @@ def h3_evidence_freeze(paths: list[str]) -> dict[str, Any]:
     with _H3_LOCK:
         _H3_STATE.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(record_data, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        if len(payload) > 64 * 1024:  # the reader refuses a larger manifest, so none is ever published
+            raise ValueError("H3_FREEZE_MANIFEST_TOO_LARGE")
         if not _h3_publish_new(target, payload):
             raise FileExistsError("H3_FREEZE_MANIFEST_EXISTS")
     record("h3.pdf.freeze", "OK", run_id=run_id, source_count=30,
@@ -610,6 +625,8 @@ def h3_receipt_issue(freeze_run_id: str, source_runs: list[list[str]],
                     or os.path.normcase(str(safe)) != os.path.normcase(row["path"])):
                 raise ValueError("FROZEN_SOURCE_HASH_MISMATCH")
         data = json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode("ascii")
+        if len(data) > 64 * 1024:  # an exact retry could never read a larger receipt back
+            raise ValueError("H3_RECEIPT_TOO_LARGE")
         if not _h3_publish_new(target, data):
             raise ValueError("H3_RECEIPT_REPLAY_CONFLICT")
     record("h3.receipt.issue", "OK", run_id=freeze_run_id,

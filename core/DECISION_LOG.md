@@ -555,3 +555,12 @@ Durable decisions and evidence only. Newest entries at the bottom. Full per-comm
 * **Evidence:** functional-test-reviewer, isolated state folders: acceptance file 386 passed 10 skipped (8.3 names unavailable); policy, H3, AEVE and ssh files 135 passed; extension files ext06, 13, 14, 18, 40: 327 passed; transfer and gate files 122 passed; ext06 with TEMP on C: 14 passed.
 * **Side effects accepted for now:** no file-tool writes into any `.claude`, `.codex` or `.gemini` folder (also project folders, also v2 and extension); files named `Cookies`, `Local State`, `Web Data` are unreadable anywhere.
 * **NOT_RUN:** full suites, lint, typecheck, live production checks.
+
+## 2026-12-03 -- S9 review round 2 on edbcc6e: decisions and fixes
+* **Evidence:** post-commit verification on edbcc6e: 970 passed, 10 skipped, 0 failed. security-reviewer 0 BLOCKER 1 MAJOR 2 MINOR; python-reviewer 0 BLOCKER/MAJOR 6 MINOR; code-reviewer 0 BLOCKER/MAJOR 1 MINOR. Reviews are static reading.
+* **Decision (orchestrator):** refuse reading the Claude Desktop settings (`%APPDATA%\Claude`, packaged `%LOCALAPPDATA%\Packages\Claude_*`, also refused for write) and `%APPDATA%\tunnel-client`; refuse writing any `*profile.ps1` inside a `PowerShell` or `WindowsPowerShell` folder; refuse an H3 receipt or freeze manifest above 64 KiB before it is published; report a missing `pypdf` as `PDF_PARSER_DEPENDENCY_MISSING`; close the parser pipes; never replace a blank H3 signing key automatically (the manifest key is still recovered). Rejected: regenerating the signing identity with only an audit record.
+* **Deferred to BL-13:** parser thread occupation, virtual-environment parser start, extension search and checksum read refusals.
+
+## 2026-12-03 -- S9: junction bypass of the PowerShell profile refusal found by the tester and closed
+* **Evidence:** functional-test-reviewer on the uncommitted round-two fixes: groups acceptance 468 passed 11 skipped, policy/H3/AEVE/ssh 135, extension 327, transfer and gate 122, 0 failed. A probe wrote `work\PowerShell\profile.ps1` through a junction because the rule saw only the resolved folder name.
+* **Decision:** apply the name rule to the requested path as well as the resolved one, and refuse a profile written into the resolved target of the default `Documents` PowerShell folders. A redirected, junctioned folder elsewhere, written through its target path, stays uncovered.

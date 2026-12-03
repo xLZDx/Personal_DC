@@ -522,3 +522,15 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: config/policy.json allowing all of C: and D: ran in production uncommitted; v1 file tools could overwrite v2 state, approval files and user agent settings. Found by functional-test-reviewer when the change was brought under review.
 - **Root cause**: v1 protected only the home config and logs folders and relied on narrow allowed roots for everything else. Layer that missed it: author, no review of an uncommitted production change; caught by tests.
 - Rule next time: when allowed roots are widened, list every control and secret location that the narrow roots protected implicitly and refuse it explicitly, with a test, before the change runs.
+
+## 2026-12-03 -- A deny list built from one agent missed the settings of the desktop client
+- **Kind**: SHORTCOMING
+- **Facts**: after round 1 the read refusals covered the `.claude`, `.codex` and `.gemini` folders but not `%APPDATA%\Claude` or `%APPDATA%\tunnel-client`; the second security review found it before the push.
+- **Root cause**: the list was built from home dot-folders, not from every location where a client keeps settings. Layer that missed it: author, tests; caught by security-reviewer.
+- Rule next time: build a credential-location list per client from both the home folder and the roaming and local application data folders, and test each entry.
+
+## 2026-12-03 -- A name-based write refusal checked only the resolved path
+- **Kind**: SHORTCOMING
+- **Facts**: the new PowerShell profile refusal compared the parent folder name after resolution, so a junction named PowerShell pointing to another folder let the write through. Found by a functional-test-reviewer probe before commit.
+- **Root cause**: the rule was written against one spelling of the path. Layer that missed it: author; caught by tests.
+- Rule next time: evaluate a name-based path refusal on both the requested and the resolved path, and test it through a junction in each direction.
