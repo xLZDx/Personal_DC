@@ -480,3 +480,21 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: any dumpsys service bare or with a short flag ran without approval; I recorded it as a pre-existing MINOR and sent the sprint to review; GPT-PM showed a documented destructive dump and raised it to MAJOR.
 - **Root cause**: I treated "already on base" as lower severity for the mechanism the task was changing. Layer that missed it: author and four internal reviewers (noted, not escalated); caught by GPT-PM.
 - Rule next time: when a task changes an authorization classifier, every generic fallback in it is in scope; unknown commands, services and flags require approval.
+
+## 2026-12-03 -- Retrospective S5: read-only diagnostics and forwarder reuse
+- **Kind**: SUCCESS
+- **Facts**: S5 shipped in two GPT-PM rounds; named test files found three classifier defects before commit and GPT-PM found one MAJOR; deployed and checked on both phones.
+- **Root cause** (why it worked): tests were written from the criteria and the approval was bound to the exact head. Weak spot: a generic dumpsys fallback was noted by reviewers and not escalated.
+- Rule next time: after deploying a classifier change, repeat one allowed and one refused command on a real device.
+
+## 2026-12-03 -- A runtime pinned under a temp folder disappears
+- **Kind**: FAILURE
+- **Facts**: the AEVE alias named a worktree under D:\Temp; the folder vanished and every AEVE call failed with a masked AEVE_RUNTIME_INITIALIZE_FAILED. S4 deployed the bridge and recorded the failure without investigating it.
+- **Root cause**: a production dependency was placed in a temporary location and nothing checked that configured aliases exist. Layer that missed it: author of the alias, deploy smoke (it did not require AEVE).
+- Rule next time: production configuration never points into a temp folder, and a deploy check confirms every configured runtime path exists and is allowed by the committed policy.
+
+## 2026-12-03 -- I proved a config fix against uncommitted production configuration
+- **Kind**: FAILURE
+- **Facts**: I pointed the AEVE alias at `D:\AEVE_runtime`, saw the live call succeed and reported it fixed; with the committed config/policy.json the path is outside allowed_roots and the same masked error returns. Found by functional-test-reviewer before commit; all 23 existing bridge tests passed because they patch the configuration.
+- **Root cause**: the live backend reads a main checkout whose policy.json has an uncommitted widening, and I did not compare it with the committed file. Layer that missed it: author.
+- Rule next time: verify a configuration change against the committed files in a clean worktree, not only against the running checkout.
