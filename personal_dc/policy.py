@@ -44,6 +44,21 @@ def syntactic_check(raw: str | Path) -> None:
             raise PolicyError("RESERVED_DEVICE_NAME_NOT_ALLOWED")
 
 
+# Deployed Personal DC v2.2 extension runtime (the code a running backend imports).
+EXTENSION_RUNTIME = Path("D:/Personal_DC_Ext_runtime")
+# The production gateway checkout: its config and logs stay protected when the running home is elsewhere.
+PRODUCTION_HOME = Path("D:/Repo/Personal_DC")
+
+
+def state_protected(v2_state: Path) -> list[Path]:
+    """Private locations v2 (``winops.common.safe_path``) refuses entirely; v1 refuses writes to them."""
+    paths = [v2_state, Path.home() / ".claude", Path.home() / ".ssh"]
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        paths.append(Path(local) / "Personal_DC")
+    return [p.resolve(strict=False) for p in paths]
+
+
 class Policy:
     def __init__(self) -> None:
         cfg = policy_config()
@@ -62,6 +77,27 @@ class Policy:
         # The gateway's own control files are never writable through the model-facing file tools.
         base = home()
         self.write_protected = [(base / "config").resolve(strict=False), (base / "logs").resolve(strict=False)]
+        local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+        state_override = os.environ.get("PDC_V2_STATE_DIR")
+        state = Path(state_override) if state_override else local / "Personal_DC_V2"
+        # Production's H3 state stays unreadable too when an override points the running state elsewhere.
+        h3_dirs = [state / "h3", local / "Personal_DC_V2" / "h3"]
+        self.internal_protected = [p.resolve(strict=False) for p in h3_dirs]
+        # Write-only refusal. The default state folders stay listed when an override is set: the extension backend
+        # pins PDC_V2_STATE_DIR to its own folder and must still not write production's. (pdc_ext is not imported
+        # here: importing it re-pins the state directory.)
+        others = [local / "Personal_DC_V2", local / "Personal_DC", local / "Personal_DC_Ext", EXTENSION_RUNTIME,
+                  PRODUCTION_HOME / "config", PRODUCTION_HOME / "logs"]
+        ext_override = os.environ.get("PDC_EXT_STATE_DIR")
+        if ext_override:
+            others.append(Path(ext_override))
+        self.state_write_protected = [*state_protected(state), *(p.resolve(strict=False) for p in others)]
+        # Windows system files stay readable but are never writable (owner's access requirement).
+        windows = Path(os.environ.get("SystemRoot") or os.environ.get("WINDIR") or "C:/Windows")
+        # Same prefixes v2 refuses (winops.common protected_write_prefixes).
+        system = [windows, Path("C:/Windows"), Path("C:/Program Files"), Path("C:/Program Files (x86)"),
+                  Path("C:/ProgramData")]
+        self.system_write_protected = [p.resolve(strict=False) for p in system]
 
     @staticmethod
     def _inside(candidate: Path, root: Path) -> bool:
@@ -75,6 +111,8 @@ class Policy:
         path = Path(raw).expanduser().resolve(strict=False)
         if not any(self._inside(path, root) for root in self.allowed_roots):
             raise PolicyError(f"Path is outside allowed roots: {path}")
+        if any(self._inside(path, root) for root in self.internal_protected):
+            raise PolicyError("PERSONAL_DC_INTERNAL_STATE_PROTECTED")
 
         parts = {part.casefold() for part in path.parts}
         blocked = sorted(parts & self.protected_components)
@@ -89,7 +127,16 @@ class Policy:
             raise PolicyError(f"Credential material is blocked: {path.suffix}")
         if write and any(self._inside(path, root) for root in self.write_protected):
             raise PolicyError("GATEWAY_CONTROL_PATH_PROTECTED")
+        if write and any(self._inside(path, root) for root in self.state_write_protected):
+            raise PolicyError("PROTECTED_LOCATION")
+        if write and any(self._inside(path, root) for root in self.system_write_protected):
+            raise PolicyError("PROTECTED_WINDOWS_LOCATION")
         return path
+
+    def is_internal_path(self, raw: str | Path) -> bool:
+        """Identify service-owned state so directory listings never expose its contents."""
+        path = Path(raw).expanduser().resolve(strict=False)
+        return any(self._inside(path, root) for root in self.internal_protected)
 
     def ssh_target(self, alias: str) -> dict:
         """Return the configured SSH target for an alias. Only aliases in policy.json `ssh_hosts` are reachable."""

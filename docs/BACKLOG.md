@@ -69,3 +69,24 @@
 - **Finding:** The running backend still answers from the cached root `D:\AEVE_runtime\6787c8db`, where a copy of the clone is kept for that reason.
 - **Recommended action:** After the next restart, call bridged `aeve_tools_list` and require `project_root` to equal `D:\Repo\AEVE_runtime\6787c8db`; only then remove the copy.
 - **Acceptance:** The recorded response shows the new root and `COMPLETE`.
+
+## BL-10 — Register the extension tasks with Normal priority
+
+- **State:** Open. The live tasks were set to priority 4 by hand on 2026-12-03.
+- **Finding:** The registration procedure leaves the Task Scheduler default (7, BelowNormal), so a re-registration brings the slowdown back.
+- **Recommended action:** Set priority 4 wherever the extension tasks are registered and document it.
+- **Acceptance:** A test or recorded query shows priority 4 after a fresh registration.
+
+## BL-11 — Residual write routes around the v1 protected list
+
+- **State:** Open. Found by functional-test-reviewer in sprint S9 (2026-12-03).
+- **Finding:** command and process execution tools can write anywhere by running code (launch approval is off by default; unmediated execution is what the owner asked for). `git_push` checks the project for read only; `deployment_apply` install_dir and the 1C `.vrd` repair and rollback writes use their own root lists; a junction inside a protected folder that points outside resolves outside and is accepted; 8.3 short-name variants were not testable on this host.
+- **Recommended action:** Route the remaining file-writing tools through the shared protected list; record execution tools as outside the path boundary unless a dedicated backend account is introduced.
+- **Acceptance:** A test per route shows the refusal, or the limitation is recorded in the user guide.
+
+## BL-12 — Isolate the H3 evidence tests and fix the baseline lifecycle failures
+
+- **State:** Open. Found in sprint S9 (2026-12-03).
+- **Finding:** `tests/test_h3_pdf_evidence.py` redirects the H3 state but not the manifest key; some `tests_phase03/test_binary_transfer.py` tests use the real audit state. Three `tests_winops/test_process_lifecycle.py` tests fail on origin/main in this agent shell.
+- **Recommended action:** Add a state-isolating fixture; run the lifecycle tests outside a parent job and diagnose.
+- **Acceptance:** The tests leave the real state folders untouched without environment overrides; the lifecycle file passes or has a recorded cause.

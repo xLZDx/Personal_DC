@@ -42,7 +42,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from personal_dc.policy import CREDENTIAL_SUFFIXES, Policy, PolicyError
+from personal_dc.policy import CREDENTIAL_SUFFIXES, Policy, PolicyError, state_protected
 
 READ_ONLY = "read_only"
 WORKSPACE_WRITE = "workspace_write"
@@ -445,7 +445,7 @@ _DEFAULT_CONFIG: dict[str, Any] = {
                         "C:\\Program Files\\nodejs"],
     "limits": {"max_managed_processes": 8, "max_output_bytes_per_stream": 8388608,
                "max_timeout_s": 3600, "max_process_lifetime_s": 86400, "default_timeout_s": 60,
-               "max_page_bytes": 65536, "max_download_bytes": 104857600, "process_retention_days": 14,
+               "max_page_bytes": 65536, "max_download_bytes": 1073741824, "process_retention_days": 14,
                "plan_max_age_s": 86400},
     "service_allowlist": [],
     "service_denylist_extra": [],
@@ -495,11 +495,7 @@ def limit(name: str) -> int:
 
 # -------------------------------------------------------------- path safety
 def _state_protected() -> list[Path]:
-    paths = [state_dir(), Path.home() / ".claude", Path.home() / ".ssh"]
-    local = os.environ.get("LOCALAPPDATA")
-    if local:
-        paths.append(Path(local) / "Personal_DC")
-    return [p.resolve(strict=False) for p in paths]
+    return state_protected(state_dir())
 
 
 def _is_under(path: Path, root: Path) -> bool:

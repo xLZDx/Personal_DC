@@ -1,8 +1,7 @@
 {
   "allowed_roots": [
-    "D:\\Repo",
-    "D:\\Downloads\\gemeni videos",
-    "D:\\Temp"
+    "C:\\",
+    "D:\\"
   ],
   "protected_components": [".git", ".ssh", ".aws", ".azure", ".gnupg"],
   "protected_names": [
@@ -11,7 +10,10 @@
     "id_ed25519",
     "credentials",
     "credentials.json",
-    "secrets.json"
+    "secrets.json",
+    ".credentials.json",
+    ".claude.json",
+    "hosts.yml"
   ],
   "allowed_executables": [
     "git",

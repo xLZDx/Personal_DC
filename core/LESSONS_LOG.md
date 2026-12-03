@@ -510,3 +510,15 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the silent-failure-hunter delta review stopped writing at 15:35 and never reported; I kept answering that I was waiting until the operator asked at about 17:00 whether I had fallen asleep. A resume message did not revive it; a fresh run finished in two minutes.
 - **Root cause**: I relied on the completion notification and did not check whether the agent was still writing. Layer that missed it: author (orchestrator); caught by the operator.
 - Rule next time: when waiting for a background agent, arm a watchdog on its log modification time and start a fresh run when it goes idle without a report.
+
+## 2026-12-03 -- A service started by Task Scheduler runs below normal priority by default
+- **Kind**: SHORTCOMING
+- **Facts**: the extension tasks were registered with the default priority 7; under full CPU load child processes started several times slower and client timeouts fired. The live checks of earlier sprints did not measure latency.
+- **Root cause**: task registration never set the priority. Layer that missed it: author, tests, reviewers; caught by the operator.
+- Rule next time: set an explicit priority when registering a service task and measure the latency of one child process in the live check.
+
+## 2026-12-03 -- Widening allowed roots exposed the gateway's own files
+- **Kind**: FAILURE
+- **Facts**: config/policy.json allowing all of C: and D: ran in production uncommitted; v1 file tools could overwrite v2 state, approval files and user agent settings. Found by functional-test-reviewer when the change was brought under review.
+- **Root cause**: v1 protected only the home config and logs folders and relied on narrow allowed roots for everything else. Layer that missed it: author, no review of an uncommitted production change; caught by tests.
+- Rule next time: when allowed roots are widened, list every control and secret location that the narrow roots protected implicitly and refuse it explicitly, with a test, before the change runs.

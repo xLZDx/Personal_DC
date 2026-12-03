@@ -30,8 +30,9 @@ from personal_dc.policy import Policy, PolicyError
 from personal_dc.projects import all_projects, project_path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-# The first location chosen for the pinned clone; verification showed the repository's path policy refuses it.
-REJECTED_CLONE = r"D:\AEVE_runtime\6787c8db"
+# The access contract allows all of C: and D:, so this lies on another drive letter. Refusal is a comparison of
+# the resolved path with the allowed roots, so the drive does not have to exist.
+OUTSIDE_ALLOWED_DRIVES = r"Z:\AEVE_runtime\6787c8db"
 # A temporary snapshot placed here vanished and caused the outage.
 VOLATILE_ROOT = PureWindowsPath(r"D:\Temp")
 
@@ -106,9 +107,9 @@ class AeveAliasPolicyTests(unittest.TestCase):
             config.load_json("aeve_bridge.json")["expected_aeve_source_tree_sha256"],
         )
 
-    def test_configured_policy_refuses_the_rejected_clone_location(self) -> None:
+    def test_configured_policy_refuses_a_location_outside_the_allowed_drives(self) -> None:
         with self.assertRaisesRegex(PolicyError, "outside allowed roots"):
-            Policy().resolve_path(REJECTED_CLONE)
+            Policy().resolve_path(OUTSIDE_ALLOWED_DRIVES)
 
 
 if __name__ == "__main__":

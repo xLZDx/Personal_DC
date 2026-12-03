@@ -19,6 +19,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -34,7 +35,8 @@ _WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=True,
                          idempotentHint=False, openWorldHint=False)
 _READ = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 _LOCK = threading.RLock()
-_MAX_SIZE = 25 * 1024 * 1024
+_MAX_SIZE = 1024 * 1024 * 1024
+_MIN_FREE_AFTER_UPLOAD = 256 * 1024 * 1024
 _MAX_CHUNK = 64 * 1024
 _MAX_DOWNLOAD_CHUNK = 192 * 1024
 _MAX_OPEN_UPLOADS = 16
@@ -101,7 +103,7 @@ def _purge_stale() -> None:
 def binary_upload_begin(path: str, total_bytes: int, sha256: str) -> dict[str, Any]:
     """Begin a bounded private file transfer; no data is published yet.
 
-    Supports an inert .zip/.pdf/image or office file. Maximum 25 MiB.
+    Supports an inert .zip/.pdf/image or office file. Maximum 1 GiB.
     Use binary_upload_chunk and binary_upload_finish to complete.
     """
     dest = _target(path)
@@ -113,8 +115,20 @@ def binary_upload_begin(path: str, total_bytes: int, sha256: str) -> dict[str, A
         if dest.exists():
             raise FileExistsError("TARGET_EXISTS_NO_OVERWRITE")
         _purge_stale()
-        if len(list(_root().glob("*.json"))) >= _MAX_OPEN_UPLOADS:
+        open_uploads = list(_root().glob("*.json"))
+        if len(open_uploads) >= _MAX_OPEN_UPLOADS:
             raise PolicyError("TOO_MANY_OPEN_UPLOADS")
+        # Reserve capacity for this and existing incomplete uploads in the staging volume.
+        # This is advisory against concurrent non-DC disk writes; every chunk still checks free space.
+        pending = 0
+        for existing in open_uploads:
+            try:
+                item = _load_meta(existing)
+                pending += max(0, int(item["size"]) - int(item["written"]))
+            except (OSError, ValueError, TypeError, PolicyError):
+                raise PolicyError("UPLOAD_METADATA_INVALID") from None
+        if shutil.disk_usage(_root()).free - pending - total_bytes < _MIN_FREE_AFTER_UPLOAD:
+            raise PolicyError("INSUFFICIENT_STAGING_SPACE")
         uid = secrets.token_hex(16)
         meta, part = _paths(uid)
         payload = {"dest": str(dest), "size": total_bytes, "sha256": sha256, "written": 0}
@@ -144,6 +158,8 @@ def binary_upload_chunk(upload_id: str, offset: int, data_base64: str) -> dict[s
             raise PolicyError("UPLOAD_OFFSET_MISMATCH")
         if current + len(chunk) > data["size"]:
             raise PolicyError("UPLOAD_SIZE_OVERFLOW")
+        if shutil.disk_usage(_root()).free - len(chunk) < _MIN_FREE_AFTER_UPLOAD:
+            raise PolicyError("INSUFFICIENT_STAGING_SPACE")
         with part.open("ab") as f:
             f.write(chunk)
             f.flush()
@@ -199,6 +215,8 @@ def binary_upload_finish(upload_id: str) -> dict[str, Any]:
         if part.stat().st_size != data["size"] or data["written"] != data["size"]:
             raise PolicyError("UPLOAD_INCOMPLETE")
         dest.parent.mkdir(parents=True, exist_ok=True)
+        if shutil.disk_usage(dest.parent).free - data["size"] < _MIN_FREE_AFTER_UPLOAD:
+            raise PolicyError("INSUFFICIENT_DESTINATION_SPACE")
         _target(str(dest))                              # re-check the parent chain just before publication
         tmp = dest.with_name("." + dest.name + "." + secrets.token_hex(4) + ".pdc-part")
         digest = hashlib.sha256()
