@@ -75,8 +75,11 @@ class Forwarder:
         self._auth = f"Bearer {token}".encode("ascii")
         self._upstream = upstream
         # trust_env=False: never route the injected credential through HTTP(S)_PROXY / ALL_PROXY / NO_PROXY.
+        # No idle connection reuse: the backend closes idle connections after 5 s, the same as httpx's default pool
+        # expiry, and a request written to a connection being closed fails. It is never resent (not idempotent).
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=300.0), follow_redirects=False,
-                                         trust_env=False, transport=transport)
+                                         trust_env=False, transport=transport,
+                                         limits=httpx.Limits(max_connections=100, max_keepalive_connections=0))
         # Browser-origin defence (DNS rebinding): the backend never sees the original Host/Origin, so they are
         # judged here. Extra tunnel authorities are an owner decision (PDC_EXT_PROXY_ALLOWED_HOSTS/_ORIGINS).
         self._hosts = {h.lower() for h in (allowed_hosts if allowed_hosts is not None
