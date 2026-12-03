@@ -40,3 +40,17 @@ The code of these stories landed in commits that named another story of the spri
 | EXT-07 | 8c459d6 (mod_desktop), fe91d7e (panel refusal), 205ad09, dea931f | tests_ext/test_ext14_round3_regressions.py desktop section only (chords, shell windows, desktop_input_apps, FOREGROUND_CHANGED); no desktop tests in test_ext13 | smoke desktop_windows, desktop_screenshot (both monitors), clipboard_read; win / ctrl+shift+esc refused live |
 | EXT-08 | 8c459d6 (mod_system) | no module-level unit test of mod_system (gate approval rules are tested generically in test_ext03_gate.py with probe tools); evidence is the live smoke only | smoke hardware_inventory, registry_read, registry_sam_refused, scheduled_tasks, startup_items, process_kill_needs_approval |
 | EXT-10 | da60685 (server, BearerGuard), 8c459d6, 205ad09, dea931f (rate limits) | test_ext13/test_ext14 BearerGuard sections | raw-noauth 401/401/200; 97 tools listed; production PIDs 34940/53740 unchanged |
+
+## Sprint S7: AEVE per-tool success contracts (finding PM-S6-01)
+
+Task PDC-AEVE-02, risk local, branch `sprint/s7`.
+
+| Criterion | Statement |
+|---|---|
+| V1 | successful `aeve.routes.list`, `aeve.profile.get`, `aeve.profiles.compose` (status `AVAILABLE`) are returned unchanged and audited OK |
+| V2 | successful `aeve.profiles.list` (status `UNREPORTED`, payload `e12.profiles.v1` without a status) is returned unchanged and audited OK |
+| V3 | a long serialized profile bundle is not truncated on success |
+| V4 | `AVAILABLE` or `UNREPORTED` outside the listed tool, with a broken envelope or a wrong payload, stays an error or unknown outcome |
+| V5 | failures, unknown outcomes, `COMPLETE` successes and non-AEVE tools classify as before; existing tests unchanged |
+
+Not in scope: live `aeve.task.begin`, restart or deployment of production services.

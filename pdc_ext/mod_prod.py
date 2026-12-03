@@ -262,23 +262,27 @@ def _call_production(tool: str, arguments: dict[str, Any], read_timeout_s: float
                        and isinstance(c.get("text"), str)), None) if isinstance(content, list) else None
     if result.get("isError"):
         return _error(first_text if first_text is not None else "tool error")
+    requested = arguments.get("tool_name")  # the AEVE tool asked for; only aeve_tools_call has it
     structured = result.get("structuredContent")
     if isinstance(structured, dict):
-        return _normalize_outcome(tool, structured)
+        return _normalize_outcome(tool, structured, requested)
     if first_text is not None:
         try:
             parsed = json.loads(first_text)
         except ValueError:
             return _normalize_outcome(tool, {"text": first_text})
-        return _normalize_outcome(tool, parsed if isinstance(parsed, dict) else {"result": parsed})
+        return _normalize_outcome(tool, parsed if isinstance(parsed, dict) else {"result": parsed}, requested)
     return _normalize_outcome(tool, {"text": ""})
 
 
 # --- outcome normalisation: transport success is not execution success -------------------------------------
 # Production vocabulary (personal_dc/aeve_bridge.py:471-595, server.py aeve_tools_list/aeve_tools_call): the
-# AEVE tools return a top-level ``status`` that is COMPLETE only on success; BLOCKED / BUSY / ERROR / TIMEOUT /
-# INVALID are failures and UNREPORTED / UNKNOWN (and a QUARANTINED / UNCERTAIN bridge) mean the outcome is not
-# known. ``operation_status`` NOT_RUN means nothing ran. The h3_*, health, list_projects, recent_audit_log
+# AEVE tools return a top-level ``status``. COMPLETE is success; BLOCKED / BUSY / ERROR / TIMEOUT / INVALID are
+# failures and UNREPORTED / UNKNOWN (and a QUARANTINED / UNCERTAIN bridge) mean the outcome is not known.
+# For aeve_tools_call the status is copied from the AEVE tool's own JSON payload (UNREPORTED when it has none),
+# and some AEVE tools of the pinned runtime (src/aeve/profile_runtime.py) succeed without saying COMPLETE:
+# those are listed one by one in _AEVE_SUCCESS. A PARTIAL aeve.project.snapshot (incomplete coverage) is
+# deliberately not a success. ``operation_status`` NOT_RUN means nothing ran. The h3_*, health, list_projects, recent_audit_log
 # and run_project_tests tools raise on failure (they arrive as isError) and have no success status field; the
 # raw process shape of run_project_tests (exit_code / timed_out) is classified by gate._result_status.
 _AEVE_TOOLS = frozenset({"aeve_tools_list", "aeve_tools_call"})
@@ -286,6 +290,14 @@ _UNKNOWN_STATUSES = frozenset({"UNREPORTED", "UNKNOWN", "UNCERTAIN", "QUARANTINE
 _UPSTREAM_MAX_STR = 2000
 _UPSTREAM_MAX_ITEMS = 25
 _UPSTREAM_MAX_DEPTH = 6
+# AEVE tool -> (status the bridge reports on success, payload schema_version, payload fields and their types).
+# A status of UNREPORTED stands for a payload that carries no ``status`` at all.
+_AEVE_SUCCESS: dict[str, tuple[str, str, dict[str, type]]] = {
+    "aeve.routes.list": ("AVAILABLE", "e12.routes.v2", {"routes": list, "catalog_sha256": str}),
+    "aeve.profile.get": ("AVAILABLE", "e12.profile-contract.v2", {"contract_utf8": str, "contract_sha256": str}),
+    "aeve.profiles.compose": ("AVAILABLE", "e12.profile-bundle.v3", {"bundle": list, "composition_sha256": str}),
+    "aeve.profiles.list": ("UNREPORTED", "e12.profiles.v1", {"profiles": list, "count": int}),
+}
 
 
 def _bounded(value: Any, depth: int = 0) -> Any:
@@ -307,10 +319,43 @@ def _upper(value: Any) -> str | None:
     return value.strip().upper() if isinstance(value, str) and value.strip() else None
 
 
-def _normalize_outcome(tool: str, result: dict[str, Any]) -> dict[str, Any]:
+def _listed_success(result: dict[str, Any], requested: Any) -> bool:
+    """True only when an aeve_tools_call result fully matches the success contract of the AEVE tool asked for:
+    a clean bridge envelope for that same tool, and one JSON payload of the expected schema and status."""
+    contract = _AEVE_SUCCESS.get(requested) if isinstance(requested, str) else None
+    if contract is None:
+        return False
+    status, schema, fields = contract
+    envelope = {"tool_name": requested, "status": status, "operation_status": status,
+                "bridge_status": "COMPLETE", "transport_status": "RECEIVED", "mcp_result_status": "COMPLETE"}
+    if any(result.get(k) != v for k, v in envelope.items()) or result.get("isError") not in (None, False) \
+            or "error" in result:
+        return False
+    content = result.get("content")
+    if not (isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict)
+            and content[0].get("type") == "text" and isinstance(content[0].get("text"), str)):
+        return False
+    try:
+        payload = json.loads(content[0]["text"])
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(payload, dict) or payload.get("schema_version") != schema or "error" in payload:
+        return False
+    if status == "UNREPORTED":
+        if "status" in payload:
+            return False
+    elif payload.get("status") != status:
+        return False
+    return all(type(payload.get(name)) is kind for name, kind in fields.items())
+
+
+def _normalize_outcome(tool: str, result: dict[str, Any], requested: Any = None) -> dict[str, Any]:
     """Map an application-level failure that production returned as a normal result to UPSTREAM_ERROR, and an
-    undeterminable outcome to UPSTREAM_OUTCOME_UNKNOWN; a clean success is returned unchanged."""
+    undeterminable outcome to UPSTREAM_OUTCOME_UNKNOWN; a clean success is returned unchanged. ``requested`` is
+    the AEVE tool name of an aeve_tools_call; without it only COMPLETE counts as success."""
     if tool not in _AEVE_TOOLS:
+        return result
+    if tool == "aeve_tools_call" and _listed_success(result, requested):
         return result
     status = _upper(result.get("status"))
     op_status = _upper(result.get("operation_status"))

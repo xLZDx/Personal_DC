@@ -480,3 +480,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: any dumpsys service bare or with a short flag ran without approval; I recorded it as a pre-existing MINOR and sent the sprint to review; GPT-PM showed a documented destructive dump and raised it to MAJOR.
 - **Root cause**: I treated "already on base" as lower severity for the mechanism the task was changing. Layer that missed it: author and four internal reviewers (noted, not escalated); caught by GPT-PM.
 - Rule next time: when a task changes an authorization classifier, every generic fallback in it is in scope; unknown commands, services and flags require approval.
+
+## 2026-12-03 -- Successful AEVE calls were classified as failures by the extension bridge (PM-S6-01)
+- **Kind**: FAILURE
+- **Facts**: the S4 outcome mapping accepted only status COMPLETE; the pinned AEVE runtime reports AVAILABLE for routes.list, profile.get and profiles.compose and no status for profiles.list, so these successes became UPSTREAM_ERROR or UPSTREAM_OUTCOME_UNKNOWN with strings cut to 2000 characters. Inherited defect, recorded by GPT-PM during S6.
+- **Root cause**: the success vocabulary was taken from the bridge envelope only, and the fake production answers in the tests carried a hand-written COMPLETE status instead of shapes produced by the real runtime. Layer that missed it: author, tests, S4 reviewers and S4 GPT-PM rounds.
+- Rule next time: when mapping another component's outcomes, list every success status per operation from its source, and build the test fixtures from responses the real producer generates.
