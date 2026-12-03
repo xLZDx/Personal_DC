@@ -556,6 +556,8 @@ def safe_path(raw: str | Path, *, write: bool = False, extra_roots: list[str] | 
         if parts & policy.protected_components or name in policy.protected_names or name.startswith(".env") \
                 or resolved.suffix.casefold() in CREDENTIAL_SUFFIXES:
             raise PolicyError("PROTECTED_PATH")
+        if write and policy.is_agent_or_startup_path(resolved):
+            raise PolicyError("AGENT_OR_STARTUP_LOCATION_PROTECTED")
     for protected in _state_protected():
         if _is_under(resolved, protected):
             raise PolicyError("PROTECTED_LOCATION")

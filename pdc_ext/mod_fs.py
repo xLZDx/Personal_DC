@@ -25,6 +25,7 @@ from .scope import (NAMESPACE_LOCK, _on_c_drive, copy_file_new, deny_c_delete, e
                     scoped_walk, temp_beside, write_bytes_new, write_reservation)
 
 import personal_dc.server as v1
+from personal_dc.policy import extension_mediated
 from dc_v2 import binary_transfer as bt
 
 MAX_SEARCH = 2000
@@ -91,7 +92,8 @@ def replace_text(path: str, old: str, new: str, expected_replacements: int = 1,
     deny_c_delete(p)  # open owner mode: an in-place edit destroys the old content
     with write_reservation(p):  # PM-S1-08-R4: held through the in-place modification
         _pre_publish(p)
-        return v1.replace_text(path, old, new, expected_replacements)
+        with extension_mediated():  # owner scope and approval already decided above
+            return v1.replace_text(path, old, new, expected_replacements)
 
 
 @gated({"filesystem"})
@@ -100,7 +102,8 @@ def create_directory(path: str) -> dict[str, Any]:
     p = fs_path(path, write=True)
     with write_reservation(p):  # PM-S1-08-R4: held through the creation
         _pre_publish(p)
-        return v1.create_directory(path)
+        with extension_mediated():
+            return v1.create_directory(path)
 
 
 @gated({"filesystem"})
@@ -552,7 +555,8 @@ def fs_delete(path: str, approval_id: str | None = None) -> dict[str, Any]:
 def binary_upload_begin(path: str, total_bytes: int, sha256: str) -> dict[str, Any]:
     """Start a chunked binary upload (max 1 GiB) to a path in the scope; finish verifies SHA-256."""
     fs_path(path, write=True)
-    return bt.binary_upload_begin(path, total_bytes, sha256)
+    with extension_mediated():
+        return bt.binary_upload_begin(path, total_bytes, sha256)
 
 
 @gated({"filesystem"})
@@ -600,7 +604,8 @@ def binary_upload_finish(upload_id: str) -> dict[str, Any]:
             declared = data.get("sha256")
             bt.atomic_write_json(meta, {**data, "dest": str(tmp)})
             try:
-                res = bt.binary_upload_finish(upload_id)
+                with extension_mediated():
+                    res = bt.binary_upload_finish(upload_id)
             except BaseException:
                 with contextlib.suppress(OSError):
                     os.unlink(tmp)

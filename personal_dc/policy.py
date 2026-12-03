@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import contextlib
 import os
 import re
+import sys
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Iterator
 
 from .config import home, policy_config
 
@@ -59,6 +62,86 @@ def state_protected(v2_state: Path) -> list[Path]:
     return [p.resolve(strict=False) for p in paths]
 
 
+# Agent settings folders: never writable wherever they are. CLAUDE.md / AGENTS.md outside them stay writable.
+AGENT_DIR_COMPONENTS = {".claude", ".codex", ".gemini"}
+# Browser credential / session stores, matched on the file name.
+SENSITIVE_STORE_NAMES = {
+    base + suffix
+    for base in ("key3.db", "key4.db", "logins.json", "logins-backup.json", "login data",
+                 "login data for account", "cookies", "cookies.sqlite", "web data", "local state")
+    for suffix in ("", "-journal", "-wal")
+}
+
+
+def _user_dirs() -> tuple[Path, Path, Path]:
+    home = Path.home()
+    local = Path(os.environ.get("LOCALAPPDATA") or home / "AppData" / "Local")
+    roaming = Path(os.environ.get("APPDATA") or home / "AppData" / "Roaming")
+    return home, local, roaming
+
+
+def _env_paths(*names: str) -> list[Path]:
+    return [Path(os.environ[name]) for name in names if os.environ.get(name)]
+
+
+def _under_any(path: Path, roots: Iterable[Path]) -> bool:
+    return any(Policy._inside(path, root.expanduser().resolve(strict=False)) for root in roots)
+
+
+def refuse_sensitive_read(path: Path) -> None:
+    """Refuse reading gateway state, agent / cloud / SSH settings and credential stores.
+
+    ``path`` must already be resolved by ``Policy.resolve_path``. Used by the v1 read tools and binary download.
+    """
+    home, local, roaming = _user_dirs()
+    folders = [local / "Personal_DC", local / "Personal_DC_V2", local / "Personal_DC_Ext",
+               *(home / name for name in (".claude", ".codex", ".gemini", ".ssh", ".docker", ".kube")),
+               home / ".config" / "gcloud", roaming / "gcloud",
+               home / ".config" / "gh", roaming / "GitHub CLI",
+               *_env_paths("PDC_V2_STATE_DIR", "PDC_EXT_STATE_DIR", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
+                           "CLOUDSDK_CONFIG", "DOCKER_CONFIG", "GH_CONFIG_DIR")]
+    if _under_any(path, folders):
+        raise PolicyError("SENSITIVE_LOCATION_READ_REFUSED")
+    name = path.name.casefold()
+    if (name in SENSITIVE_STORE_NAMES or name.endswith(".env")) and not path.is_dir():
+        raise PolicyError("SENSITIVE_FILE_READ_REFUSED")
+
+
+# The v1 file-tool destination rules below are skipped only while the extension, which has its own owner
+# scopes and approvals, reuses a v1 / legacy function for an operation it already mediated.
+_EXTENSION_MEDIATED: ContextVar[bool] = ContextVar("pdc_extension_mediated", default=False)
+
+
+@contextlib.contextmanager
+def extension_mediated() -> Iterator[None]:
+    token = _EXTENSION_MEDIATED.set(True)
+    try:
+        yield
+    finally:
+        _EXTENSION_MEDIATED.reset(token)
+
+
+def check_file_destination(path: Path) -> None:
+    """v1 file tools never write inside the production checkout or a Python installation."""
+    if _EXTENSION_MEDIATED.get():
+        return
+    if _under_any(path, [PRODUCTION_HOME]):
+        raise PolicyError("PRODUCTION_CHECKOUT_PROTECTED")
+    _home, local, roaming = _user_dirs()
+    python = [Path("C:/Python314"), Path(sys.prefix), Path(sys.base_prefix), Path(sys.exec_prefix),
+              Path(sys.base_exec_prefix), local / "Programs" / "Python", roaming / "Python"]
+    if _under_any(path, python):
+        raise PolicyError("PYTHON_INSTALLATION_PROTECTED")
+
+
+def check_file_modification(path: Path) -> None:
+    """v1 file tools never overwrite or modify an existing file on drive C: (new files and folders are fine)."""
+    if _EXTENSION_MEDIATED.get():
+        return
+    if path.drive.casefold() == "c:" and os.path.lexists(path) and not path.is_dir():
+        raise PolicyError("EXISTING_C_FILE_PROTECTED")
+
+
 class Policy:
     def __init__(self) -> None:
         cfg = policy_config()
@@ -96,7 +179,7 @@ class Policy:
         windows = Path(os.environ.get("SystemRoot") or os.environ.get("WINDIR") or "C:/Windows")
         # Same prefixes v2 refuses (winops.common protected_write_prefixes).
         system = [windows, Path("C:/Windows"), Path("C:/Program Files"), Path("C:/Program Files (x86)"),
-                  Path("C:/ProgramData")]
+                  Path("C:/ProgramData"), Path("C:/Boot"), Path("C:/Recovery")]
         self.system_write_protected = [p.resolve(strict=False) for p in system]
 
     @staticmethod
@@ -129,9 +212,26 @@ class Policy:
             raise PolicyError("GATEWAY_CONTROL_PATH_PROTECTED")
         if write and any(self._inside(path, root) for root in self.state_write_protected):
             raise PolicyError("PROTECTED_LOCATION")
-        if write and any(self._inside(path, root) for root in self.system_write_protected):
+        if write and (any(self._inside(path, root) for root in self.system_write_protected)
+                      or "system volume information" in parts):
             raise PolicyError("PROTECTED_WINDOWS_LOCATION")
+        if write and self.is_agent_or_startup_path(path):
+            raise PolicyError("AGENT_OR_STARTUP_LOCATION_PROTECTED")
         return path
+
+    def is_agent_or_startup_path(self, path: Path) -> bool:
+        """Agent settings, the user's global git configuration and the Startup folders (write refusal)."""
+        if {part.casefold() for part in path.parts} & AGENT_DIR_COMPONENTS:
+            return True
+        home, _local, roaming = _user_dirs()
+        startup = Path("Microsoft") / "Windows" / "Start Menu" / "Programs" / "Startup"
+        program_data = Path(os.environ.get("ProgramData") or "C:/ProgramData")
+        targets = [home / ".codex", home / ".gemini", roaming / "Claude", home / ".gitconfig",
+                   home / ".config" / "git", roaming / startup,
+                   home / "AppData" / "Roaming" / startup, program_data / startup,
+                   *_env_paths("CODEX_HOME", "GIT_CONFIG_GLOBAL")]
+        targets.extend(base / "git" for base in _env_paths("XDG_CONFIG_HOME"))
+        return _under_any(path, targets)
 
     def is_internal_path(self, raw: str | Path) -> bool:
         """Identify service-owned state so directory listings never expose its contents."""

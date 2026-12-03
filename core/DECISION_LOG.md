@@ -542,3 +542,16 @@ Durable decisions and evidence only. Newest entries at the bottom. Full per-comm
 * **Evidence:** functional-test-reviewer on the uncommitted tree: acceptance file 208 passed 10 skipped (8.3 names unavailable); test_policy, H3 and AEVE alias files 22 passed; ext06 14 passed; binary_transfer 5 passed; transfer and large-binary 55 passed; test_process_lifecycle 3 failed 47 passed both here and on a clean origin/main export (JOB_HOLDER_NOT_INDEPENDENT_OF_PARENT_JOB, cause inferred, not verified). Gap: v1 did not refuse writes under Program Files, Program Files (x86) and ProgramData.
 * **Decision:** refuse them too (v2 and the extension already do); reads stay open. This narrows nothing the extension allowed.
 * **Open:** tests/test_h3_pdf_evidence.py does not isolate the manifest key; run it with PDC_V2_STATE_DIR set (BL-12).
+
+## 2026-12-03 -- S9 review round 1 on c07c6b8: owner decisions on the security findings
+* **Evidence:** security-reviewer (run on the owner's request) 3 BLOCKER 2 MAJOR; code-reviewer 1 BLOCKER 2 MAJOR 4 MINOR; reliability-reviewer 2 MAJOR 6 MINOR; silent-failure-hunter 2 MAJOR 4 MINOR. All static reading.
+* **Owner decisions (chosen in chat):** H3 receipt issue is off by default and only the owner enables it in protected config; v1 file tools may not write into `D:\Repo\Personal_DC` or the Python installations; v1 file tools may not overwrite or modify existing files on C:.
+* **Orchestrator decisions:** refuse v1 and binary reads of gateway and agent state folders and known credential stores; refuse writes to agent settings and the Startup folder; keep CLAUDE.md and AGENTS.md writable (development files). Fix the PDF encoding and atomic publication of keys and receipts.
+
+## 2026-12-03 -- S9 review fixes: owner confirmed changing the three receipt tests
+* **Decision:** the owner chose "Разрешить" in chat: the three tests in tests/test_h3_receipt_signing.py may enable receipt issue in an isolated test config, because the owner made issue disabled by default. Other changes by the implementer: parser runs with -E -P (not -I, pypdf is only in user site-packages); the extension's reuse of v1 helpers is exempt from the v1-only destination rules.
+
+## 2026-12-03 -- S9 review fixes verified before commit
+* **Evidence:** functional-test-reviewer, isolated state folders: acceptance file 386 passed 10 skipped (8.3 names unavailable); policy, H3, AEVE and ssh files 135 passed; extension files ext06, 13, 14, 18, 40: 327 passed; transfer and gate files 122 passed; ext06 with TEMP on C: 14 passed.
+* **Side effects accepted for now:** no file-tool writes into any `.claude`, `.codex` or `.gemini` folder (also project folders, also v2 and extension); files named `Cookies`, `Local State`, `Web Data` are unreadable anywhere.
+* **NOT_RUN:** full suites, lint, typecheck, live production checks.

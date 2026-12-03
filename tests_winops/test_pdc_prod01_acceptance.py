@@ -8,9 +8,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import shutil
 import subprocess
+import sys
+import tempfile
 import threading
+import types
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -19,6 +23,7 @@ import pytest
 
 from dc_v2 import binary_transfer as bt
 from dc_v2.winops.common import safe_path
+from personal_dc import policy as policy_module
 from personal_dc import server
 from personal_dc.policy import Policy, PolicyError
 
@@ -27,6 +32,16 @@ MIB = 1024 * 1024
 GIB = 1024 * MIB
 RESERVE = 256 * MIB
 Usage = namedtuple("Usage", "total used free")
+C_TEMP = Path(os.environ["LOCALAPPDATA"]) / "Temp"      # captured before any test redirects LOCALAPPDATA
+
+
+@pytest.fixture()
+def cdir():
+    """A private scratch folder on drive C: (the only real C: location these tests write to)."""
+    path = Path(tempfile.mkdtemp(prefix="pdc-s9-c-", dir=C_TEMP)).resolve()
+    assert path.drive.casefold() == "c:"
+    yield path
+    shutil.rmtree(path, ignore_errors=True)
 
 
 @pytest.fixture()
@@ -41,6 +56,7 @@ def shipped_policy(tmp_path):
 def h3(tmp_path, monkeypatch, isolated_state, shipped_policy):
     """Real policy, real DPAPI-protected keys, private state."""
     monkeypatch.setattr(server, "_H3_STATE", isolated_state / "h3")
+    _set_issue_flag(shipped_policy, True)      # the owner's opt-in; issue is disabled by default
     sources = tmp_path / "work" / "sources"
     sources.mkdir()
     paths = []
@@ -49,6 +65,19 @@ def h3(tmp_path, monkeypatch, isolated_state, shipped_policy):
         path.write_bytes(f"id,amount\nINV-{index:02d},{index}\n".encode())
         paths.append(path)
     return paths
+
+
+_ABSENT = object()
+
+
+def _set_issue_flag(home: Path, value) -> None:
+    """Rewrite the PRIVATE copy of policy.json; the checkout's own file is never touched."""
+    target = home / "config" / "policy.json"
+    cfg = json.loads(target.read_text(encoding="utf-8"))
+    cfg.pop("h3_receipt_issue_enabled", None)
+    if value is not _ABSENT:
+        cfg["h3_receipt_issue_enabled"] = value
+    target.write_text(json.dumps(cfg), encoding="utf-8")
 
 
 def _digest(path: Path) -> str:
@@ -212,12 +241,46 @@ def _free(monkeypatch, value):
     monkeypatch.setattr(bt.shutil, "disk_usage", lambda _p: Usage(10 * GIB, 0, value))
 
 
-def test_begin_boundary_is_exactly_the_256_mib_reserve(work, monkeypatch):
-    _free(monkeypatch, RESERVE + 1000 - 1)
+def test_begin_boundary_counts_the_destination_copy_on_a_shared_volume(work, monkeypatch):
+    need = RESERVE + 1000 + 1000        # reserve + staged bytes + the copy beside the destination
+    _free(monkeypatch, need - 1)
     with pytest.raises(PolicyError, match="INSUFFICIENT_STAGING_SPACE"):
         bt.binary_upload_begin(str(work / "a.zip"), 1000, "0" * 64)
-    _free(monkeypatch, RESERVE + 1000)
+    _free(monkeypatch, need)
     assert bt.binary_upload_begin(str(work / "a.zip"), 1000, "0" * 64)["upload_id"]
+
+
+def test_begin_counts_pending_bytes_and_the_largest_open_copy(work, monkeypatch):
+    _free(monkeypatch, 5 * GIB)
+    bt.binary_upload_begin(str(work / "big.zip"), 5000, "0" * 64)
+    need = RESERVE + 5000 + 1000 + max(5000, 1000)      # reserve + pending + new + largest copy
+    _free(monkeypatch, need - 1)
+    with pytest.raises(PolicyError, match="INSUFFICIENT_STAGING_SPACE"):
+        bt.binary_upload_begin(str(work / "small.zip"), 1000, "0" * 64)
+    _free(monkeypatch, need)
+    assert bt.binary_upload_begin(str(work / "small.zip"), 1000, "0" * 64)["upload_id"]
+
+
+def test_begin_does_not_count_a_copy_for_a_destination_on_another_volume(cdir, set_policy, monkeypatch):
+    if os.stat(cdir).st_dev == os.stat(os.environ["PDC_V2_STATE_DIR"]).st_dev:
+        pytest.skip("NOT_RUN: TEMP is on C:, no second volume for the destination")
+    set_policy(cdir)
+    _free(monkeypatch, RESERVE + 1000 - 1)
+    with pytest.raises(PolicyError, match="INSUFFICIENT_STAGING_SPACE"):
+        bt.binary_upload_begin(str(cdir / "a.zip"), 1000, "0" * 64)
+    _free(monkeypatch, RESERVE + 1000)
+    assert bt.binary_upload_begin(str(cdir / "a.zip"), 1000, "0" * 64)["upload_id"]
+    assert list(cdir.iterdir()) == []
+
+
+def test_upload_metadata_error_names_the_broken_upload(work):
+    uid = bt.binary_upload_begin(str(work / "a.zip"), 10, "0" * 64)["upload_id"]
+    meta, _part = bt._paths(uid)
+    meta.write_text("{broken", encoding="utf-8")
+    with pytest.raises(PolicyError, match="UPLOAD_METADATA_INVALID:" + uid):
+        bt.binary_upload_begin(str(work / "b.zip"), 10, "0" * 64)
+    bt.binary_upload_abort(uid)                         # the named id is enough to recover
+    assert bt.binary_upload_begin(str(work / "b.zip"), 10, "0" * 64)["upload_id"]
 
 
 def test_chunk_and_finish_boundaries_are_exactly_the_256_mib_reserve(work, monkeypatch):
@@ -341,7 +404,8 @@ def test_h3_state_is_refused_through_tools_junction_and_hidden_in_listing(
         with pytest.raises(PolicyError):
             safe_path(target)
     assert manifest.read_text(encoding="utf-8") == "{}"
-    assert "h3" not in {row["name"] for row in server.list_directory(str(isolated_state))}
+    with pytest.raises(PolicyError, match="SENSITIVE_LOCATION_READ_REFUSED"):
+        server.list_directory(str(isolated_state))
 
 
 @pytest.mark.parametrize("relative", ["config\\native.json", "approvals\\req-x.grant.json"])
@@ -509,7 +573,7 @@ def test_v2_safe_path_still_refuses_reads_of_its_private_locations(locations, na
         safe_path(locations[name] / "inner" / "keep.txt")
 
 
-@pytest.mark.parametrize("name", ["ext_state", "ext_override", "ext_runtime", "home_config", "claude"])
+@pytest.mark.parametrize("name", ["ext_runtime", "home_config", "home_logs"])
 def test_v1_reads_of_write_protected_locations_still_work(locations, name):
     assert server.read_text_file(str(locations[name] / "inner" / "keep.txt"))["content"] == "original"
 
@@ -578,7 +642,8 @@ def test_default_h3_is_refused_through_tools_when_the_state_override_points_else
             with pytest.raises(PolicyError, match="PERSONAL_DC_INTERNAL_STATE_PROTECTED"):
                 attempt()
     assert manifest.read_text(encoding="utf-8") == "{}"
-    assert "h3" not in {row["name"] for row in server.list_directory(str(h3_dir.parent))}
+    with pytest.raises(PolicyError, match="SENSITIVE_LOCATION_READ_REFUSED"):
+        server.list_directory(str(h3_dir.parent))
 
 
 @pytest.mark.parametrize("write", [False, True])
@@ -601,3 +666,643 @@ def test_production_config_and_logs_refuse_writes_when_the_running_home_is_elsew
     for attempt in (lambda: Policy().resolve_path(raw, write=True), lambda: safe_path(raw, write=True)):
         with pytest.raises(PolicyError, match="PROTECTED_LOCATION"):
             attempt()
+
+
+# =========================================================================== S9 review fixes
+
+def _tree(root: Path) -> dict:
+    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+# --------------------------------------------------------------------------- 1: receipt issue is opt-in
+
+@pytest.mark.parametrize("value", [_ABSENT, "true", 1, False, None, "yes", [True]],
+                         ids=["missing", "string-true", "one", "false", "null", "yes", "list"])
+def test_receipt_issue_is_disabled_unless_policy_holds_boolean_true(h3, isolated_state, shipped_policy, value):
+    frozen = _freeze(h3)
+    _set_issue_flag(shipped_policy, value)
+    before = _tree(isolated_state)
+    with pytest.raises(PolicyError, match="H3_RECEIPT_ISSUE_DISABLED"):
+        server.h3_receipt_issue(frozen["run_id"], _runs(h3), "a" * 64, "ACCEPTED")
+    assert _tree(isolated_state) == before
+    assert not (isolated_state / "secrets" / "h3-gpt-reviewer-ed25519.dpapi").exists()
+    assert not (isolated_state / "h3" / "receipts").exists()
+
+
+def test_disabled_issue_leaves_a_blank_key_leftover_alone_and_gives_no_replay(h3, isolated_state, shipped_policy):
+    frozen = _freeze(h3)
+    server.h3_receipt_issue(frozen["run_id"], _runs(h3), "a" * 64, "ACCEPTED")
+    key = isolated_state / "secrets" / "h3-gpt-reviewer-ed25519.dpapi"
+    key.write_bytes(b"")
+    _set_issue_flag(shipped_policy, _ABSENT)
+    before = _tree(isolated_state)
+    with pytest.raises(PolicyError, match="H3_RECEIPT_ISSUE_DISABLED"):
+        server.h3_receipt_issue(frozen["run_id"], _runs(h3), "a" * 64, "ACCEPTED")
+    assert _tree(isolated_state) == before
+
+
+def test_checkout_policy_does_not_enable_receipt_issue():
+    cfg = json.loads((REPO / "config" / "policy.json").read_text(encoding="utf-8"))
+    assert cfg.get("h3_receipt_issue_enabled") is not True
+
+
+# --------------------------------------------------------------------------- 2: v1 destinations
+
+@pytest.fixture()
+def fake_user(tmp_path, monkeypatch, shipped_policy):
+    """Profile, AppData and ProgramData all below tmp_path; relocation variables cleared."""
+    user, local, roaming = tmp_path / "user", tmp_path / "local", tmp_path / "roaming"
+    programdata = tmp_path / "programdata"
+    for folder in (user, local, roaming, programdata):
+        folder.mkdir()
+    for name in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "CLOUDSDK_CONFIG", "DOCKER_CONFIG", "GH_CONFIG_DIR",
+                 "GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME", "PDC_EXT_STATE_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("USERPROFILE", str(user))
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    monkeypatch.setenv("APPDATA", str(roaming))
+    monkeypatch.setenv("ProgramData", str(programdata))
+    assert Path.home() == user
+    return types.SimpleNamespace(user=user, local=local, roaming=roaming, programdata=programdata)
+
+
+PREFIXES = ["prefix", "base_prefix", "exec_prefix", "base_exec_prefix"]
+GUARDED = ["production", "local_python", "roaming_python", *PREFIXES]
+
+
+@pytest.fixture()
+def guarded(tmp_path, monkeypatch, fake_user):
+    """Stand-ins for the production checkout and each kind of Python installation folder."""
+    prefixes = {name: tmp_path / ("py_" + name) for name in PREFIXES}
+    monkeypatch.setattr(policy_module, "sys", types.SimpleNamespace(**{k: str(v) for k, v in prefixes.items()}))
+    monkeypatch.setattr(policy_module, "PRODUCTION_HOME", tmp_path / "production")
+    folders = {"production": tmp_path / "production",
+               "local_python": fake_user.local / "Programs" / "Python",
+               "roaming_python": fake_user.roaming / "Python", **prefixes}
+    for folder in folders.values():
+        (folder / "inner").mkdir(parents=True)
+        (folder / "inner" / "keep.txt").write_text("original", encoding="utf-8")
+    return folders
+
+
+@pytest.mark.parametrize("alias", ["direct", "upper", "junction"])
+@pytest.mark.parametrize("name", GUARDED)
+def test_v1_write_tools_refuse_production_checkout_and_python(guarded, work, make_junction, monkeypatch,
+                                                             name, alias):
+    started = []
+    monkeypatch.setattr(server, "run_scp", lambda *a, **k: started.append(a))
+    real = guarded[name] / "inner"
+    base = str(real)
+    if alias == "upper":
+        base = base.upper()
+    elif alias == "junction":
+        make_junction(work / "alias", guarded[name])
+        base = str(work / "alias" / "inner")
+    keep, new = base + "\\keep.txt", base + "\\new.txt"
+    code = "PRODUCTION_CHECKOUT_PROTECTED" if name == "production" else "PYTHON_INSTALLATION_PROTECTED"
+    upload_code = code + "|REPARSE_POINT_IN_PATH" if alias == "junction" else code
+    with pytest.raises(PolicyError, match=upload_code):
+        bt.binary_upload_begin(new, 3, hashlib.sha256(b"abc").hexdigest())
+    for attempt in (
+            lambda: server.write_text_file(keep, "forged", overwrite=True),
+            lambda: server.write_text_file(new, "forged"),
+            lambda: server.replace_text(keep, "original", "forged"),
+            lambda: server.create_directory(base + "\\newdir"),
+            lambda: server.ssh_download("any", "r/new.txt", new),
+            lambda: server.ssh_download("any", "r/keep.txt", keep, overwrite=True),
+            lambda: server.ssh_download("any", "r/keep.txt", base, overwrite=True)):
+        with pytest.raises(PolicyError, match=code):
+            attempt()
+    assert started == []
+    assert sorted(p.name for p in real.iterdir()) == ["keep.txt"]
+    assert (real / "keep.txt").read_text(encoding="utf-8") == "original"
+    assert server.read_text_file(keep)["content"] == "original"
+
+
+@pytest.mark.parametrize("name", ["production", "prefix"])
+def test_upload_finish_refuses_a_destination_redirected_into_a_guarded_folder(guarded, work, make_junction, name):
+    later = work / "later"
+    uid = bt.binary_upload_begin(str(later / "new.txt"), 3, hashlib.sha256(b"abc").hexdigest())["upload_id"]
+    bt.binary_upload_chunk(uid, 0, base64.b64encode(b"abc").decode())
+    make_junction(later, guarded[name] / "inner")
+    with pytest.raises(PolicyError, match="_PROTECTED|REPARSE_POINT_IN_PATH"):
+        bt.binary_upload_finish(uid)
+    assert not (guarded[name] / "inner" / "new.txt").exists()
+
+
+@pytest.mark.parametrize("raw,code", [
+    ("D:\\Repo\\Personal_DC\\personal_dc\\server.py", "PRODUCTION_CHECKOUT_PROTECTED"),
+    ("d:\\REPO\\personal_dc\\pdc-probe-new.txt", "PRODUCTION_CHECKOUT_PROTECTED"),
+    ("C:\\Python314\\Lib\\pdc-probe.py", "PYTHON_INSTALLATION_PROTECTED"),
+    (sys.prefix + "\\pdc-probe.py", "PYTHON_INSTALLATION_PROTECTED"),
+    (sys.base_prefix + "\\Lib\\os.py", "PYTHON_INSTALLATION_PROTECTED"),
+    (os.environ["LOCALAPPDATA"] + "\\Programs\\Python\\pdc-probe.py", "PYTHON_INSTALLATION_PROTECTED"),
+    (os.environ["APPDATA"] + "\\Python\\pdc-probe.pth", "PYTHON_INSTALLATION_PROTECTED"),
+])
+def test_real_production_and_python_paths_are_refused_by_the_destination_rule(shipped_policy, raw, code):
+    resolved = Policy().resolve_path(raw)                   # resolve only: nothing is written
+    with pytest.raises(PolicyError, match=code):
+        policy_module.check_file_destination(resolved)
+
+
+@pytest.fixture()
+def c_files(cdir, work, set_policy, monkeypatch):
+    set_policy(cdir, work)
+    keep = cdir / "keep.txt"
+    keep.write_text("original", encoding="utf-8")
+    started = []
+    monkeypatch.setattr(server, "run_scp", lambda *a, **k: started.append(a) or {"ok": True})
+    return types.SimpleNamespace(root=cdir, keep=keep, scp=started)
+
+
+@pytest.mark.parametrize("alias", ["direct", "upper", "junction"])
+def test_v1_refuses_to_modify_an_existing_file_on_c(c_files, work, make_junction, alias):
+    base = str(c_files.root)
+    if alias == "upper":
+        base = base.upper()
+    elif alias == "junction":                               # a D: alias still resolves to the C: file
+        make_junction(work / "calias", c_files.root)
+        base = str(work / "calias")
+    keep = base + "\\keep.txt"
+    for attempt in (
+            lambda: server.write_text_file(keep, "forged", overwrite=True),
+            lambda: server.replace_text(keep, "original", "forged"),
+            lambda: server.ssh_download("any", "r/other.txt", keep, overwrite=True),
+            lambda: server.ssh_download("any", "r/keep.txt", base, overwrite=True)):
+        with pytest.raises(PolicyError, match="EXISTING_C_FILE_PROTECTED"):
+            attempt()
+    with pytest.raises(FileExistsError):
+        server.write_text_file(keep, "forged")
+    refusal = (PolicyError, "REPARSE_POINT_IN_PATH") if alias == "junction" else (
+        FileExistsError, "TARGET_EXISTS_NO_OVERWRITE")
+    with pytest.raises(refusal[0], match=refusal[1]):
+        bt.binary_upload_begin(keep, 3, hashlib.sha256(b"abc").hexdigest())
+    assert c_files.scp == []
+    assert c_files.keep.read_text(encoding="utf-8") == "original"
+
+
+def test_v1_still_creates_new_files_and_folders_on_c(c_files):
+    server.write_text_file(str(c_files.root / "new.txt"), "fresh")
+    server.write_text_file(str(c_files.root / "new2.txt"), "fresh2", overwrite=True)
+    server.create_directory(str(c_files.root / "sub" / "deeper"))
+    server.create_directory(str(c_files.root / "sub"))                  # existing folder stays allowed
+    dest = c_files.root / "up.txt"
+    uid = bt.binary_upload_begin(str(dest), 3, hashlib.sha256(b"abc").hexdigest())["upload_id"]
+    bt.binary_upload_chunk(uid, 0, base64.b64encode(b"abc").decode())
+    bt.binary_upload_finish(uid)
+    server.ssh_download("any", "r/dl.txt", str(c_files.root / "dl.txt"))
+    server.ssh_download("any", "r/dl2.txt", str(c_files.root), overwrite=True)
+    assert len(c_files.scp) == 2
+    assert (c_files.root / "new.txt").read_text(encoding="utf-8") == "fresh"
+    assert (c_files.root / "new2.txt").read_text(encoding="utf-8") == "fresh2"
+    assert (c_files.root / "sub" / "deeper").is_dir()
+    assert dest.read_bytes() == b"abc"
+
+
+def test_v1_edits_on_d_still_work(work):
+    if work.resolve().drive.casefold() != "d:":
+        pytest.skip("NOT_RUN: TEMP is not on D:")
+    target = work / "d.txt"
+    server.write_text_file(str(target), "one")
+    server.write_text_file(str(target), "two", overwrite=True)
+    server.replace_text(str(target), "two", "three")
+    assert target.read_text(encoding="utf-8") == "three"
+
+
+def test_create_without_overwrite_never_replaces_a_file_that_appears_meanwhile(work, monkeypatch):
+    target = work / "race.txt"
+    original = server.check_file_modification
+
+    def appear(path):
+        original(path)
+        target.write_text("other writer", encoding="utf-8")     # between the existence check and the open
+
+    monkeypatch.setattr(server, "check_file_modification", appear)
+    with pytest.raises(FileExistsError):
+        server.write_text_file(str(target), "mine")
+    assert target.read_text(encoding="utf-8") == "other writer"
+
+
+def test_extension_exemption_ends_with_its_block_and_does_not_leak_to_other_threads(guarded):
+    target = guarded["production"] / "inner" / "new.txt"
+    with pytest.raises(RuntimeError, match="boom"):
+        with policy_module.extension_mediated():
+            policy_module.check_file_destination(target)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with pytest.raises(PolicyError, match="PRODUCTION_CHECKOUT_PROTECTED"):
+                    pool.submit(policy_module.check_file_destination, target).result(timeout=10)
+            raise RuntimeError("boom")
+    with pytest.raises(PolicyError, match="PRODUCTION_CHECKOUT_PROTECTED"):
+        server.write_text_file(str(target), "forged")
+    assert not target.exists()
+
+
+# --------------------------------------------------------------------------- 3: sensitive reads
+
+BINARY_READ_REFUSALS = "SENSITIVE_(LOCATION|FILE)_READ_REFUSED|PROTECTED_LOCATION|REPARSE_POINT_IN_PATH|Protected path"
+
+
+def _assert_binary_reads_refused(target) -> None:
+    """Binary download goes through the v2 path layer first, which has its own refusal codes."""
+    for attempt in (bt.binary_download_chunk, bt.file_info):
+        with pytest.raises(PolicyError, match=BINARY_READ_REFUSALS):
+            attempt(str(target))
+
+
+SENSITIVE_FOLDERS = [
+    ("local", "Personal_DC"), ("local", "Personal_DC_V2"), ("local", "Personal_DC_Ext"),
+    ("user", ".claude"), ("user", ".codex"), ("user", ".gemini"), ("user", ".ssh"), ("user", ".docker"),
+    ("user", ".kube"), ("user", ".aws"), ("user", ".azure"), ("user", ".config\\gcloud"), ("roaming", "gcloud"),
+    ("user", ".config\\gh"), ("roaming", "GitHub CLI"),
+]
+
+
+@pytest.mark.parametrize("alias", ["direct", "upper", "junction"])
+@pytest.mark.parametrize("base,relative", SENSITIVE_FOLDERS, ids=[f"{b}-{r}" for b, r in SENSITIVE_FOLDERS])
+def test_v1_read_list_and_download_refuse_sensitive_folders(fake_user, work, make_junction, base, relative, alias):
+    folder = getattr(fake_user, base) / relative
+    (folder / "inner").mkdir(parents=True)
+    (folder / "inner" / "config").write_text("secret-material", encoding="utf-8")
+    seen = str(folder)
+    if alias == "upper":
+        seen = seen.upper()
+    elif alias == "junction":
+        make_junction(work / "alias", folder)
+        seen = str(work / "alias")
+    _assert_binary_reads_refused(seen + "\\inner\\config")
+    for attempt in (lambda: server.read_text_file(seen + "\\inner\\config"),
+                    lambda: server.list_directory(seen),
+                    lambda: server.list_directory(seen + "\\inner")):
+        with pytest.raises(PolicyError, match="SENSITIVE_LOCATION_READ_REFUSED|Protected path component"):
+            attempt()
+
+
+@pytest.mark.parametrize("variable", ["PDC_V2_STATE_DIR", "PDC_EXT_STATE_DIR", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
+                                      "CLOUDSDK_CONFIG", "DOCKER_CONFIG", "GH_CONFIG_DIR"])
+def test_v1_reads_refuse_relocated_state_and_credential_folders(fake_user, tmp_path, monkeypatch, variable):
+    folder = tmp_path / "relocated"
+    folder.mkdir()
+    (folder / "data.txt").write_text("secret-material", encoding="utf-8")
+    assert server.read_text_file(str(folder / "data.txt"))["content"] == "secret-material"
+    monkeypatch.setenv(variable, str(folder))
+    _assert_binary_reads_refused(folder / "data.txt")
+    for attempt in (lambda: server.read_text_file(str(folder / "data.txt")),
+                    lambda: server.list_directory(str(folder))):
+        with pytest.raises(PolicyError, match="SENSITIVE_LOCATION_READ_REFUSED"):
+            attempt()
+
+
+@pytest.mark.parametrize("relative", [
+    "Google\\Chrome\\User Data\\Default\\Login Data", "Google\\Chrome\\User Data\\Default\\Login Data For Account",
+    "Google\\Chrome\\User Data\\Default\\Login Data-journal", "Google\\Chrome\\User Data\\Default\\Network\\Cookies",
+    "Google\\Chrome\\User Data\\Default\\Network\\Cookies-wal", "Google\\Chrome\\User Data\\Default\\Web Data",
+    "Google\\Chrome\\User Data\\Local State", "Mozilla\\Firefox\\Profiles\\a.default\\logins.json",
+    "Mozilla\\Firefox\\Profiles\\a.default\\logins-backup.json", "Mozilla\\Firefox\\Profiles\\a.default\\key4.db",
+    "Mozilla\\Firefox\\Profiles\\a.default\\key3.db", "Mozilla\\Firefox\\Profiles\\a.default\\COOKIES.SQLITE",
+    "Mozilla\\Firefox\\Profiles\\a.default\\cookies.sqlite-wal", "app\\prod.env", "app\\SERVICE.ENV",
+])
+def test_v1_read_and_download_refuse_credential_stores_and_env_files(fake_user, monkeypatch, relative):
+    started = []
+    monkeypatch.setattr(server, "run_scp", lambda *a, **k: started.append(a))
+    target = fake_user.local / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("secret-material", encoding="utf-8")
+    _assert_binary_reads_refused(target)
+    for attempt in (lambda: server.read_text_file(str(target)),
+                    lambda: server.ssh_upload("any", str(target), "/srv/x")):
+        with pytest.raises(PolicyError, match="SENSITIVE_FILE_READ_REFUSED"):
+            attempt()
+    assert started == []
+
+
+@pytest.mark.parametrize("relative", [
+    "notes.txt", "environment.txt", "env.md", "cookies.txt", "Local State notes.txt",
+    ".claude-notes\\a.txt", "project\\CLAUDE.md", "folder.env\\a.txt",
+])
+def test_v1_ordinary_reads_still_work(fake_user, work, relative):
+    target = work / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("plain", encoding="utf-8")
+    assert server.read_text_file(str(target))["content"] == "plain"
+    assert base64.b64decode(bt.binary_download_chunk(str(target))["data_base64"]) == b"plain"
+    assert target.name in {row["name"] for row in server.list_directory(str(target.parent))}
+
+
+def test_v1_ordinary_reads_on_c_still_work(cdir, set_policy):
+    set_policy(cdir)
+    (cdir / "a.txt").write_text("plain", encoding="utf-8")
+    assert server.read_text_file(str(cdir / "a.txt"))["content"] == "plain"
+    assert base64.b64decode(bt.binary_download_chunk(str(cdir / "a.txt"))["data_base64"]) == b"plain"
+    assert [row["name"] for row in server.list_directory(str(cdir))] == ["a.txt"]
+
+
+# --------------------------------------------------------------------------- 4: agent, git, startup, boot writes
+
+AGENT_TARGETS = [
+    ("work", "project\\.claude\\settings.json"), ("work", "project\\.CODEX\\config.toml"),
+    ("work", "project\\.gemini\\settings.json"), ("user", ".claude\\CLAUDE.md"), ("user", ".codex\\AGENTS.md"),
+    ("user", ".gemini\\settings.json"), ("roaming", "Claude\\claude_desktop_config.json"),
+    ("user", ".gitconfig"), ("user", ".config\\git\\config"),
+    ("roaming", "Microsoft\\Windows\\Start Menu\\Programs\\Startup\\run.txt"),
+    ("user", "AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\run.txt"),
+    ("programdata", "Microsoft\\Windows\\Start Menu\\Programs\\Startup\\run.txt"),
+]
+WRITE_REFUSALS = "AGENT_OR_STARTUP_LOCATION_PROTECTED|PROTECTED_LOCATION"
+
+
+def _assert_v1_writes_refused(target: Path, started: list) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("original", encoding="utf-8")
+    attempts = [
+        lambda: server.write_text_file(str(target), "forged", overwrite=True),
+        lambda: server.replace_text(str(target), "original", "forged"),
+        lambda: server.create_directory(str(target) + "\\d"),
+        lambda: safe_path(target, write=True),
+        lambda: server.ssh_download("any", "r/x.txt", str(target), overwrite=True),
+    ]
+    if target.parent.name.casefold() in (".claude", ".codex", ".gemini", "claude", "git", "startup", "codexhome"):
+        new = str(target.parent / "new.txt")                    # the whole folder is protected, not one file
+        attempts += [lambda: server.write_text_file(new, "forged"),
+                     lambda: bt.binary_upload_begin(new, 3, hashlib.sha256(b"abc").hexdigest())]
+    for attempt in attempts:
+        with pytest.raises(PolicyError, match=WRITE_REFUSALS):
+            attempt()
+    assert started == []
+    assert target.read_text(encoding="utf-8") == "original"
+    assert [p.name for p in target.parent.iterdir()] == [target.name]
+
+
+@pytest.mark.parametrize("base,relative", AGENT_TARGETS, ids=[f"{b}-{r}" for b, r in AGENT_TARGETS])
+def test_v1_writes_refuse_agent_git_and_startup_targets(fake_user, work, monkeypatch, base, relative):
+    started = []
+    monkeypatch.setattr(server, "run_scp", lambda *a, **k: started.append(a))
+    root = work if base == "work" else getattr(fake_user, base)
+    _assert_v1_writes_refused(root / relative, started)
+
+
+@pytest.mark.parametrize("variable,value,relative", [
+    ("GIT_CONFIG_GLOBAL", "elsewhere\\my.gitconfig", "elsewhere\\my.gitconfig"),
+    ("XDG_CONFIG_HOME", "xdg", "xdg\\git\\config"),
+    ("CODEX_HOME", "codexhome", "codexhome\\config.toml"),
+])
+def test_v1_writes_refuse_relocated_git_and_agent_settings(fake_user, tmp_path, monkeypatch, variable, value,
+                                                           relative):
+    started = []
+    monkeypatch.setattr(server, "run_scp", lambda *a, **k: started.append(a))
+    monkeypatch.setenv(variable, str(tmp_path / value))
+    _assert_v1_writes_refused(tmp_path / relative, started)
+
+
+@pytest.mark.parametrize("raw", [
+    "C:\\Boot\\pdc-probe.txt", "c:\\BOOT", "C:\\Recovery\\pdc-probe.txt",
+    "C:\\System Volume Information\\pdc-probe.txt", "D:\\System Volume Information\\pdc-probe.txt",
+])
+def test_boot_recovery_and_volume_information_refuse_writes(shipped_policy, raw):
+    for attempt in (lambda: Policy().resolve_path(raw, write=True), lambda: safe_path(raw, write=True)):
+        with pytest.raises(PolicyError, match="PROTECTED_WINDOWS_LOCATION"):
+            attempt()                                           # resolve only: nothing is written
+
+
+def test_extra_download_root_still_refuses_agent_folders(work):
+    with pytest.raises(PolicyError, match="AGENT_OR_STARTUP_LOCATION_PROTECTED"):
+        bt.binary_upload_begin("D:/Downloads/pdc-probe/.claude/a.txt", 3, hashlib.sha256(b"abc").hexdigest())
+
+
+@pytest.mark.parametrize("name", ["CLAUDE.md", "AGENTS.md"])
+@pytest.mark.parametrize("folder", ["project", "project\\sub"])
+def test_project_agent_instruction_files_stay_writable(fake_user, work, name, folder):
+    target = work / folder / name
+    server.write_text_file(str(target), "one")
+    server.write_text_file(str(target), "two", overwrite=True)
+    server.replace_text(str(target), "two", "three")
+    assert target.read_text(encoding="utf-8") == "three"
+    assert safe_path(target, write=True) == target.resolve()
+
+
+# --------------------------------------------------------------------------- 5: PDF through the real worker
+
+def _pdf(path: Path, pages: list[str]) -> None:
+    """A PDF whose pages carry exactly the given text, mapped through a ToUnicode CMap (any BMP character)."""
+    from pypdf import PdfWriter
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+    chars = sorted(set("".join(pages)))
+    codes = {ch: index + 33 for index, ch in enumerate(chars)}
+    assert max(codes.values()) <= 255
+    cmap = ("/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /T def /CMapType 2 def\n"
+            "1 begincodespacerange <00> <FF> endcodespacerange\n"
+            f"{len(chars)} beginbfchar\n" + "".join(f"<{codes[c]:02X}> <{ord(c):04X}>\n" for c in chars)
+            + "endbfchar endcmap CMapName currentdict /CMap defineresource pop end end")
+    writer = PdfWriter()
+    for text in pages:
+        page = writer.add_blank_page(width=612, height=792)
+        to_unicode = DecodedStreamObject()
+        to_unicode.set_data(cmap.encode("ascii"))
+        font = DictionaryObject({
+            NameObject("/Type"): NameObject("/Font"), NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+            NameObject("/ToUnicode"): writer._add_object(to_unicode)})
+        page[NameObject("/Resources")] = DictionaryObject({
+            NameObject("/Font"): DictionaryObject({NameObject("/F1"): writer._add_object(font)})})
+        content = DecodedStreamObject()
+        content.set_data(("BT /F1 12 Tf 10 700 Td <" + "".join(f"{codes[c]:02X}" for c in text)
+                          + "> Tj ET").encode("ascii"))
+        page[NameObject("/Contents")] = writer._add_object(content)
+    with path.open("wb") as stream:
+        writer.write(stream)
+
+
+def _frozen_pdf(h3, pages):
+    doc = h3[0].with_name("doc.pdf")
+    _pdf(doc, pages)
+    return _freeze([*h3[:29], doc])["run_id"], _digest(doc)
+
+
+@pytest.mark.parametrize("code_page", ["cp1251", "cp1252", None])
+def test_non_ascii_pdf_text_survives_the_real_worker(h3, monkeypatch, code_page):
+    text = "\u0421\u0447\u0451\u0442 \u2116 42 \u2014 Caf\u00e9 d\u00e9j\u00e0 vu \u017dofia"
+    if code_page:
+        monkeypatch.setenv("PYTHONIOENCODING", code_page)
+    run_id, digest = _frozen_pdf(h3, [text])
+    out = server.h3_pdf_read(run_id, digest)
+    assert out["pages"][0]["text"].strip() == text
+    assert out["omitted_pages"] == [] and out["truncated"] is False
+
+
+def test_character_budget_reports_the_omitted_pages(h3):
+    run_id, digest = _frozen_pdf(h3, [letter * 60 for letter in "ABCD"])
+    out = server.h3_pdf_read(run_id, digest, max_chars=100)     # 60 + 40, then nothing is left
+    assert [(p["page"], p["text"], p["truncated"]) for p in out["pages"]] == [
+        (1, "A" * 60, False), (2, "B" * 40, True)]
+    assert out["omitted_pages"] == [3, 4]
+    assert out["truncated"] is True and out["page_count"] == 4
+
+
+def test_budget_ending_exactly_on_a_page_still_reports_the_rest(h3):
+    run_id, digest = _frozen_pdf(h3, ["A" * 50, "B" * 50, "C" * 50])
+    out = server.h3_pdf_read(run_id, digest, max_chars=100)
+    assert [p["truncated"] for p in out["pages"]] == [False, False]
+    assert out["omitted_pages"] == [3] and out["truncated"] is True
+
+
+def test_requested_window_is_not_reported_as_omitted(h3):
+    run_id, digest = _frozen_pdf(h3, [letter * 10 for letter in "ABCDE"])
+    out = server.h3_pdf_read(run_id, digest, first_page=2, page_count=2)
+    assert [p["page"] for p in out["pages"]] == [2, 3]
+    assert out["omitted_pages"] == [] and out["truncated"] is False
+
+
+# --------------------------------------------------------------------------- 6: key and receipt leftovers
+
+KEYS = {"h3-manifest-key": lambda: server._h3_manifest_key(),
+        "h3-gpt-reviewer-ed25519": lambda: server.h3_receipt_signer_public_key()["public_key_base64"]}
+
+
+def _key_file(state: Path, name: str) -> Path:
+    path = state / "secrets" / (name + ".dpapi")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+@pytest.mark.parametrize("leftover", [b"", bytes(200)], ids=["empty", "all-zero"])
+@pytest.mark.parametrize("name", list(KEYS))
+def test_blank_key_leftover_is_kept_aside_and_a_key_is_created(isolated_state, name, leftover):
+    path = _key_file(isolated_state, name)
+    path.write_bytes(leftover)
+    first = KEYS[name]()
+    created = path.read_bytes()
+    assert created.strip(b"\0") and KEYS[name]() == first and path.read_bytes() == created
+    assert [p.read_bytes() for p in path.parent.glob("*.corrupt-*")] == [leftover]
+    assert not list(path.parent.glob("*.tmp"))
+
+
+@pytest.mark.parametrize("damage", [lambda b: b[: len(b) // 2], lambda b: b"garbage-not-a-blob"],
+                         ids=["truncated", "garbage"])
+@pytest.mark.parametrize("name", list(KEYS))
+def test_unreadable_non_blank_key_is_never_replaced(isolated_state, name, damage):
+    KEYS[name]()
+    path = _key_file(isolated_state, name)
+    broken = damage(path.read_bytes())
+    path.write_bytes(broken)
+    for _ in range(2):
+        with pytest.raises((OSError, PolicyError)):
+            KEYS[name]()
+    assert path.read_bytes() == broken
+    assert not list(path.parent.glob("*.corrupt-*")) and not list(path.parent.glob("*.tmp"))
+
+
+@pytest.mark.parametrize("name", list(KEYS))
+def test_valid_key_survives_a_transient_unprotect_failure(isolated_state, monkeypatch, name):
+    first = KEYS[name]()
+    path = _key_file(isolated_state, name)
+    stored = path.read_bytes()
+    with monkeypatch.context() as patch:
+        def fail(_blob):
+            raise OSError("DPAPI unavailable")
+        patch.setattr(server, "dpapi_unprotect", fail)
+        with pytest.raises(OSError, match="DPAPI unavailable"):
+            KEYS[name]()
+    assert path.read_bytes() == stored and KEYS[name]() == first
+
+
+def test_key_of_the_wrong_length_is_reported_and_kept(isolated_state):
+    path = _key_file(isolated_state, "h3-manifest-key")
+    path.write_bytes(server.dpapi_protect(b"k" * 16))
+    stored = path.read_bytes()
+    with pytest.raises(RuntimeError, match="H3_MANIFEST_KEY_INVALID"):
+        server._h3_manifest_key()
+    assert path.read_bytes() == stored
+
+
+@pytest.mark.parametrize("step", ["fsync", "rename"])
+@pytest.mark.parametrize("name", list(KEYS))
+def test_failed_key_publication_leaves_no_key_and_no_temp_file(isolated_state, monkeypatch, name, step):
+    path = _key_file(isolated_state, name)
+    with monkeypatch.context() as patch:
+        def fail(*_a):
+            raise PermissionError("injected " + step)
+        patch.setattr(server.os, step, fail)
+        with pytest.raises(PermissionError, match="injected"):
+            KEYS[name]()
+    assert not path.exists()
+    assert not list(path.parent.glob("*.tmp"))
+    assert KEYS[name]()
+    assert path.read_bytes()
+
+
+def test_concurrent_first_use_creates_one_key(isolated_state):
+    start = threading.Barrier(4)
+
+    def load(_):
+        start.wait(timeout=10)
+        return server._h3_manifest_key()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        keys = list(pool.map(load, range(4)))
+    assert len(set(keys)) == 1 and len(keys[0]) == 32
+    assert server._h3_manifest_key() == keys[0]
+    assert not list((isolated_state / "secrets").glob("*.tmp"))
+
+
+def _verify(receipt) -> None:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    public = base64.b64decode(server.h3_receipt_signer_public_key()["public_key_base64"])
+    body = {k: v for k, v in receipt.items() if k != "signature_ed25519_base64"}
+    Ed25519PublicKey.from_public_bytes(public).verify(
+        base64.b64decode(receipt["signature_ed25519_base64"]),
+        json.dumps(body, sort_keys=True, separators=(",", ":")).encode("ascii"))
+
+
+@pytest.mark.parametrize("damage", [lambda b: b"", lambda b: b[: len(b) // 2], lambda b: b[:-1],
+                                    lambda b: bytes(len(b))], ids=["empty", "half", "last-byte", "zeros"])
+def test_empty_or_truncated_receipt_is_kept_aside_and_issued_again(h3, isolated_state, damage):
+    frozen = _freeze(h3)
+    server.h3_receipt_issue(frozen["run_id"], _runs(h3), "a" * 64, "ACCEPTED")
+    target = _receipts(isolated_state)[0]
+    broken = damage(target.read_bytes())
+    target.write_bytes(broken)
+    again = server.h3_receipt_issue(frozen["run_id"], _runs(h3), "a" * 64, "ACCEPTED")
+    _verify(again)
+    assert json.loads(target.read_bytes()) == again
+    others = [p for p in _receipts(isolated_state) if p != target]
+    assert [(".corrupt-" in p.name, p.read_bytes()) for p in others] == [(True, broken)]
+
+
+def test_truncated_receipt_is_not_reissued_for_a_changed_source(h3, isolated_state):
+    frozen = _freeze(h3)
+    runs = _runs(h3)
+    server.h3_receipt_issue(frozen["run_id"], runs, "a" * 64, "ACCEPTED")
+    target = _receipts(isolated_state)[0]
+    target.write_bytes(target.read_bytes()[:10])
+    h3[3].write_bytes(b"id,amount\nINV-03,9999\n")
+    with pytest.raises(ValueError, match="FROZEN_SOURCE_HASH_MISMATCH"):
+        server.h3_receipt_issue(frozen["run_id"], runs, "a" * 64, "ACCEPTED")
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("step", ["fsync", "rename"])
+def test_failed_receipt_publication_leaves_nothing_and_a_retry_succeeds(h3, isolated_state, monkeypatch, step):
+    frozen = _freeze(h3)
+    runs = _runs(h3)
+    server.h3_receipt_signer_public_key()
+    with monkeypatch.context() as patch:
+        def fail(*_a):
+            raise PermissionError("injected " + step)
+        patch.setattr(server.os, step, fail)
+        with pytest.raises(PermissionError, match="injected"):
+            server.h3_receipt_issue(frozen["run_id"], runs, "a" * 64, "ACCEPTED")
+    assert _receipts(isolated_state) == []
+    _verify(server.h3_receipt_issue(frozen["run_id"], runs, "a" * 64, "ACCEPTED"))
+    assert len(_receipts(isolated_state)) == 1
+
+
+def test_failed_freeze_publication_leaves_no_manifest_and_no_temp_file(h3, isolated_state, monkeypatch):
+    server._h3_manifest_key()
+    with monkeypatch.context() as patch:
+        def fail(*_a):
+            raise PermissionError("injected rename")
+        patch.setattr(server.os, "rename", fail)
+        with pytest.raises(PermissionError, match="injected"):
+            _freeze(h3)
+    assert [p for p in (isolated_state / "h3").rglob("*") if p.is_file()] == []

@@ -29,6 +29,11 @@ def receipt_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[
         else:
             _write_pdf(path, f"synthetic receipt fixture {index}")
         paths.append(path)
+    # Receipt issue is disabled by default (owner decision 2026-12-03): opt in through an isolated config only.
+    (tmp_path / "home" / "config").mkdir(parents=True)
+    (tmp_path / "home" / "config" / "policy.json").write_text(
+        json.dumps({"h3_receipt_issue_enabled": True}), encoding="utf-8")
+    monkeypatch.setenv("PERSONAL_DC_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(server, "Policy", lambda: _TestPolicy(tmp_path))
     monkeypatch.setattr(server, "_H3_STATE", tmp_path / "state")
     monkeypatch.setattr(server, "_H3_LOCK", threading.RLock())

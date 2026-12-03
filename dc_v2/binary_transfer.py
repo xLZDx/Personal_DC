@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from mcp.types import ToolAnnotations
-from personal_dc.policy import PolicyError
+from personal_dc.policy import PolicyError, check_file_destination, refuse_sensitive_read
 
 from .winops.common import audit as chain_audit
 from .winops.common import atomic_write_json, limit, read_json, safe_path, state_subdir, threaded
@@ -63,6 +63,7 @@ def _target(path: str) -> Path:
     if not isinstance(path, str) or not path or "\x00" in path:
         raise PolicyError("INVALID_TARGET")
     safe = safe_path(path, write=True, extra_roots=_EXTRA_ROOTS)
+    check_file_destination(safe)
     if safe.suffix.lower() not in _ALLOWED_EXT:
         raise PolicyError("BINARY_EXTENSION_NOT_ALLOWED")
     return safe
@@ -100,6 +101,17 @@ def _purge_stale() -> None:
             continue
 
 
+def _shares_staging_volume(dest: Path) -> bool:
+    """True when the destination lies on the staging volume. An undeterminable volume counts as shared."""
+    probe = dest.parent
+    while not os.path.exists(probe) and probe != probe.parent:
+        probe = probe.parent
+    try:
+        return os.stat(probe).st_dev == os.stat(_root()).st_dev
+    except OSError:
+        return True
+
+
 def binary_upload_begin(path: str, total_bytes: int, sha256: str) -> dict[str, Any]:
     """Begin a bounded private file transfer; no data is published yet.
 
@@ -120,14 +132,19 @@ def binary_upload_begin(path: str, total_bytes: int, sha256: str) -> dict[str, A
             raise PolicyError("TOO_MANY_OPEN_UPLOADS")
         # Reserve capacity for this and existing incomplete uploads in the staging volume.
         # This is advisory against concurrent non-DC disk writes; every chunk still checks free space.
+        # finish() copies the staged bytes beside the destination while the staging file still exists. Finishes
+        # are serialized, so on a shared volume the largest such copy is the extra peak.
         pending = 0
+        copy_peak = total_bytes if _shares_staging_volume(dest) else 0
         for existing in open_uploads:
             try:
                 item = _load_meta(existing)
                 pending += max(0, int(item["size"]) - int(item["written"]))
+                if _shares_staging_volume(Path(item["dest"])):
+                    copy_peak = max(copy_peak, int(item["size"]))
             except (OSError, ValueError, TypeError, PolicyError):
-                raise PolicyError("UPLOAD_METADATA_INVALID") from None
-        if shutil.disk_usage(_root()).free - pending - total_bytes < _MIN_FREE_AFTER_UPLOAD:
+                raise PolicyError("UPLOAD_METADATA_INVALID:" + existing.stem) from None
+        if shutil.disk_usage(_root()).free - pending - total_bytes - copy_peak < _MIN_FREE_AFTER_UPLOAD:
             raise PolicyError("INSUFFICIENT_STAGING_SPACE")
         uid = secrets.token_hex(16)
         meta, part = _paths(uid)
@@ -270,6 +287,7 @@ def _file_sha256(path: Path, stat: os.stat_result) -> str:
 
 def _readable(path: str) -> Path:
     safe = safe_path(path)          # shared Policy blocks credential suffixes/names for reads as well
+    refuse_sensitive_read(safe)
     if not safe.is_file():
         raise FileNotFoundError(str(safe))
     return safe

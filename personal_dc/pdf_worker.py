@@ -13,6 +13,12 @@ MAX_TEXT_CHARS = 30000
 MAX_DOCUMENT_PAGES = 1000
 
 
+def _emit(result: dict) -> None:
+    # Bytes, not text: the output must be UTF-8 whatever the host code page is.
+    sys.stdout.buffer.write(json.dumps(result, ensure_ascii=False).encode("utf-8", errors="replace"))
+    sys.stdout.buffer.flush()
+
+
 def main(argv: list[str]) -> int:
     try:
         first_page, page_count, max_chars = map(int, argv)
@@ -31,7 +37,7 @@ def main(argv: list[str]) -> int:
         pages = []
         remaining = max_chars
         if first_page > total_pages:
-            sys.stdout.write(json.dumps({"page_count": total_pages, "pages": []}))
+            _emit({"page_count": total_pages, "pages": [], "omitted_pages": []})
             return 0
         end_page = min(first_page + page_count - 1, total_pages)
         for number in range(first_page, end_page + 1):
@@ -41,10 +47,11 @@ def main(argv: list[str]) -> int:
             pages.append({"page": number, "text": clipped, "truncated": len(clipped) < len(text)})
             if remaining <= 0:
                 break
-        sys.stdout.write(json.dumps({"page_count": total_pages, "pages": pages}, ensure_ascii=False))
+        omitted = list(range(first_page + len(pages), end_page + 1))
+        _emit({"page_count": total_pages, "pages": pages, "omitted_pages": omitted})
         return 0
     except Exception:
-        sys.stdout.write('{"error":"PDF_PARSE_FAILED"}')
+        _emit({"error": "PDF_PARSE_FAILED"})
         return 1
 
 

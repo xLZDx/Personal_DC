@@ -90,3 +90,10 @@
 - **Finding:** `tests/test_h3_pdf_evidence.py` redirects the H3 state but not the manifest key; some `tests_phase03/test_binary_transfer.py` tests use the real audit state. Three `tests_winops/test_process_lifecycle.py` tests fail on origin/main in this agent shell.
 - **Recommended action:** Add a state-isolating fixture; run the lifecycle tests outside a parent job and diagnose.
 - **Acceptance:** The tests leave the real state folders untouched without environment overrides; the lifecycle file passes or has a recorded cause.
+
+## BL-13 — Items left after the S9 review fixes
+
+- **State:** Open. Review round 1 of sprint S9 (2026-12-03).
+- **Finding:** the global lock is held during a 1 GiB publish; a retry after a lost finish reply gets `UPLOAD_NOT_FOUND`; interrupted publishes and H3 writes can leave temp or `.corrupt-*` files that nothing sweeps; extension `mod_fs` upload metadata keeps the temp name; large H3 reads have no concurrency limit and receipt issue re-reads sources under the H3 lock; `project_git_diff` can print tracked content that a direct read refuses; `ssh_download` to a new C: path leaves a window before scp writes; git tools can still switch or commit in the production checkout; extension search, checksum, copy and archive tools do not apply the new read refusals; a relocated `KUBECONFIG` and Python installations on other drives are not covered.
+- **Recommended action:** take these in a follow-up sprint, extension read refusals first.
+- **Acceptance:** each item has a test or a recorded decision to accept it.
