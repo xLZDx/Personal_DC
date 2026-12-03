@@ -487,3 +487,8 @@ Durable decisions and evidence only. Newest entries at the bottom. Full per-comm
 
 ## 2026-12-03 -- S5 EXT-PROXY-01 verification before commit
 * **Evidence:** functional-test-reviewer: test_ext51_proxy_idle 24 passed (19 passed 5 failed on base d1d677d, including a real uvicorn 502 at 0.2 s keep-alive); test_ext32_tunnel_proxy 230 passed. Added latency of a new connection per request not measured.
+
+## 2026-12-03 -- GPT-PM round 1 on S5 (0441ec7): MODIFY, 0 BLOCKER, 1 MAJOR (PM-S5-01), accepted
+* **Evidence:** GPT-PM request e3a94d17-6b25-4c8f-9f02-1d7a5c3be864. EXT-PROXY-01 accepted. PM-S5-01: the classifier admitted any dumpsys service bare or with any short flag, and the Android documentation says a dump of media.log (on applicable test configurations) clears the timelines afterwards. Inherited from base; GPT-PM did not establish that the owner's phones behave this way.
+* **Decision:** dumpsys is routine only for: -l; a plain dump or -h of activity, battery, connectivity, cpuinfo, display, meminfo, package, power, thermalservice, window; meminfo -a/-c/-d; package|meminfo|gfxinfo <package>; gfxinfo <package> framestats. Bare dumpsys (all services), unknown services and unlisted flags need approval (unless open mode is on). Rejected: a denylist entry for media.log, because the all-services dump and unknown services would still pass. That each listed plain dump has no side effect rests on model knowledge, not on a device or AOSP check.
+* **Tests:** functional-test-reviewer, TEMP=D:\Temp: ext50 797 passed (two expectations of this sprint's file changed for the contract: bare dumpsys and battery -a now need approval); ext15 105, ext51 24, ext32 230 passed; ext13 61 passed 7 failed, ext14 83 passed 2 failed (known baseline).

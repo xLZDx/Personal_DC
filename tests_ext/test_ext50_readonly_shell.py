@@ -356,7 +356,72 @@ def test_dumpsys_single_dash_refused_words_are_security(argv):
     _security(argv)
 
 
-@_params([["dumpsys"], ["dumpsys", "-l"], ["dumpsys", "battery", "-a"], ["dumpsys", "meminfo", "-a"],
+@_params([["dumpsys", "-l"], ["dumpsys", "meminfo", "-a"],
           ["dumpsys", "meminfo", "-d"], ["dumpsys", "package", "-h"], ["dumpsys", "activity", "-h"]])
 def test_dumpsys_harmless_flags_stay_routine(argv):
     _routine(argv)
+
+
+# ---------------------------------------------------------------- PM-S5-01: only listed dumpsys forms are routine
+LISTED_SERVICES = ["activity", "battery", "connectivity", "cpuinfo", "display", "meminfo", "package", "power",
+                   "thermalservice", "window"]
+
+
+@_params([["dumpsys", "-l"]]
+         + [["dumpsys", s] for s in LISTED_SERVICES]
+         + [["dumpsys", s, "-h"] for s in LISTED_SERVICES]
+         + [["dumpsys", "meminfo", f] for f in ("-a", "-c", "-d")]
+         + [["dumpsys", s, PKG] for s in ("package", "meminfo", "gfxinfo")]
+         + [["dumpsys", "gfxinfo", PKG, "framestats"]])
+def test_dumpsys_listed_forms_are_routine(argv):
+    _routine(argv)
+
+
+MEDIA_LOG = [["dumpsys", "media.log"]] + [["dumpsys", "media.log", f] for f in
+             ("-a", "-h", "-c", "-d", "-l", "--json", "--pa", "--lock", PKG)] + [
+             ["dumpsys", "media.log", PKG, "framestats"]]
+
+
+@_params(MEDIA_LOG)
+def test_dumpsys_media_log_is_security(argv):
+    _security(argv)
+
+
+UNKNOWN_SERVICES = ["nonexistent", "media.audio_flinger", "batterystats", "procstats", "netstats", "SurfaceFlinger",
+                    "deviceidle", "dropbox", "gfxinfo", "Battery", "ACTIVITY", "battery.x", "batter"]
+
+
+@_params([["dumpsys"]]
+         + [["dumpsys", s] for s in UNKNOWN_SERVICES]
+         + [["dumpsys", s, f] for s in UNKNOWN_SERVICES for f in ("-h", "-a")]
+         + [["dumpsys", f] for f in ("-a", "-h", "-L", "-t", "--list", "--skip")]
+         + [["dumpsys", "-l", "media.log"], ["dumpsys", "-t", "5", "battery"], ["dumpsys", "--skip", "x", "battery"]])
+def test_dumpsys_all_services_and_unknown_services_are_security(argv):
+    _security(argv)
+
+
+@_params([["dumpsys", s, f] for s in LISTED_SERVICES if s != "meminfo"
+          for f in ("-a", "-c", "-d", "-l", "-f", "--help", "--checkin", "--proto")]
+         + [["dumpsys", "meminfo", f] for f in ("-s", "-S", "-l", "-A", "-ac", "--checkin", "--oom", "--help")]
+         + [["dumpsys", "meminfo", "-a", "-d"], ["dumpsys", "meminfo", "-a", PKG], ["dumpsys", "meminfo", PKG, "-a"],
+            ["dumpsys", "package", "-h", "-a"], ["dumpsys", "package", PKG, "-h"], ["dumpsys", "battery", PKG],
+            ["dumpsys", "activity", PKG]])
+def test_dumpsys_unlisted_flags_and_combinations_are_security(argv):
+    _security(argv)
+
+
+@_params([["dumpsys", "media.log"], ["dumpsys", "media.log", "-a"], ["dumpsys"], ["dumpsys", "nonexistent"],
+          ["dumpsys", "battery", "-a"]])
+def test_gate_unlisted_dumpsys_waits_for_approval(owner_store, adb_calls, argv):
+    res = mod_android.adb_shell(argv)
+    assert res["status"] == "APPROVAL_REQUIRED", res
+    assert adb_calls == []
+
+
+@_params([["dumpsys", "-l"], ["dumpsys", "package", PKG], ["dumpsys", "meminfo", "-a"],
+          ["dumpsys", "gfxinfo", PKG, "framestats"]])
+def test_gate_listed_dumpsys_runs_without_approval(owner_store, adb_calls, argv):
+    res = mod_android.adb_shell(argv)
+    assert res.get("status") is None and res["exit_code"] == 0, res
+    assert len(adb_calls) == 1
+    assert _sent_argv(adb_calls[0]) == argv

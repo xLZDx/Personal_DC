@@ -54,7 +54,10 @@ READONLY_SHELL = {
     "cat": None, "getenforce": None, "nproc": None, "free": None, "logcat": None,
 }
 START_FAILURE_MARKERS = ("Error:", "aborted", "No activities found")
-DUMPSYS_REFUSED = {"set", "reset", "unplug", "--reset", "enable", "disable", "put", "clear", "--clear"}
+# services whose plain dump only reads state (PM-S5-01: explicit list, never "any service")
+DUMPSYS_BARE_SERVICES = {"activity", "battery", "connectivity", "cpuinfo", "display", "meminfo", "package", "power",
+                         "thermalservice", "window"}
+DUMPSYS_SERVICE_FLAGS = {"meminfo": {"-a", "-c", "-d", "-h"}}  # every other listed service: -h only
 CAT_OK = ("/proc/meminfo", "/proc/cpuinfo", "/proc/stat", "/proc/loadavg", "/proc/version", "/proc/uptime",
           "/sys/class/thermal/", "/sys/class/power_supply/", "/sys/devices/system/cpu/")
 
@@ -706,23 +709,24 @@ def _pm_readonly(verb: str, args: list[str]) -> bool:
 
 
 def _dumpsys_readonly(args: list[str]) -> bool:
-    """dumpsys [<service> [flag]] | package|meminfo|gfxinfo <package> | gfxinfo <package> framestats."""
-    low = [a.casefold() for a in args]
-    bare = [a.lstrip("-") for a in low]  # "-reset" is refused like "reset" and "--reset"
-    if any(a in DUMPSYS_REFUSED or a.startswith("force") for a in bare):
-        return False
-    if args and not (NAME_ARG.fullmatch(args[0]) or FLAG.fullmatch(args[0])):
-        return False
-    if len(args) < 2:
+    """PM-S5-01: only listed service forms. dumpsys hands its arguments to the service, and for some services even a
+    plain dump consumes data (media.log), so an unknown service, an unlisted flag and the all-services dump
+    (bare ``dumpsys``) need an approval.
+
+    dumpsys -l | <service> | <service> <listed flag> | package|meminfo|gfxinfo <package> | gfxinfo <package> framestats
+    """
+    if args == ["-l"]:
         return True
-    service, word = args[0], args[1]
-    if len(args) == 3:
-        return service == "gfxinfo" and bool(PACKAGE_RE.fullmatch(word)) and args[2] == "framestats"
-    if len(args) > 3:
+    if not args:
         return False
-    if FLAG.fullmatch(word):
+    service, rest = args[0], args[1:]
+    if not rest:
+        return service in DUMPSYS_BARE_SERVICES
+    if len(rest) == 1 and service in DUMPSYS_BARE_SERVICES and rest[0] in DUMPSYS_SERVICE_FLAGS.get(service, {"-h"}):
         return True
-    return service in DUMPSYS_PACKAGE_SERVICES and bool(PACKAGE_RE.fullmatch(word))  # dotted: never a subcommand
+    if service not in DUMPSYS_PACKAGE_SERVICES or not PACKAGE_RE.fullmatch(rest[0]):  # dotted: never a subcommand
+        return False
+    return len(rest) == 1 or (service == "gfxinfo" and rest[1:] == ["framestats"])
 
 
 def _settings_readonly(args: list[str]) -> bool:
@@ -796,7 +800,7 @@ def _shell_classify(params: dict[str, Any]) -> tuple[set[str], str]:
 
 @gated({"android"}, classify=_dev_classify(_shell_classify), grant="adb_routine")
 def adb_shell(argv: list[str], serial: str = "", timeout_s: int = 60, approval_id: str | None = None) -> dict[str, Any]:
-    """Run a device shell command given as an argument list. Read-only commands (getprop, dumpsys, pm list,
+    """Run a device shell command given as an argument list. Read-only commands (getprop, dumpsys of listed services, pm list,
     ps, top -b -n 1, cat of /proc and /sys info files, df, wm size, settings get...) run under the standing
     grant; every other command needs an operator approval bound to the exact argv."""
     s = _serial(serial or None)

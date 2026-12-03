@@ -474,3 +474,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the pool expiry of the forwarder equalled the backend keep-alive timeout; with both scaled to 0.2 s about a third of the requests sent near the boundary failed with ReadError. Not reproduced at the real 5 s.
 - **Root cause**: default timeouts on both sides left no margin. Layer that missed it: author, tests, reviewers; seen in the live proxy log.
 - Rule next time: a client pool in front of a server keeps idle connections for clearly less than the server does, or not at all, and never retries non-idempotent requests to hide the race.
+
+## 2026-12-03 -- An authorization allowlist with a generic fallback is not an allowlist
+- **Kind**: FAILURE
+- **Facts**: any dumpsys service bare or with a short flag ran without approval; I recorded it as a pre-existing MINOR and sent the sprint to review; GPT-PM showed a documented destructive dump and raised it to MAJOR.
+- **Root cause**: I treated "already on base" as lower severity for the mechanism the task was changing. Layer that missed it: author and four internal reviewers (noted, not escalated); caught by GPT-PM.
+- Rule next time: when a task changes an authorization classifier, every generic fallback in it is in scope; unknown commands, services and flags require approval.
