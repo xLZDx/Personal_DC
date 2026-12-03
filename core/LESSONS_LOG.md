@@ -468,3 +468,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: `re.match(r"^...$")` classified `pm list packages "spotter\n"` and other argv as read-only; `logcat -d -f:V` passed the filter-spec pattern although `-f` writes a file. Found by functional-test-reviewer before commit; part of both defects already existed on base.
 - **Root cause**: patterns used `match` with `$`, and a value pattern allowed a leading `-`. Layer that missed it: author of the original grammar, earlier reviews and tests.
 - Rule next time: validate authorization arguments with `fullmatch`, and no positional value pattern may start with `-`.
+
+## 2026-12-03 -- A forwarder must not reuse a connection the backend is about to close
+- **Kind**: SHORTCOMING
+- **Facts**: the pool expiry of the forwarder equalled the backend keep-alive timeout; with both scaled to 0.2 s about a third of the requests sent near the boundary failed with ReadError. Not reproduced at the real 5 s.
+- **Root cause**: default timeouts on both sides left no margin. Layer that missed it: author, tests, reviewers; seen in the live proxy log.
+- Rule next time: a client pool in front of a server keeps idle connections for clearly less than the server does, or not at all, and never retries non-idempotent requests to hide the race.

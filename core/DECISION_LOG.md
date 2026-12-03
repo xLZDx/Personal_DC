@@ -484,3 +484,6 @@ Durable decisions and evidence only. Newest entries at the bottom. Full per-comm
 
 ## 2026-12-03 -- S5 EXT-RO-01 verification before commit
 * **Evidence:** functional-test-reviewer, TEMP=D:\Temp: test_ext50_readonly_shell 615 passed (includes adb_logcat filterspec cases and single-dash dumpsys refused words; a dumpsys word written with one dash, e.g. -reset, is now refused too). Before that one-line change: test_ext32_tunnel_proxy 230 passed, test_ext13 61 passed 7 failed and test_ext14 83 passed 2 failed (PolicyError outside allowed roots; same counts as base). No device was touched.
+
+## 2026-12-03 -- S5 EXT-PROXY-01 verification before commit
+* **Evidence:** functional-test-reviewer: test_ext51_proxy_idle 24 passed (19 passed 5 failed on base d1d677d, including a real uvicorn 502 at 0.2 s keep-alive); test_ext32_tunnel_proxy 230 passed. Added latency of a new connection per request not measured.
