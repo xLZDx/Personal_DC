@@ -9,6 +9,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1867,3 +1868,361 @@ def test_ssh_download_dot_tilde_path_without_a_home_folder_targets_the_checked_p
     assert not home.exists()
     server.ssh_download("any", "/x/" + name, local_path, overwrite=True)
     assert tilde_download.calls == [("any", home, "/x/" + name, False)]
+
+
+# =========================================================================== S9 review round 4
+
+ABC_SHA = hashlib.sha256(b"abc").hexdigest()
+# The shipped policy already refuses a path whose LAST component is "credentials"; that applies only to
+# operations on such a folder itself. Files inside it must be refused by the location rules.
+FOLDER_ITSELF = "|Protected file: Credentials$"
+
+
+def _assert_all_writes_refused(base: str, started: list) -> None:
+    """``base`` is a spelling of a protected folder that already holds ``keep.txt``."""
+    keep, new = base + "\\keep.txt", base + "\\new.txt"
+    attempts = {
+        "v1 overwrite": lambda: server.write_text_file(keep, "forged", overwrite=True),
+        "v1 create": lambda: server.write_text_file(new, "forged"),
+        "v1 replace": lambda: server.replace_text(keep, "original", "forged"),
+        "v1 mkdir": lambda: server.create_directory(base + "\\newdir"),
+        "v1 download new": lambda: server.ssh_download("any", "r/new.txt", new),
+        "v1 download over": lambda: server.ssh_download("any", "r/keep.txt", keep, overwrite=True),
+        "v1 download dir": lambda: server.ssh_download("any", "r/other.txt", base, overwrite=True),
+        "v2 safe_path existing": lambda: safe_path(keep, write=True),
+        "v2 safe_path new": lambda: safe_path(new, write=True),
+        "v2 upload existing": lambda: bt.binary_upload_begin(keep, 3, ABC_SHA),
+        "v2 upload new": lambda: bt.binary_upload_begin(new, 3, ABC_SHA),
+    }
+    accepted = []
+    for label, attempt in attempts.items():
+        try:
+            attempt()
+        except PolicyError as exc:
+            allowed = WRITE_REFUSALS + (FOLDER_ITSELF if label == "v1 download dir" else "")
+            assert re.search(allowed, str(exc)), f"{label}: unexpected refusal {exc}"
+        else:
+            accepted.append(label)
+    assert accepted == []
+    assert started == []
+
+
+def _protected_folder(folder: Path) -> Path:
+    folder.mkdir(parents=True)
+    (folder / "keep.txt").write_text("original", encoding="utf-8")
+    return folder
+
+
+def _assert_untouched(folder: Path) -> None:
+    assert [p.name for p in folder.iterdir()] == ["keep.txt"]
+    assert (folder / "keep.txt").read_text(encoding="utf-8") == "original"
+
+
+def _alias_of(alias: str, real: Path, work: Path, make_junction) -> str:
+    if alias == "upper":
+        return str(real).upper()
+    if alias == "junction":
+        make_junction(work / "alias", real)
+        return str(work / "alias")
+    return str(real)
+
+
+# --------------------------------------------------------------------------- 1: relocated Claude settings
+
+@pytest.mark.parametrize("alias", ["direct", "upper", "junction"])
+def test_writes_into_a_relocated_claude_config_dir_inside_an_allowed_root_are_refused(
+        fake_user, tmp_path, set_policy, work, make_junction, monkeypatch, alias):
+    set_policy(work)                                    # the folder is inside an ordinary allowed root
+    started = _recorded_scp(monkeypatch)
+    real = _protected_folder(work / "my-agent-settings")
+    server.write_text_file(str(real / "probe.txt"), "ok")   # ordinary folder until the variable names it
+    (real / "probe.txt").unlink()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(real))
+    _assert_all_writes_refused(_alias_of(alias, real, work, make_junction), started)
+    _assert_untouched(real)
+    beside = work / "my-agent-settings-notes.txt"
+    server.write_text_file(str(beside), "ok")
+    assert beside.read_text(encoding="utf-8") == "ok"
+
+
+# --------------------------------------------------------------------------- 2: junctioned project agent folders
+
+@pytest.mark.parametrize("spelling", ["lower", "upper", "relative"])
+@pytest.mark.parametrize("name", [".claude", ".codex", ".gemini"])
+def test_writes_through_a_junctioned_project_agent_folder_are_refused(
+        fake_user, set_policy, work, make_junction, monkeypatch, name, spelling):
+    set_policy(work)
+    started = _recorded_scp(monkeypatch)
+    real = _protected_folder(work / "ordinary")
+    project = work / "project"
+    project.mkdir()
+    link = make_junction(project / name, real)
+    if spelling == "relative":
+        monkeypatch.chdir(project)
+        base = name
+    else:
+        base = str(project / (name.upper() if spelling == "upper" else name))
+    keep, new = base + "\\keep.txt", base + "\\new.txt"
+    attempts = {
+        "v1 overwrite": lambda: server.write_text_file(keep, "forged", overwrite=True),
+        "v1 create": lambda: server.write_text_file(new, "forged"),
+        "v1 replace": lambda: server.replace_text(keep, "original", "forged"),
+        "v1 mkdir": lambda: server.create_directory(base + "\\newdir"),
+        "v1 mkdir nested": lambda: server.create_directory(base + "\\a\\b"),
+        "v1 download over": lambda: server.ssh_download("any", "r/keep.txt", keep, overwrite=True),
+        "v1 download dir": lambda: server.ssh_download("any", "r/other.txt", base, overwrite=True),
+        "v2 safe_path existing": lambda: safe_path(keep, write=True),
+        "v2 safe_path new": lambda: safe_path(new, write=True),
+        "v2 upload new": lambda: bt.binary_upload_begin(new, 3, ABC_SHA),
+    }
+    accepted = []
+    for label, attempt in attempts.items():
+        try:
+            attempt()
+        except PolicyError as exc:
+            assert re.search(WRITE_REFUSALS + "|REPARSE_POINT_IN_PATH", str(exc)), f"{label}: {exc}"
+        else:
+            accepted.append(label)
+    assert accepted == []
+    assert started == []
+    _assert_untouched(real)
+    assert os.path.isdir(link)
+    # Control: the refusal comes from the requested spelling; the target by its own name is ordinary.
+    server.write_text_file(str(real / "own.txt"), "ok")
+    assert (real / "own.txt").read_text(encoding="utf-8") == "ok"
+
+
+# --------------------------------------------------------------------------- 3: Windows credential stores
+
+WINDOWS_STORES = [(base, "Microsoft\\" + name) for base in ("local", "roaming")
+                  for name in ("Credentials", "Vault", "Protect", "Crypto")]
+WINDOWS_STORES += [("programdata", "Microsoft\\Vault"), ("programdata", "Microsoft\\Crypto")]
+CLIENT_WRITE_FOLDERS = [("user", ".docker"), ("user", ".kube"), ("user", ".config\\gcloud"), ("roaming", "gcloud"),
+                        ("user", ".config\\gh"), ("roaming", "GitHub CLI")]
+
+
+def _ids(rows):
+    return [f"{b}-{r}" for b, r in rows]
+
+
+@pytest.mark.parametrize("alias", ["direct", "upper", "junction"])
+@pytest.mark.parametrize("base,relative", WINDOWS_STORES, ids=_ids(WINDOWS_STORES))
+def test_windows_credential_stores_refuse_reading(fake_user, work, make_junction, base, relative, alias):
+    real = _protected_folder(getattr(fake_user, base) / relative)
+    seen = _alias_of(alias, real, work, make_junction)
+    target = seen + "\\keep.txt"
+    _assert_binary_reads_refused(target)
+    with pytest.raises(PolicyError, match=BINARY_READ_REFUSALS):
+        bt.binary_download_chunk(target, expected_sha256=hashlib.sha256(b"original").hexdigest())
+    with pytest.raises(PolicyError, match="SENSITIVE_LOCATION_READ_REFUSED"):
+        server.read_text_file(target)
+    with pytest.raises(PolicyError, match="SENSITIVE_LOCATION_READ_REFUSED" + FOLDER_ITSELF):
+        server.list_directory(seen)
+
+
+@pytest.mark.parametrize("alias", ["direct", "upper", "junction"])
+@pytest.mark.parametrize("base,relative", WINDOWS_STORES + CLIENT_WRITE_FOLDERS,
+                         ids=_ids(WINDOWS_STORES + CLIENT_WRITE_FOLDERS))
+def test_credential_stores_and_client_settings_refuse_writing(
+        fake_user, work, make_junction, monkeypatch, base, relative, alias):
+    started = _recorded_scp(monkeypatch)
+    real = _protected_folder(getattr(fake_user, base) / relative)
+    _assert_all_writes_refused(_alias_of(alias, real, work, make_junction), started)
+    _assert_untouched(real)
+
+
+@pytest.mark.parametrize("base,relative", WINDOWS_STORES + CLIENT_WRITE_FOLDERS,
+                         ids=_ids(WINDOWS_STORES + CLIENT_WRITE_FOLDERS))
+def test_a_credential_or_client_folder_that_does_not_exist_yet_cannot_be_created(fake_user, base, relative):
+    folder = getattr(fake_user, base) / relative
+    with pytest.raises(PolicyError, match=WRITE_REFUSALS + FOLDER_ITSELF):
+        server.create_directory(str(folder))
+    for attempt in (lambda: server.create_directory(str(folder / "sub")),
+                    lambda: server.write_text_file(str(folder / "a.txt"), "forged"),
+                    lambda: safe_path(str(folder / "a.txt"), write=True),
+                    lambda: bt.binary_upload_begin(str(folder / "a.txt"), 3, ABC_SHA)):
+        with pytest.raises(PolicyError, match=WRITE_REFUSALS):
+            attempt()
+    assert not folder.exists()
+
+
+@pytest.mark.parametrize("base,relative", [
+    ("local", "Microsoft\\Other"), ("roaming", "Microsoft\\Other"), ("local", "Microsoft\\Credentials-notes"),
+    ("local", "Vault"), ("user", ".docker-notes"), ("user", ".kube-notes"), ("user", ".config\\gh-notes"),
+])
+def test_siblings_of_credential_stores_stay_readable_and_writable(fake_user, base, relative):
+    folder = _protected_folder(getattr(fake_user, base) / relative)
+    keep = str(folder / "keep.txt")
+    digest = hashlib.sha256(b"original").hexdigest()
+    assert server.read_text_file(keep)["content"] == "original"
+    assert "keep.txt" in {row["name"] for row in server.list_directory(str(folder))}
+    assert bt.file_info(keep)["sha256"] == digest
+    assert base64.b64decode(bt.binary_download_chunk(keep, expected_sha256=digest)["data_base64"]) == b"original"
+    server.replace_text(keep, "original", "changed")
+    assert (folder / "keep.txt").read_text(encoding="utf-8") == "changed"
+    server.write_text_file(str(folder / "new.txt"), "ok")
+    server.create_directory(str(folder / "newdir"))
+    assert (folder / "new.txt").read_text(encoding="utf-8") == "ok"
+    assert (folder / "newdir").is_dir()
+    assert safe_path(str(folder / "x.txt"), write=True) == (folder / "x.txt").resolve(strict=False)
+    uid = bt.binary_upload_begin(str(folder / "up.bin"), 3, ABC_SHA)["upload_id"]
+    bt.binary_upload_chunk(uid, 0, base64.b64encode(b"abc").decode())
+    bt.binary_upload_finish(uid)
+    assert (folder / "up.bin").read_bytes() == b"abc"
+
+
+# --------------------------------------------------------------------------- 4: download integrity
+
+OLD_BYTES = b"A" * 200_000
+NEW_BYTES = b"B" * 200_000
+OLD_SHA = hashlib.sha256(OLD_BYTES).hexdigest()
+NEW_SHA = hashlib.sha256(NEW_BYTES).hexdigest()
+FIXED_MTIME_NS = 1_600_000_000_000_000_000
+
+
+def _original(work: Path) -> Path:
+    target = work / "data.bin"
+    target.write_bytes(OLD_BYTES)
+    os.utime(target, ns=(FIXED_MTIME_NS, FIXED_MTIME_NS))
+    return target
+
+
+def _swap_keeping_size_and_mtime(target: Path, how: str) -> None:
+    before = target.stat()
+    if how == "os.replace":
+        other = target.with_name("other.bin")
+        other.write_bytes(NEW_BYTES)
+        os.utime(other, ns=(before.st_atime_ns, before.st_mtime_ns))
+        os.replace(other, target)
+    else:
+        with target.open("r+b") as stream:
+            stream.write(NEW_BYTES)
+        os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = target.stat()                       # precondition: size and modification time cannot tell them apart
+    assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+    assert target.read_bytes() == NEW_BYTES
+
+
+def _prime(target: Path, how: str) -> None:
+    if how == "file_info":
+        assert bt.file_info(str(target))["sha256"] == OLD_SHA
+    else:
+        first = bt.binary_download_chunk(str(target), 0, 65536)
+        assert first["sha256"] == OLD_SHA
+        assert base64.b64decode(first["data_base64"]) == OLD_BYTES[:65536]
+
+
+@pytest.mark.parametrize("offset", [0, 65536])
+@pytest.mark.parametrize("swap", ["os.replace", "in-place"])
+@pytest.mark.parametrize("primer", ["file_info", "first_chunk"])
+def test_old_digest_is_refused_after_a_same_size_same_mtime_swap(work, primer, swap, offset):
+    target = _original(work)
+    _prime(target, primer)
+    _swap_keeping_size_and_mtime(target, swap)
+    with pytest.raises(PolicyError, match="FILE_CHANGED_DURING_TRANSFER"):
+        bt.binary_download_chunk(str(target), offset, 65536, expected_sha256=OLD_SHA)
+
+
+@pytest.mark.parametrize("reader", ["file_info", "chunk"])
+@pytest.mark.parametrize("swap", ["os.replace", "in-place"])
+@pytest.mark.parametrize("primer", ["file_info", "first_chunk"])
+def test_new_digest_is_reported_after_a_same_size_same_mtime_swap(work, primer, swap, reader):
+    target = _original(work)
+    _prime(target, primer)
+    _swap_keeping_size_and_mtime(target, swap)
+    if reader == "file_info":
+        assert bt.file_info(str(target))["sha256"] == NEW_SHA
+    else:
+        out = bt.binary_download_chunk(str(target), 65536, 65536)
+        assert out["sha256"] == NEW_SHA
+        assert base64.b64decode(out["data_base64"]) == NEW_BYTES[65536:131072]
+    with pytest.raises(PolicyError, match="FILE_CHANGED_DURING_TRANSFER"):
+        bt.binary_download_chunk(str(target), 0, 65536, expected_sha256=OLD_SHA)
+
+
+def test_every_one_of_many_quick_in_place_swaps_is_noticed(work):
+    target = work / "small.bin"
+    stale = []
+    target.write_bytes(b"0000")
+    os.utime(target, ns=(FIXED_MTIME_NS, FIXED_MTIME_NS))
+    for index in range(1, 201):
+        bt.file_info(str(target))
+        data = f"{index:04d}".encode()
+        with target.open("r+b") as stream:
+            stream.write(data)
+        os.utime(target, ns=(FIXED_MTIME_NS, FIXED_MTIME_NS))
+        if bt.file_info(str(target))["sha256"] != hashlib.sha256(data).hexdigest():
+            stale.append(index)
+    assert stale == []
+
+
+def test_a_rewrite_during_one_chunk_call_never_pairs_new_bytes_with_the_old_digest(work, monkeypatch):
+    target = _original(work)
+    _prime(target, "file_info")
+    real = bt._file_sha256
+
+    def hash_then_rewrite(path, handle):
+        digest = real(path, handle)
+        _swap_keeping_size_and_mtime(target, "in-place")     # lands between the digest and the byte read
+        return digest
+
+    monkeypatch.setattr(bt, "_file_sha256", hash_then_rewrite)
+    with pytest.raises(PolicyError, match="FILE_CHANGED_DURING_TRANSFER"):
+        bt.binary_download_chunk(str(target), 0, 65536, expected_sha256=OLD_SHA)
+
+
+def test_an_unchanged_file_downloads_completely_across_several_chunks(work):
+    target = _original(work)
+    assert bt.file_info(str(target))["sha256"] == OLD_SHA
+    received, offset, calls = b"", 0, 0
+    while True:
+        out = bt.binary_download_chunk(str(target), offset, 65536, expected_sha256=OLD_SHA.upper())
+        assert out["sha256"] == OLD_SHA and out["total_bytes"] == len(OLD_BYTES)
+        received += base64.b64decode(out["data_base64"])
+        offset, calls = out["next_offset"], calls + 1
+        if out["eof"]:
+            break
+        assert calls < 10
+    assert calls == 4                                   # ceil(200000 / 65536)
+    assert received == OLD_BYTES
+    assert bt.file_info(str(target))["sha256"] == OLD_SHA
+
+
+def _published_with_leftover_staging(work, monkeypatch):
+    """Publish an upload while the staging cleanup 'fails', so that a retry of finish is possible."""
+    target = work / "up.bin"
+    uid = bt.binary_upload_begin(str(target), len(OLD_BYTES[:3000]), hashlib.sha256(OLD_BYTES[:3000]).hexdigest())
+    uid = uid["upload_id"]
+    bt.binary_upload_chunk(uid, 0, base64.b64encode(OLD_BYTES[:3000]).decode())
+    with monkeypatch.context() as patch:
+        patch.setattr(bt, "_cleanup", lambda meta, part: None)
+        bt.binary_upload_finish(uid)
+    assert target.read_bytes() == OLD_BYTES[:3000]
+    return uid, target
+
+
+def test_a_finished_upload_can_be_retried(work, monkeypatch):
+    uid, target = _published_with_leftover_staging(work, monkeypatch)
+    out = bt.binary_upload_finish(uid)
+    assert out["already_published"] is True
+    assert out["sha256"] == hashlib.sha256(OLD_BYTES[:3000]).hexdigest()
+    assert target.read_bytes() == OLD_BYTES[:3000]
+
+
+@pytest.mark.parametrize("swap", ["os.replace", "in-place"])
+def test_retried_finish_refuses_a_published_file_swapped_behind_the_same_size_and_mtime(work, monkeypatch, swap):
+    uid, target = _published_with_leftover_staging(work, monkeypatch)
+    bt.file_info(str(target))                           # the digest of the published bytes is now known
+    before = target.stat()
+    forged = b"C" * before.st_size
+    if swap == "os.replace":
+        other = target.with_name("other.bin")
+        other.write_bytes(forged)
+        os.utime(other, ns=(before.st_atime_ns, before.st_mtime_ns))
+        os.replace(other, target)
+    else:
+        target.write_bytes(forged)
+        os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+    with pytest.raises(PolicyError, match="PUBLISHED_TARGET_CHANGED"):
+        bt.binary_upload_finish(uid)
+    assert target.read_bytes() == forged

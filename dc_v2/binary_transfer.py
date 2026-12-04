@@ -23,7 +23,7 @@ import shutil
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from mcp.types import ToolAnnotations
 from personal_dc.policy import PolicyError, check_file_destination, refuse_sensitive_read
@@ -46,7 +46,7 @@ _ALLOWED_EXT = {".zip", ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".txt", ".md",
                 ".json", ".csv", ".xlsx", ".docx", ".pptx", ".mp4", ".bin"}
 _HEX = re.compile(r"^[a-f0-9]{64}$")
 _ID = re.compile(r"^[a-f0-9]{32}$")
-_HASH_CACHE: dict[tuple[str, int, int], str] = {}
+_HASH_CACHE: dict[tuple[Any, ...], str] = {}
 
 
 def _root() -> Path:
@@ -222,7 +222,7 @@ def binary_upload_finish(upload_id: str) -> dict[str, Any]:
         data = _load_meta(meta)
         dest = _target(data["dest"])
         if data.get("published"):                       # retry after a cleanup failure
-            if dest.is_file() and _file_sha256(dest, dest.stat()) == data["sha256"]:
+            if dest.is_file() and _current_sha256(dest) == data["sha256"]:
                 _cleanup(meta, part)
                 return {"ok": True, "path": str(dest), "bytes": data["size"], "sha256": data["sha256"],
                         "already_published": True}
@@ -270,19 +270,56 @@ def _cleanup(meta: Path, part: Path) -> None:
             item.unlink(missing_ok=True)
 
 
-def _file_sha256(path: Path, stat: os.stat_result) -> str:
-    key = (str(path), stat.st_size, stat.st_mtime_ns)
+def _change_time(fd: int) -> int | None:
+    """File-system change time: unlike the modification time, restoring timestamps does not bring it back."""
+    if os.name != "nt":
+        return os.fstat(fd).st_ctime_ns
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    class _BasicInfo(ctypes.Structure):
+        _fields_ = [("created", ctypes.c_longlong), ("accessed", ctypes.c_longlong),
+                    ("written", ctypes.c_longlong), ("changed", ctypes.c_longlong),
+                    ("attributes", wintypes.DWORD)]
+
+    query = ctypes.WinDLL("kernel32", use_last_error=True).GetFileInformationByHandleEx
+    query.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    query.restype = wintypes.BOOL
+    info = _BasicInfo()
+    if not query(msvcrt.get_osfhandle(fd), 0, ctypes.byref(info), ctypes.sizeof(info)):
+        return None
+    return info.changed or None
+
+
+def _identity(handle: BinaryIO) -> tuple[int, int, int, int, int | None]:
+    st = os.fstat(handle.fileno())
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, _change_time(handle.fileno())
+
+
+def _file_sha256(path: Path, handle: BinaryIO) -> str:
+    """Digest of the open file, cached by file identity; without a change time nothing is cached."""
+    identity = _identity(handle)
+    key = (str(path), *identity)
     cached = _HASH_CACHE.get(key)
     if cached:
         return cached
     digest = hashlib.sha256()
+    handle.seek(0)
+    for block in iter(lambda: handle.read(1 << 20), b""):
+        digest.update(block)
+    if _identity(handle) != identity:
+        raise PolicyError("FILE_CHANGED_DURING_TRANSFER")
+    if identity[-1] is not None:
+        if len(_HASH_CACHE) > 64:
+            _HASH_CACHE.clear()
+        _HASH_CACHE[key] = digest.hexdigest()
+    return digest.hexdigest()
+
+
+def _current_sha256(path: Path) -> str:
     with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(block)
-    if len(_HASH_CACHE) > 64:
-        _HASH_CACHE.clear()
-    _HASH_CACHE[key] = digest.hexdigest()
-    return _HASH_CACHE[key]
+        return _file_sha256(path, handle)
 
 
 def _readable(path: str) -> Path:
@@ -296,10 +333,11 @@ def _readable(path: str) -> Path:
 def file_info(path: str) -> dict[str, Any]:
     """Size, mtime and SHA-256 (files up to the download limit) of a file in an allowed root."""
     safe = _readable(path)
-    st = safe.stat()
-    out: dict[str, Any] = {"path": str(safe), "size": st.st_size, "mtime_ns": st.st_mtime_ns}
-    if st.st_size <= limit("max_download_bytes"):
-        out["sha256"] = _file_sha256(safe, st)
+    with safe.open("rb") as handle:
+        st = os.fstat(handle.fileno())
+        out: dict[str, Any] = {"path": str(safe), "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+        if st.st_size <= limit("max_download_bytes"):
+            out["sha256"] = _file_sha256(safe, handle)
     return out
 
 
@@ -311,21 +349,22 @@ def binary_download_chunk(path: str, offset: int = 0, length: int = 65536,
     are refused. If the file changes mid-transfer the call fails with FILE_CHANGED_DURING_TRANSFER.
     """
     safe = _readable(path)
-    st = safe.stat()
-    if st.st_size > limit("max_download_bytes"):
-        raise PolicyError("FILE_TOO_LARGE_FOR_DOWNLOAD")
-    if type(offset) is not int or offset < 0 or offset > st.st_size:
-        raise PolicyError("INVALID_OFFSET")
-    length = max(1, min(int(length), _MAX_DOWNLOAD_CHUNK))
-    sha = _file_sha256(safe, st)
-    if expected_sha256 and expected_sha256.lower() != sha:
-        raise PolicyError("FILE_CHANGED_DURING_TRANSFER")
+    # One handle for the identity, the digest and the bytes: they always describe the same file.
     with safe.open("rb") as handle:
-        after = os.fstat(handle.fileno())
-        if after.st_size != st.st_size or after.st_mtime_ns != st.st_mtime_ns:
+        identity = _identity(handle)
+        st = os.fstat(handle.fileno())
+        if st.st_size > limit("max_download_bytes"):
+            raise PolicyError("FILE_TOO_LARGE_FOR_DOWNLOAD")
+        if type(offset) is not int or offset < 0 or offset > st.st_size:
+            raise PolicyError("INVALID_OFFSET")
+        length = max(1, min(int(length), _MAX_DOWNLOAD_CHUNK))
+        sha = _file_sha256(safe, handle)
+        if expected_sha256 and expected_sha256.lower() != sha:
             raise PolicyError("FILE_CHANGED_DURING_TRANSFER")
         handle.seek(offset)
         data = handle.read(length)
+        if _identity(handle) != identity:
+            raise PolicyError("FILE_CHANGED_DURING_TRANSFER")
     if offset == 0:
         _audit("binary.download", "OK", path=str(safe), size=st.st_size, sha256=sha)
     end = offset + len(data)

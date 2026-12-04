@@ -552,3 +552,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: `os.path.expanduser` and `Path.expanduser` treat `./~x` differently, so the checked folder and the used folder could differ. Found by code-reviewer before the push.
 - **Root cause**: the fix introduced a second way to derive a path that was already derived once. Layer that missed it: author, tests; caught by code-reviewer.
 - Rule next time: derive a path one way and reuse that value or the identical expression everywhere it is checked and used.
+
+## 2026-12-04 -- Final review found four defects that five local review rounds missed
+- **Kind**: FAILURE
+- **Facts**: GPT-PM found a relocated agent folder writable, an agent folder junction bypass, readable Windows credential stores and a stale download digest. The first two repeat patterns already fixed once for reads and for PowerShell profiles.
+- **Root cause**: each earlier finding was fixed for the reported instance, not for the whole class; later local reviews saw only deltas. Layer that missed it: author, tests, local reviewers; caught by GPT-PM.
+- Rule next time: when a path rule finding is fixed, apply it to every sibling rule in the same change (read and write lists, requested and resolved path, relocation environment variables), and give one reviewer the whole mechanism, not the delta.

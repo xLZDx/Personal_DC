@@ -111,19 +111,28 @@ def _is_powershell_profile(path: Path) -> bool:
     return str(path.parent).casefold() in {str(folder).casefold() for folder in folders}
 
 
+def _client_secret_dirs() -> list[Path]:
+    """Agent / cloud / SSH client settings and Windows credential stores: refused for read and for write."""
+    home, local, roaming = _user_dirs()
+    program_data = Path(os.environ.get("ProgramData") or "C:/ProgramData")
+    windows_stores = [base / "Microsoft" / name for base in (local, roaming)
+                      for name in ("Credentials", "Vault", "Protect", "Crypto")]
+    windows_stores += [program_data / "Microsoft" / name for name in ("Vault", "Crypto")]
+    return [*(home / name for name in (".claude", ".codex", ".gemini", ".ssh", ".docker", ".kube")),
+            home / ".config" / "gcloud", roaming / "gcloud",
+            home / ".config" / "gh", roaming / "GitHub CLI",
+            roaming / "Claude", roaming / "tunnel-client", *windows_stores,
+            *_env_paths("CODEX_HOME", "CLAUDE_CONFIG_DIR", "CLOUDSDK_CONFIG", "DOCKER_CONFIG", "GH_CONFIG_DIR")]
+
+
 def refuse_sensitive_read(path: Path) -> None:
     """Refuse reading gateway state, agent / cloud / SSH settings and credential stores.
 
     ``path`` must already be resolved by ``Policy.resolve_path``. Used by the v1 read tools and binary download.
     """
-    home, local, roaming = _user_dirs()
+    _home, local, _roaming = _user_dirs()
     folders = [local / "Personal_DC", local / "Personal_DC_V2", local / "Personal_DC_Ext",
-               *(home / name for name in (".claude", ".codex", ".gemini", ".ssh", ".docker", ".kube")),
-               home / ".config" / "gcloud", roaming / "gcloud",
-               home / ".config" / "gh", roaming / "GitHub CLI",
-               roaming / "Claude", roaming / "tunnel-client",
-               *_env_paths("PDC_V2_STATE_DIR", "PDC_EXT_STATE_DIR", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
-                           "CLOUDSDK_CONFIG", "DOCKER_CONFIG", "GH_CONFIG_DIR")]
+               *_client_secret_dirs(), *_env_paths("PDC_V2_STATE_DIR", "PDC_EXT_STATE_DIR")]
     if _under_any(path, folders) or _is_packaged_claude(path, local):
         raise PolicyError("SENSITIVE_LOCATION_READ_REFUSED")
     name = path.name.casefold()
@@ -239,9 +248,9 @@ class Policy:
         if write and (any(self._inside(path, root) for root in self.system_write_protected)
                       or "system volume information" in parts):
             raise PolicyError("PROTECTED_WINDOWS_LOCATION")
-        # The requested spelling matters too: resolving a junctioned PowerShell folder changes the folder name.
+        # The requested spelling matters too: resolving a junctioned .claude or PowerShell folder loses its name.
         requested = Path(os.path.abspath(os.path.expanduser(str(raw))))
-        if write and (self.is_agent_or_startup_path(path) or _is_powershell_profile(requested)):
+        if write and (self.is_agent_or_startup_path(path) or self.is_agent_or_startup_path(requested)):
             raise PolicyError("AGENT_OR_STARTUP_LOCATION_PROTECTED")
         return path
 
@@ -256,10 +265,9 @@ class Policy:
             return True
         startup = Path("Microsoft") / "Windows" / "Start Menu" / "Programs" / "Startup"
         program_data = Path(os.environ.get("ProgramData") or "C:/ProgramData")
-        targets = [home / ".codex", home / ".gemini", roaming / "Claude", roaming / "tunnel-client", home / ".gitconfig",
-                   home / ".config" / "git", roaming / startup,
+        targets = [*_client_secret_dirs(), home / ".gitconfig", home / ".config" / "git", roaming / startup,
                    home / "AppData" / "Roaming" / startup, program_data / startup,
-                   *_env_paths("CODEX_HOME", "GIT_CONFIG_GLOBAL")]
+                   *_env_paths("GIT_CONFIG_GLOBAL")]
         targets.extend(base / "git" for base in _env_paths("XDG_CONFIG_HOME"))
         return _under_any(path, targets)
 

@@ -580,3 +580,7 @@ Durable decisions and evidence only. Newest entries at the bottom. Full per-comm
 ## 2026-12-04 -- S9: `./~name` stays a home reference
 * **Evidence:** functional-test-reviewer: four new cases expecting a literal `./~x` folder failed; the first policy check (unchanged since before this sprint) reads it as a home reference in every v1 tool.
 * **Decision:** keep one rule for all tools in this sprint; the download only has to use the same folder the check used. Changing the shared expansion is recorded in BL-13. The tests are corrected to that contract.
+
+## 2026-12-04 -- S9: GPT-PM requested changes on fbe5c98 (4 MAJOR), all accepted and fixed
+* **Evidence:** GPT-PM request 7d1c4a52-9b0e-4f3a-8c61-2e5f9a0b4d17, verdict CHANGES_REQUESTED for fbe5c98: PM-S9-01 relocated `CLAUDE_CONFIG_DIR` writable; PM-S9-02 a junctioned `.claude`/`.codex`/`.gemini` folder lost its name on resolution; PM-S9-03 Windows credential stores readable; PM-S9-04 the download digest cache could return a stale SHA-256 after a same-size, same-mtime replacement. The first three were confirmed by reading the source, as was the cache key for the fourth.
+* **Decision:** one list of client settings and credential stores serves both the read and the write refusal (so `.docker`, `.kube`, gcloud and gh settings become write-refused too); agent refusals are evaluated on the requested and the resolved path; the digest is cached by file identity including the file-system change time and one open handle serves identity, digest and bytes.
