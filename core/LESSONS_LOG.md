@@ -552,3 +552,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: a second tester was allowed to run while the S7 verification with 0.22 s deadline cases was active; one case failed.
 - **Root cause**: parallel agents were told to wait for a process name, which does not stop one that is already running or a later one. Layer that missed it: author.
 - Rule next time: run suites with sub-second deadlines alone; do not start another test agent until they finish.
+
+## 2026-12-04 -- Comparing a flaky failure with the base branch settled it
+- **Kind**: SUCCESS
+- **Facts**: alternating the deadline cases between the sprint head and an export of `main` showed the same failures on both within twenty minutes.
+- **Why it worked**: both sides ran under the same machine load, and the diff was checked for code on the failing path.
+- Rule next time: when a timing test fails, run it alternately on the base branch before changing code or calling it flaky.

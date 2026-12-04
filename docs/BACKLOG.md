@@ -83,3 +83,4 @@
 - **Finding:** the result and deadline checks passed; the fake server recorded no peer close. By reading, the fake records a close only after it has read the whole request, so a client that gives up earlier leaves no record. Not proven.
 - **Recommended action:** have the fake record an early close, or report the accepted connections in the assertion. This changes a protected test and needs the owner's approval.
 - **Acceptance:** the case passes repeatedly under load, or the cause is shown to be a product defect and fixed.
+- **Comparison (2026-12-04):** on `main` 6195bef the same short-deadline family fails under load (`a_headers_never_sent-0.22` and the finished-calls leak case), so the sensitivity predates S7. Likely fixes are test-side: a warm-up call, recording an early peer close in the fake, waiting for `calls()` before asserting.
