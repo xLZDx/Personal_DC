@@ -265,10 +265,10 @@ def _call_production(tool: str, arguments: dict[str, Any], read_timeout_s: float
     if result.get("isError"):
         return _error(first_text if first_text is not None else "tool error")
     requested = arguments.get("tool_name")  # the AEVE tool asked for; only aeve_tools_call has it
-    sent = arguments.get("arguments")  # and the arguments it was asked with
+    call_args = arguments.get("arguments")  # and the arguments it was asked with
     structured = result.get("structuredContent")
     if isinstance(structured, dict):
-        return _normalize_outcome(tool, structured, requested, sent)
+        return _normalize_outcome(tool, structured, requested, call_args)
     if tool in _AEVE_TOOLS and isinstance(content, list) and len(content) > 1:
         return _unknown("INVALID_RESPONSE_AFTER_SEND")  # which item is the answer cannot be verified
     if first_text is not None:
@@ -276,7 +276,7 @@ def _call_production(tool: str, arguments: dict[str, Any], read_timeout_s: float
             parsed = json.loads(first_text)
         except (ValueError, RecursionError):
             return _normalize_outcome(tool, {"text": first_text}, requested)
-        return _normalize_outcome(tool, parsed if isinstance(parsed, dict) else {"result": parsed}, requested, sent)
+        return _normalize_outcome(tool, parsed if isinstance(parsed, dict) else {"result": parsed}, requested, call_args)
     return _normalize_outcome(tool, {"text": ""}, requested)
 
 
@@ -487,14 +487,14 @@ def _listed_success(result: dict[str, Any], requested: Any, sent: Any = _NOT_GIV
         if not consistent(payload):
             return False
         return sent is _NOT_GIVEN or answers is None or (isinstance(sent, dict) and answers(payload, sent))
-    except UnicodeEncodeError:  # a lone surrogate cannot come from a UTF-8 contract file
+    except (UnicodeEncodeError, RecursionError):  # a lone surrogate or runaway nesting is never genuine
         return False
 
 
 def _complete_conflict(result: dict[str, Any], requested: Any) -> tuple[str, str] | None:
     """Why an aeve_tools_call answer that says COMPLETE is still not a success: (outcome status, code), or None.
-    Only the full bridge envelope for the requested tool counts, and the bridge copies COMPLETE from that tool's
-    own JSON payload, so a contradiction here is never genuine."""
+    Only the full bridge envelope for the requested tool counts. The runtime answers with JSON objects and the bridge
+    copies COMPLETE verbatim from their ``status``, so other content or a contradiction here is never genuine."""
     unverifiable = "UPSTREAM_OUTCOME_UNKNOWN"
     if not isinstance(requested, str) or result.get("tool_name") != requested:
         return unverifiable, "AEVE_TOOL_MISMATCH"
@@ -511,9 +511,7 @@ def _complete_conflict(result: dict[str, Any], requested: Any) -> tuple[str, str
     for item in content:
         try:
             payload = json.loads(item["text"])
-        except ValueError:
-            continue  # plain text from an unlisted tool contradicts nothing
-        except RecursionError:
+        except (ValueError, RecursionError):  # not JSON, truncated, oversized integer or runaway nesting
             return unverifiable, "AEVE_PAYLOAD_UNVERIFIABLE"
         if not isinstance(payload, dict):
             return unverifiable, "AEVE_PAYLOAD_UNVERIFIABLE"
@@ -522,11 +520,11 @@ def _complete_conflict(result: dict[str, Any], requested: Any) -> tuple[str, str
         status = _upper(payload.get("status"))
         if "error" in payload or (status not in (None, "COMPLETE") and status not in _UNKNOWN_STATUSES):
             return "UPSTREAM_ERROR", "AEVE_PAYLOAD_FAILURE"
-        if "status" in payload and status != "COMPLETE":
+        if "status" in payload and payload["status"] != "COMPLETE":
             return unverifiable, "AEVE_PAYLOAD_UNVERIFIABLE"
         if not listed and payload.get("schema_version") in tuple(_LISTED_SCHEMAS):
             return unverifiable, "AEVE_PAYLOAD_UNVERIFIABLE"
-    if payloads and not any("status" in payload for payload in payloads):
+    if not any("status" in payload for payload in payloads):  # nothing the bridge could have copied
         return unverifiable, "AEVE_PAYLOAD_UNVERIFIABLE"
     if listed:  # a listed tool never reports COMPLETE: only _listed_success may accept its payload
         return unverifiable, "AEVE_CONTRACT_NOT_MET"

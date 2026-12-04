@@ -24,8 +24,8 @@ from unittest import mock
 import pytest
 
 from personal_dc import aeve_bridge
-from pdc_ext import mod_prod
-from tests_ext.conftest import audit_lines
+from pdc_ext import gate, mod_prod
+from tests_ext.conftest import PASSPHRASE, audit_lines
 from tests_ext.test_ext41_prod_bridge import PRODUCTION_PORTS, Fake, _approved_call, _free_port, _mcp_result
 
 CLONE = Path(r"D:\Repo\AEVE_runtime\6787c8db")
@@ -488,16 +488,22 @@ def _complete_non_json(tool: str) -> dict[str, Any]:
             "content": [{"type": "text", "text": "y" * 5000}], "isError": False}
 
 
+def _complete_json(tool: str) -> dict[str, Any]:
+    # profile_runtime.task_view success shape with a long field
+    payload = {"status": "COMPLETE", "task": {"task_id": "a" * 32, "label": "y" * 5000}}
+    return {**_complete_non_json(tool), "content": [{"type": "text", "text": json.dumps(payload)}]}
+
+
 @pytest.mark.parametrize("tool", ["aeve.task.get"])
 def test_v5_complete_success_is_unchanged_and_ok(wire, tool):
-    wire["result"] = _complete_non_json(tool)
+    wire["result"] = _complete_json(tool)
     before = len(_done("aeve_tools_call"))
     assert _bridged(tool, {}) == wire["result"]
     _assert_audited("aeve_tools_call", before, "OK")
 
 
-@pytest.mark.parametrize("tool", ["aeve.routes.list", "aeve.profiles.list"])
-def test_v5_complete_non_json_under_a_listed_tool_is_rejected(wire, tool):
+@pytest.mark.parametrize("tool", ["aeve.task.get", "aeve.routes.list", "aeve.profiles.list"])
+def test_v5_complete_non_json_is_rejected(wire, tool):
     wire["result"] = _complete_non_json(tool)
     before = len(_done("aeve_tools_call"))
     got = _bridged(tool, {})
@@ -937,3 +943,124 @@ def test_c4_profile_answer_for_another_id_is_not_ok(real, wire, sent):
 @pytest.mark.parametrize("sent", [None, [], "x"], ids=["null", "list", "string"])
 def test_c4_profile_answer_without_an_arguments_object_is_not_ok(real, sent):
     assert _classify(real["aeve.profile.get"], "aeve.profile.get", sent)["status"] == "UPSTREAM_ERROR"
+
+
+# ------------------------------------------------------------------------------------------ criterion 6
+GOOD = json.dumps(FINISHED)
+TRACEBACK = 'Traceback (most recent call last):\n  File "x.py", line 1, in f\nValueError: boom\n'
+BROKEN_TEXTS = {
+    "traceback": TRACEBACK,
+    "plain text": "y" * 5000,
+    "empty text": "",
+    "truncated JSON": GOOD[:-5],
+    "JSON followed by garbage": GOOD + " boom",
+    "oversized integer": '{"status": "COMPLETE", "n": ' + "9" * 5000 + "}",
+    "deep nesting": "[" * 200_000,
+    "deep nesting inside COMPLETE": '{"status": "COMPLETE", "d": ' + "[" * 200_000 + "]" * 200_000 + "}",
+    "JSON list": "[" + GOOD + "]",
+    "JSON string": '"COMPLETE"',
+    "JSON null": "null",
+    "JSON number": "42",
+}
+NOT_COMPLETE_TEXTS = {
+    "missing status": json.dumps({k: v for k, v in FINISHED.items() if k != "status"}),
+    "empty object": "{}",
+    "lowercase status": json.dumps({**FINISHED, "status": "complete"}),
+    "mixed case status": json.dumps({**FINISHED, "status": "Complete"}),
+    "padded status": json.dumps({**FINISHED, "status": " COMPLETE "}),
+    "null status": json.dumps({**FINISHED, "status": None}),
+    "numeric status": json.dumps({**FINISHED, "status": 1}),
+}
+SINGLE = {**BROKEN_TEXTS, **NOT_COMPLETE_TEXTS}
+FOLLOWERS = {**BROKEN_TEXTS, **{k: v for k, v in NOT_COMPLETE_TEXTS.items()
+                                if k not in ("missing status", "empty object")}}
+
+
+def _bridge_texts(tool: str, *texts: str) -> dict[str, Any]:
+    """Like _through_bridge, with raw content texts: the production call_tool derives the envelope."""
+    bridge = aeve_bridge.AeveBridge()
+    bridge._tools = {tool: {"name": tool}}
+    wire_result = {"content": [{"type": "text", "text": t} for t in texts], "isError": False}
+    with mock.patch.object(bridge, "_initialize", lambda: None), \
+            mock.patch.object(bridge, "_dispatch", lambda *a, **k: {"result": copy.deepcopy(wire_result)}):
+        return bridge.call_tool(tool, {})
+
+
+def _complete_around(*texts: str) -> dict[str, Any]:
+    """A COMPLETE envelope for TASK_TOOL whose content is replaced by ``texts``."""
+    return {**_through_bridge(TASK_TOOL, FINISHED), "content": [{"type": "text", "text": t} for t in texts]}
+
+
+@pytest.mark.parametrize("case", list(SINGLE))
+def test_c6_single_unverifiable_item_in_a_complete_envelope_is_not_ok(wire, case):
+    _assert_not_ok_over_wire(wire, TASK_TOOL, _complete_around(SINGLE[case]))
+
+
+@pytest.mark.parametrize("order", ["good first", "good last"])
+@pytest.mark.parametrize("case", list(FOLLOWERS))
+def test_c6_a_good_item_does_not_cover_a_broken_one(wire, case, order):
+    texts = (GOOD, FOLLOWERS[case]) if order == "good first" else (FOLLOWERS[case], GOOD)
+    result = _bridge_texts(TASK_TOOL, *texts)
+    if order == "good first":
+        assert result["status"] == "COMPLETE"  # what the real bridge reports for it
+    elif result["status"] != "COMPLETE":
+        result = _complete_around(*texts)
+    _assert_not_ok_over_wire(wire, TASK_TOOL, result)
+
+
+@pytest.mark.parametrize("content", [[], [{"type": "text", "text": GOOD}, {"type": "image", "data": "x"}],
+                                     [{"type": "text", "text": GOOD}, {"type": "text"}],
+                                     [{"type": "text", "text": GOOD}, "text"]],
+                         ids=["no items", "image item", "item without text", "item not an object"])
+def test_c6_content_that_is_not_all_json_text_is_not_ok(wire, content):
+    _assert_not_ok_over_wire(wire, TASK_TOOL, {**_through_bridge(TASK_TOOL, FINISHED), "content": content})
+
+
+PLAIN_OBJECT = json.dumps({"detail": "Traceback is only a word here"})
+GENUINE = {
+    "one item": (GOOD,),
+    "two complete items": (GOOD, GOOD),
+    "object without status after": (GOOD, PLAIN_OBJECT),
+    "object without status before": (PLAIN_OBJECT, GOOD),
+    "non-ASCII and large": (json.dumps({**FINISHED, "note": ODD_TEXT * 3000}, ensure_ascii=False),),
+    "whitespace around JSON": ("\n  " + GOOD + "\n",),
+}
+
+
+@pytest.mark.parametrize("case", list(GENUINE))
+def test_c6_genuine_json_success_is_unchanged_and_ok(wire, case):
+    result = _bridge_texts(TASK_TOOL, *GENUINE[case])
+    assert result["status"] == "COMPLETE"
+    _assert_ok_over_wire(wire, TASK_TOOL, {}, result)
+
+
+# ------------------------------------------------------------------------------------------ criterion 5
+BRIDGED_CALLS = {
+    "aeve_tools_call empty arguments": lambda: mod_prod.aeve_tools_call(tool_name="aeve.task.get", arguments={}),
+    "aeve_tools_call listed, empty arguments": lambda: mod_prod.aeve_tools_call(
+        tool_name="aeve.routes.list", arguments={}),
+    "aeve_tools_call with arguments": lambda: mod_prod.aeve_tools_call(
+        tool_name="aeve.task.get", arguments={"task_id": "a" * 32}),
+    "run_project_tests (no arguments key)": lambda: mod_prod.run_project_tests(
+        project="demo", runner="npm_test", timeout=60),
+}
+
+
+@pytest.mark.parametrize("case", list(BRIDGED_CALLS))
+def test_c5_cancel_after_a_completed_exchange_is_not_a_verified_stop(fake, owner_store, monkeypatch, case):
+    owner_store.set_open_mode(True, "test", PASSPHRASE)
+    registered: list[Any] = []
+    real_on_cancel = gate.Op.on_cancel
+
+    def spy(op, cb):
+        registered.append(cb)
+        real_on_cancel(op, cb)
+
+    monkeypatch.setattr(gate.Op, "on_cancel", spy)
+    res = BRIDGED_CALLS[case]()
+    assert res["ok"] is True, res  # the exchange completed
+    assert len(fake.calls()) == 1
+    assert len(registered) == 1, registered
+    verdict = registered[0]()
+    assert verdict == {"status": "STOP_INCOMPLETE"}, verdict
+    assert gate.cancel_confirmed(verdict) is False

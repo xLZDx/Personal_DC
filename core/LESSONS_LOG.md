@@ -534,3 +534,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: S7 added per-tool success contracts but checked only field types, left the older COMPLETE branch able to accept what the contract rejected, and did not compare an answer with its request. External review found two MAJOR; the tester found the request binding gap afterwards.
 - **Root cause**: the author described the new success path instead of listing every path that can end in OK. Layer that missed it: author and the internal code review; caught by GPT-PM and tests.
 - Rule next time: when tightening a success classification, enumerate every path to success and require identity of tool and request on each.
+
+## 2026-12-04 -- A new local variable overwrote a flag read by a closure
+- **Kind**: FAILURE
+- **Facts**: the request-binding change reused the name `sent`, which the cancel callback reads to decide whether a stop is verified. 630 tests passed with it; the code-reviewer found it.
+- **Root cause**: a long function with nested callbacks, and no test of cancel after a completed exchange. Layer that missed it: author and tests; caught by review.
+- Rule next time: before adding a local to a function with closures, search the function for that name.
