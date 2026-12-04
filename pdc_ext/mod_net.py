@@ -19,7 +19,7 @@ from .classify import trusted_tool
 from .gate import checkpoint, current_op, file_sha256, gated, verify_bound_hash
 from . import state_root
 from .scope import (existing_dest_classify, fs_path, is_link, lstat_identity, open_verified, copy_file_new,
-                    private_stage, write_reservation)
+                    private_stage, read_path, write_reservation)
 
 import personal_dc.server as v1
 from personal_dc.audit import record as v1_record
@@ -171,7 +171,7 @@ def _ssh_upload_classify(params: dict[str, Any]) -> tuple[set[str], str]:
     command (``ln`` then ``rm -f`` of the staging name) that the production remote-command denylist refuses
     (``rm``/``unlink``), so the existence check and the copy cannot be made atomic: two concurrent uploads
     with overwrite=false could both pass the check, and the later one may replace the earlier file."""
-    local = fs_path(params.get("local_path") or "")
+    local = read_path(params.get("local_path") or "")
     if not local.is_file():
         raise ValueError("LOCAL_FILE_NOT_FOUND")
     if not isinstance(params.get("remote_path"), str) or not params["remote_path"]:
@@ -189,7 +189,7 @@ def ssh_upload(host: str, local_path: str, remote_path: str, overwrite: bool = F
     """Copy one local file (owner scope) to an allowlisted SSH host. Every upload needs an operator approval
     bound to host, remote path and file content and the File Deletion switch (a remote write cannot be made
     no-replace atomically). Without overwrite an existing remote path is refused (best-effort check)."""
-    local = fs_path(local_path)
+    local = read_path(local_path)
     if not local.is_file():
         raise ValueError("LOCAL_FILE_NOT_FOUND")
     check_remote_path(remote_path)

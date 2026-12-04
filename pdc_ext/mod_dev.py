@@ -36,6 +36,7 @@ from .gate import GATE, checkpoint, current_op, file_sha256, gated, verify_bound
 from .modules import with_parents
 from .scope import entry_ok, fs_path, is_link, trusted_project
 
+from personal_dc.gitguard import DIFF_FLAGS, add_listing, check_stage_request, diff_exclusions, refuse_staging
 from personal_dc.policy import Policy
 from personal_dc.projects import project_path, project_spelling
 
@@ -107,7 +108,7 @@ def _git_classify(risk: str, *, network: bool = False, write: bool = False):
 
 
 def _git(p: Path, args: list[str], *, timeout: float = 60, network: bool = False,
-         max_out: int = 60_000) -> dict[str, Any]:
+         max_out: int = 60_000, **io: Any) -> dict[str, Any]:
     """Run hardened git in project ``p`` (policy re-checked right before the process starts)."""
     try:
         prefix, env = git_hardened(p, network=network)
@@ -115,7 +116,17 @@ def _git(p: Path, args: list[str], *, timeout: float = 60, network: bool = False
         return {"status": "REFUSED", "code": str(exc)}
     checkpoint()
     return proc.run(prefix + args, cwd=str(p), env=env, timeout=timeout, max_out=max_out,
-                    env_drop_prefixes=("GIT_",))
+                    env_drop_prefixes=("GIT_",), **io)
+
+
+def _git_names(p: Path, args: list[str]) -> tuple[dict[str, Any], str]:
+    """A git listing with complete output: (result with the usual bounded text stdout, the whole text)."""
+    res = _git(p, args, binary_stdout=True)
+    raw = res.get("stdout", b"")
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
+    if "stdout" in res:
+        res["stdout"] = text[:60_000]
+    return res, text
 
 
 @gated({"devtools", "git"}, classify=_git_classify("routine"))
@@ -126,9 +137,22 @@ def project_git_status(project: str) -> dict[str, Any]:
 
 @gated({"devtools", "git"}, classify=_git_classify("routine"))
 def project_git_diff(project: str, staged: bool = False, max_chars: int = 40000) -> dict[str, Any]:
-    """Bounded git diff (working tree or staged); never an external diff driver or textconv."""
-    args = ["diff", "--no-ext-diff", "--no-textconv"] + (["--cached"] if staged else [])
-    return _git(_project(project), args, max_out=max(1000, min(int(max_chars), 200_000)))
+    """Bounded git diff (working tree or staged); never an external diff driver or textconv. Protected and
+    secret files are left out and named in ``excluded_protected_paths``."""
+    args = ["diff", *DIFF_FLAGS] + (["--cached"] if staged else [])
+    p = _project(project)
+    res, top = _git_names(p, ["rev-parse", "--show-toplevel"])
+    if res.get("exit_code") != 0:
+        return res
+    res, listing = _git_names(p, [*args, "--name-status", "-z"])
+    if res.get("exit_code") != 0:
+        return res
+    excludes, excluded = diff_exclusions(Path(top.strip()), listing)
+    result = _git(p, [*args, "--", *excludes] if excludes else args,
+                  max_out=max(1000, min(int(max_chars), 200_000)))
+    if excluded:
+        result["excluded_protected_paths"] = excluded
+    return result
 
 
 @gated({"devtools", "git"}, classify=_git_classify("routine"))
@@ -152,7 +176,8 @@ def git_create_branch(project: str, branch: str) -> dict[str, Any]:
 
 @gated({"devtools", "git", "filesystem"}, classify=_git_classify("routine", write=True))
 def git_stage_paths(project: str, paths: list[str]) -> dict[str, Any]:
-    """Stage selected files of the project (each path writable, in scope and inside the project)."""
+    """Stage selected files of the project (each path in scope and inside the project). The call is
+    refused, naming the files, when git would stage a protected or secret file (also one below a directory)."""
     p = _writable_project(project)
     base = Path(project_spelling(project)).expanduser()
     if not paths or len(paths) > 200:
@@ -160,16 +185,36 @@ def git_stage_paths(project: str, paths: list[str]) -> dict[str, Any]:
     rel: list[str] = []
     for raw in paths:
         spelled = base / raw  # an absolute ``raw`` replaces ``base``
-        Policy().resolve_path(spelled, write=True)  # v1 write check on the requested spelling
+        check_stage_request(spelled)  # secret and client-settings check on the requested spelling
         # Below the resolved folder a link is still refused by ``fs_path``; only the project's own spelling is not.
         cand = p / spelled.relative_to(base) if spelled.is_relative_to(base) else spelled
-        safe = fs_path(str(cand), write=True)
+        # A path that is gone stages a removal: its folder is scoped, the vanished name carries no content.
+        safe = fs_path(str(cand)) if os.path.lexists(cand) or cand == p else fs_path(str(cand.parent)) / cand.name
         try:
             rel.append(str(safe.relative_to(p)))
         except ValueError:
             raise ValueError(f"PATH_OUTSIDE_PROJECT:{raw}"[:200]) from None
     # Literal pathspecs: git must not expand "[.]env" or ".en?" into a file the checks above would refuse.
-    return _git(p, ["--literal-pathspecs", "add", "--", *rel])
+    res, listing = _git_names(p, ["--literal-pathspecs", "add", "--dry-run", "--", *rel])
+    if res.get("exit_code") not in (0, 1):  # 1: an ignored path was named, the others are still listed
+        return res
+    entries = add_listing(listing)
+    names = [name for name, _removed in entries]
+    added = [name for name, removed in entries if not removed]
+    if added:
+        top_res, top = _git_names(p, ["rev-parse", "--show-toplevel"])
+        if top_res.get("exit_code") != 0:
+            return top_res
+        refuse_staging(Path(top.strip()), added)
+    files = [item for item in rel if (p / item).is_file()]
+    if len(files) == len(rel):
+        return _git(p, ["--literal-pathspecs", "add", "--", *rel])
+    # A directory would let git pick up files that appeared after the check: stage exactly the checked names.
+    specs = [f":(literal){item}" for item in files] + [f":(top,literal){name}" for name in names]
+    if not specs:
+        return res
+    return _git(p, ["add", "--pathspec-from-file=-", "--pathspec-file-nul"],
+                stdin_bytes="\0".join(specs).encode("utf-8"))
 
 
 @gated({"devtools", "git"}, risk="elevated", classify=_git_classify("elevated", write=True))

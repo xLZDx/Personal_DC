@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
@@ -25,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from mcp.types import ToolAnnotations
+from personal_dc.gitguard import add_listing, refuse_staging, status_entries
 from personal_dc.policy import PolicyError
 
 from . import procs
@@ -249,6 +251,102 @@ def _alternates_risk(objects: Path, depth: int, budget: list[int]) -> str | None
     return None
 
 
+# With only these options (none takes a value) a ``--refresh`` is certainly in effect and nothing is staged.
+_REFRESH_ONLY = {"--refresh", "-v", "--verbose", "-q", "--ignore-errors"}
+
+
+def _probe_needed(sub: str, rest: list[str]) -> bool:
+    if sub == "commit":
+        return True
+    if sub not in ("add", "stage"):
+        return False
+    options = [a for a in rest[:rest.index("--") if "--" in rest else len(rest)] if a.startswith("-")]
+    return not ("--refresh" in options and set(options) <= _REFRESH_ONLY)
+
+
+def _refuse_protected_staging(sub: str, rest: list[str], cwd: Path) -> None:
+    """``git add`` / ``stage`` / ``commit`` may not newly stage the content of a secret file.
+
+    git parses the caller's arguments itself: the same command runs as a dry run (``--dry-run`` first, so no
+    option can take it as its value) against a throw-away copy of the index. Anything not understood refuses.
+    No spelling that cancels the dry run is accepted anywhere (git may take a ``--`` as an option's value and keep
+    parsing), the probe runs as a git quarantine environment, where git forbids ref updates, and a probe after
+    which HEAD or a ref differs refuses.
+    """
+    if not _probe_needed(sub, rest):
+        return
+    unverifiable = PolicyError("GIT_STAGE_SET_UNVERIFIABLE")
+    for item in rest:
+        option = item.split("=", 1)[0]
+        if option == "--no-n" or (option.startswith("--no-d") and "--no-dry-run".startswith(option)):
+            raise unverifiable
+    env = build_env(None)
+    try:
+        exe = str(resolve_exe("git.exe", env))
+
+        def git(*argv: str) -> tuple[int, str, str]:
+            done = subprocess.run([exe, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=NUL",
+                                   "-c", "core.editor=false", "-c", "sequence.editor=false", *argv],
+                                  cwd=str(cwd), env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
+                                  check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            return (done.returncode, done.stdout.decode("utf-8", errors="replace"),
+                    done.stderr.decode("utf-8", errors="replace"))
+
+        def refs() -> tuple[str, ...]:
+            code, listing, _err = git("for-each-ref", "--format=%(refname) %(objectname) %(symref)")
+            if code != 0:
+                raise unverifiable
+            # Both fail with no output where they do not apply (unborn branch, detached HEAD).
+            return listing, git("symbolic-ref", "-q", "HEAD")[1], git("rev-parse", "-q", "--verify", "HEAD")[1]
+
+        def probe(*argv: str) -> tuple[int, str, str]:
+            before = refs()
+            result = git(*argv)
+            if refs() != before:
+                raise PolicyError("GIT_STAGE_PROBE_CHANGED_REFS")
+            return result
+
+        code, located, _err = git("rev-parse", "--show-toplevel", "--git-path", "index")
+        if code != 0 or len(located.splitlines()) != 2:
+            raise unverifiable
+        top, index = located.splitlines()
+        with tempfile.TemporaryDirectory(prefix="pdc_index_") as scratch:
+            copy = Path(scratch) / "index"
+            if (cwd / index).is_file():
+                shutil.copy2(cwd / index, copy)
+            env = {**env, "GIT_INDEX_FILE": str(copy), "GIT_QUARANTINE_PATH": scratch}
+            if sub == "commit":
+                code, before, _err = git("status", "--porcelain", "-z")
+                if code != 0:
+                    raise unverifiable
+                # status hides changes to assume-unchanged (lower-case tag) and skip-worktree ("S") entries.
+                code, tagged, _err = git("ls-files", "-v", "-z", "--full-name", "--", ":/")
+                if code != 0:
+                    raise unverifiable
+                hidden = {item[2:] for item in tagged.split("\0") if item[:1].islower() or item[:1] == "S"}
+                code, after, err = probe("commit", "--dry-run", "--porcelain", "-z", *rest)
+                # 1 without an error message: there is nothing to commit.
+                if code not in (0, 1) or any(line.startswith(("error:", "fatal:")) for line in err.splitlines()):
+                    raise unverifiable
+                changed = hidden | {name for _index, work, name in status_entries(before) if work != " "}
+                names = [name for staged, work, name in status_entries(after)
+                         if staged in "MTARC" and work == " " and name in changed]
+            else:
+                code, listing, err = probe("add", "--dry-run", *rest)
+                understood = (code == 0 or (code == 1 and "ignored by one of your .gitignore" in err)
+                              # git adds nothing at all when one pathspec matches nothing
+                              or (code == 128 and re.search(r"^fatal: pathspec .* did not match any files", err, re.M)))
+                if not understood:
+                    raise unverifiable
+                names = [name for name, removed in add_listing(listing) if not removed]
+    except PolicyError:  # a PermissionError, so an OSError: keep its own code
+        raise
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise unverifiable from exc
+    if names:
+        refuse_staging(Path(top), names)
+
+
 def guard_git_args(args: list[str], cwd: Path | None = None) -> tuple[list[str], bool]:
     """Return (hardened args, auto_trusted).
 
@@ -283,6 +381,10 @@ def guard_git_args(args: list[str], cwd: Path | None = None) -> tuple[list[str],
     cfg = native_config()
     free = set(cfg["git_free_subcommands"]) if cfg.get("git_auto_trust") else set()
     trusted, _why = git_is_free(sub, list(args[1:]), cwd, free, git_config_risk)
+    # A call that will run without an approval has its staged set checked here. An untrusted one is probed only
+    # when approvals are waived: before an approval nothing the repository configures may run.
+    if cwd is not None and (trusted or not cfg.get("launch_requires_approval", False)):
+        _refuse_protected_staging(sub, list(args[1:]), cwd)
     rest = list(args)
     if sub in ("diff", "log", "show"):       # never run an external diff driver / textconv from repository config
         rest = [args[0], "--no-ext-diff", "--no-textconv", *args[1:]]

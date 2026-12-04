@@ -27,7 +27,7 @@ from .control import _under
 from .gate import GATE, current_op, file_sha256, gated, verify_bound_hash
 from .modules import with_parents
 from .scope import (apk_path_ok, device_path_ok, device_root_for, device_roots, ensure_dir, existing_dest_classify,
-                    fs_path, publish, temp_beside, test_package_ok, unique_name, write_bytes_new)
+                    fs_path, publish, read_path, temp_beside, test_package_ok, unique_name, write_bytes_new)
 
 from dc_v2.winops.common import safe_path
 
@@ -491,7 +491,7 @@ def _apk_source(raw: str) -> Path:
     extension state (``<ext>\\apk``, a default ``apk_dirs`` entry that ``fs_path`` refuses as control state) is
     accepted through the shared ``safe_path`` policy instead, and only when it is an ``apk_dirs`` entry."""
     try:
-        return fs_path(raw)
+        return read_path(raw)
     except ValueError as exc:
         if str(exc) != "PATH_IN_PROTECTED_CONTROL_STATE":
             raise
@@ -614,7 +614,7 @@ def _push_target(serial: str, remote_path: str, local_name: str) -> str:
 def adb_push(local_path: str, remote_path: str, serial: str = "") -> dict[str, Any]:
     """Copy a local file (owner scope) to the device, only inside scopes.android_device_dirs."""
     s = _serial(serial or None)
-    local = fs_path(local_path)
+    local = read_path(local_path)
     if not local.is_file():
         raise ValueError("LOCAL_FILE_NOT_FOUND")
     remote = _push_target(s, remote_path, local.name)  # canonical containment of the EFFECTIVE target

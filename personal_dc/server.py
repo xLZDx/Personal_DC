@@ -31,7 +31,8 @@ from .aeve_bridge import (
 )
 from .audit import recent, record
 from .config import policy_config
-from .executor import check_remote_path, run, run_scp, run_ssh
+from .executor import check_remote_path, feed, query, run, run_scp, run_ssh
+from .gitguard import DIFF_FLAGS, add_listing, check_stage_request, diff_exclusions, refuse_staging
 from .policy import Policy, PolicyError, check_file_destination, check_file_modification, refuse_sensitive_read
 from .projects import describe_projects, project_path, project_spelling
 from dc_v2.winops import procs
@@ -641,9 +642,21 @@ def project_git_status(project: str) -> dict[str, Any]:
 
 @_tool(READ_ONLY)
 def project_git_diff(project: str, staged: bool = False, max_chars: int = 40000) -> dict[str, Any]:
-    """Return a bounded git diff for a configured project."""
+    """Return a bounded git diff for a configured project. Protected and secret files are left out and named
+    in ``excluded_protected_paths``."""
     args = ["diff", "--cached"] if staged else ["diff"]
-    result = run("git", args, project_path(project), 60)
+    cwd = project_path(project)
+    top = query("git", ["rev-parse", "--show-toplevel"], cwd)
+    if top["exit_code"] != 0:
+        return top
+    args += DIFF_FLAGS
+    listing = query("git", [*args, "--name-status", "-z"], cwd)
+    if listing["exit_code"] != 0:
+        return listing
+    excludes, excluded = diff_exclusions(Path(top["stdout"].strip()), listing["stdout"])
+    result = run("git", [*args, "--", *excludes] if excludes else args, cwd, 60)
+    if excluded:
+        result["excluded_protected_paths"] = excluded
     result["stdout"] = _bounded(result.get("stdout", ""), max_chars)
     result["stderr"] = _bounded(result.get("stderr", ""), 10000)
     return result
@@ -736,6 +749,7 @@ def replace_text(path: str, old: str, new: str, expected_replacements: int = 1) 
     if not safe.is_file():
         raise FileNotFoundError(str(safe))
     check_file_modification(safe)
+    refuse_sensitive_read(safe)  # the match count would reveal the content
     if safe.stat().st_size > 10 * 1024 * 1024:
         raise ValueError("File is larger than the 10 MiB edit limit.")
     data = safe.read_text(encoding="utf-8", errors="strict")
@@ -773,23 +787,41 @@ def git_create_branch(project: str, branch: str) -> dict[str, Any]:
 
 @_tool(LOCAL_ADDITIVE)
 def git_stage_paths(project: str, paths: list[str]) -> dict[str, Any]:
-    """Stage selected files inside a configured git project."""
+    """Stage selected files inside a configured git project. The call is refused, naming the files, when git
+    would stage a protected or secret file (also one found below a directory)."""
     if not paths or len(paths) > 200:
         raise ValueError("Provide between 1 and 200 paths.")
     cwd = _writable_project(project)
     base = Path(project_spelling(project)).expanduser()
-    policy = Policy()
     relative_paths: list[str] = []
     for raw in paths:
         candidate = Path(raw) if Path(raw).is_absolute() else base / raw
-        safe = policy.resolve_path(candidate, write=True)
+        safe = check_stage_request(candidate)
         try:
             relative = safe.relative_to(cwd)
         except ValueError as exc:
             raise ValueError(f"Stage path must be inside project: {raw}") from exc
         relative_paths.append(str(relative))
     # Literal pathspecs: git must not expand "[.]env" or ".en?" into a file the checks above would refuse.
-    return run("git", ["add", "--", *relative_paths], cwd, 60, literal_pathspecs=True)
+    listing = query("git", ["add", "--dry-run", "--", *relative_paths], cwd, literal_pathspecs=True)
+    if listing["exit_code"] not in (0, 1):  # 1: an ignored path was named, the others are still listed
+        return listing
+    entries = add_listing(listing["stdout"])
+    names = [name for name, _removed in entries]
+    added = [name for name, removed in entries if not removed]
+    if added:
+        top = query("git", ["rev-parse", "--show-toplevel"], cwd)
+        if top["exit_code"] != 0:
+            return top
+        refuse_staging(Path(top["stdout"].strip()), added)
+    files = [item for item in relative_paths if (cwd / item).is_file()]
+    if len(files) == len(relative_paths):
+        return run("git", ["add", "--", *relative_paths], cwd, 60, literal_pathspecs=True)
+    # A directory would let git pick up files that appeared after the check: stage exactly the checked names.
+    specs = [f":(literal){item}" for item in files] + [f":(top,literal){name}" for name in names]
+    if not specs:
+        return listing
+    return feed("git", ["add", "--pathspec-from-file=-", "--pathspec-file-nul"], cwd, "\0".join(specs))
 
 
 @_tool(LOCAL_ADDITIVE)

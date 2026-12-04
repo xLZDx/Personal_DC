@@ -46,7 +46,8 @@ _ALLOWED_EXT = {".zip", ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".txt", ".md",
                 ".json", ".csv", ".xlsx", ".docx", ".pptx", ".mp4", ".bin"}
 _HEX = re.compile(r"^[a-f0-9]{64}$")
 _ID = re.compile(r"^[a-f0-9]{32}$")
-_HASH_CACHE: dict[tuple[Any, ...], str] = {}
+_HASH_CACHE: dict[tuple[Any, ...], tuple[str, tuple[bytes, ...]]] = {}
+_HASH_BLOCK = 256 * 1024
 
 
 def _root() -> Path:
@@ -328,28 +329,55 @@ def _open_for_digest(path: Path) -> Iterator[tuple[BinaryIO, bool]]:
         yield handle, True
 
 
-def _file_sha256(path: Path, handle: BinaryIO, cacheable: bool, *, fresh: bool = False) -> str:
+def _file_sha256(path: Path, handle: BinaryIO, cacheable: bool, *, fresh: bool = False,
+                 blocks: list[bytes] | None = None) -> str:
     """Digest of the open file, cached by file identity only while writers are shut out.
 
     ``fresh`` always hashes the bytes: a writer may have frozen the timestamps, which no cache key can see.
+    ``blocks`` receives the SHA-256 of every ``_HASH_BLOCK`` of exactly the bytes that produced the digest.
     """
     identity = _identity(handle)
     key = (str(path), *identity)
     cacheable = cacheable and identity[-1] is not None
     cached = _HASH_CACHE.get(key)
     if cacheable and cached and not fresh:
-        return cached
+        if blocks is not None:
+            blocks.extend(cached[1])
+        return cached[0]
     digest = hashlib.sha256()
+    hashed: list[bytes] = []
     handle.seek(0)
-    for block in iter(lambda: handle.read(1 << 20), b""):
+    for block in iter(lambda: handle.read(_HASH_BLOCK), b""):
         digest.update(block)
+        hashed.append(hashlib.sha256(block).digest())
     if _identity(handle) != identity:
         raise PolicyError("FILE_CHANGED_DURING_TRANSFER")
     if cacheable:
         if len(_HASH_CACHE) > 64:
             _HASH_CACHE.clear()
-        _HASH_CACHE[key] = digest.hexdigest()
+        _HASH_CACHE[key] = (digest.hexdigest(), tuple(hashed))
+    if blocks is not None:
+        blocks.extend(hashed)
     return digest.hexdigest()
+
+
+def _verified_read(handle: BinaryIO, offset: int, length: int, size: int, blocks: list[bytes]) -> bytes:
+    """Bytes ``offset .. offset+length`` taken only from blocks equal to the hashed ones, so they are part of the
+    content the reported digest describes even when a writer shares the file."""
+    end = min(offset + length, size)
+    if end <= offset:
+        return b""
+    first = offset // _HASH_BLOCK
+    parts: list[bytes] = []
+    for index in range(first, (end - 1) // _HASH_BLOCK + 1):
+        handle.seek(index * _HASH_BLOCK)
+        block = handle.read(_HASH_BLOCK)
+        if index >= len(blocks) or hashlib.sha256(block).digest() != blocks[index]:
+            _HASH_CACHE.clear()  # a cached digest that no longer matches the bytes is never served again
+            raise PolicyError("FILE_CHANGED_DURING_TRANSFER")
+        parts.append(block)
+    start = offset - first * _HASH_BLOCK
+    return b"".join(parts)[start:start + end - offset]
 
 
 def _current_sha256(path: Path) -> str:
@@ -381,8 +409,10 @@ def binary_download_chunk(path: str, offset: int = 0, length: int = 65536,
                           expected_sha256: str = "") -> dict[str, Any]:
     """Read one base64 chunk (<=192 KiB) of a file; returns total size, full-file SHA-256 and EOF flag.
 
-    The sha256 lets the client verify the reassembled file. Files above the configured download limit
-    are refused. If the file changes mid-transfer the call fails with FILE_CHANGED_DURING_TRANSFER.
+    The chunk is always part of the content that has the returned sha256. To verify a whole transfer the
+    client passes the first sha256 as ``expected_sha256`` on every later chunk and checks the SHA-256 of the
+    reassembled bytes against it. Files above the configured download limit are refused. If the file changes
+    mid-transfer the call fails with FILE_CHANGED_DURING_TRANSFER.
     """
     safe = _readable(path)
     # One handle for the identity, the digest and the bytes: they always describe the same file.
@@ -394,11 +424,11 @@ def binary_download_chunk(path: str, offset: int = 0, length: int = 65536,
         if type(offset) is not int or offset < 0 or offset > st.st_size:
             raise PolicyError("INVALID_OFFSET")
         length = max(1, min(int(length), _MAX_DOWNLOAD_CHUNK))
-        sha = _file_sha256(safe, handle, cacheable)
+        blocks: list[bytes] = []
+        sha = _file_sha256(safe, handle, cacheable, blocks=blocks)
         if expected_sha256 and expected_sha256.lower() != sha:
             raise PolicyError("FILE_CHANGED_DURING_TRANSFER")
-        handle.seek(offset)
-        data = handle.read(length)
+        data = _verified_read(handle, offset, length, st.st_size, blocks)
         # The last chunk closes the transfer: the whole file is hashed once more, whatever the cache says.
         if offset + len(data) >= st.st_size and _file_sha256(safe, handle, cacheable, fresh=True) != sha:
             raise PolicyError("FILE_CHANGED_DURING_TRANSFER")

@@ -133,3 +133,17 @@
 - **Finding:** `tests_ext/test_ext43_gptpm_s4_fixes.py::test_a_slow_headers_total_exceeds_deadline_though_each_read_is_short` returned `UPSTREAM_DOWN/TIMEOUT` once in the full run; isolated it passed 3 of 3 on S9 and `7c43b66` and 2 of 3 on `origin/main`. Same family as BL-14 and BL-16.
 - **Recommended action:** handle with BL-16.
 - **Acceptance:** same as BL-16.
+
+## BL-19 — A refused commit probe leaves the secret blob in the object store
+
+- **State:** Open. Sprint S9 (2026-12-04), confirmed by a probe of the implementation-engineer.
+- **Finding:** a refused `commit -a` through the `dc_v2` guard still writes the secret's content as an unreferenced object into the repository's `.git/objects`. It is in no ref or index and a push does not send it.
+- **Recommended action:** give the probe a temporary `GIT_OBJECT_DIRECTORY` with the real store as an alternate.
+- **Acceptance:** a test shows no new object in the real store after a refused probe.
+
+## BL-20 — Limits of the S9 round-three protections
+
+- **State:** Open. Sprint S9 (2026-12-04).
+- **Finding:** races remain between each check and the following operation (staged file content, a hard link made after the check, a file recreated after a probe); under an active writer a download can be a torn view whose bytes still match the reported digest; recursive search, copy and folder deletion are slow on large trees (about 30 ms per entry in the existing walk); `objects`, `refs` and `logs` inside a `.git` below a deleted folder are not inspected; `dc_v2` `git show`, `log` and `diff` through command tools can still print secrets; Docker compose `env_file` and bind checks do not apply the read rules.
+- **Recommended action:** take the speed of the walk first, then the remaining read routes.
+- **Acceptance:** each item has a test or a recorded decision to accept it.

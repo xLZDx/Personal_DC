@@ -21,11 +21,12 @@ from typing import Any
 
 from .gate import checkpoint, current_op, gated
 from .scope import (NAMESPACE_LOCK, _on_c_drive, copy_file_new, deny_c_delete, entry_ok, existing_dest_classify,
-                    fs_path, is_link, lstat_identity, open_verified, _pre_publish, publish, publish_new, rename_new,
-                    scoped_walk, temp_beside, write_bytes_new, write_reservation)
+                    fs_path, is_link, lstat_identity, open_verified, _pre_publish, publish, publish_new, read_path,
+                    rename_new, scoped_walk, temp_beside, write_bytes_new, write_reservation)
 
 import personal_dc.server as v1
-from personal_dc.policy import extension_mediated
+from personal_dc.policy import (AGENT_DIR_COMPONENTS, CREDENTIAL_SUFFIXES, Policy, PolicyError, batch_checks,
+                                extension_mediated, refuse_sensitive_read)
 from dc_v2 import binary_transfer as bt
 
 MAX_SEARCH = 2000
@@ -33,6 +34,8 @@ MAX_ARCHIVE_BYTES = 2 * 1024 ** 3
 MAX_ARCHIVE_ENTRIES = 20000
 UNKNOWN_BIN_TREE_CAP = 1024 ** 3  # 1 GiB: largest tree recycled when the bin capacity is not known
 SEARCH_SKIP = (".git", "node_modules", "__pycache__")
+# Inside a repository's .git these hold git's own data, named by hashes, branches and tags.
+GIT_DATA_DIRS = ("objects", "refs", "logs")
 
 
 def _replace_ok(overwrite: bool) -> bool:
@@ -123,7 +126,7 @@ def fs_checksum(path: str, algorithm: str = "sha256") -> dict[str, Any]:
     """Hash a file (sha256, sha1, md5, sha512); works for large files in 1 MiB chunks."""
     if algorithm not in ("sha256", "sha1", "md5", "sha512"):
         raise ValueError("UNSUPPORTED_ALGORITHM")
-    p = fs_path(path)
+    p = read_path(path)
     h = hashlib.new(algorithm)
     with open(p, "rb") as fh:
         for i, chunk in enumerate(iter(lambda: fh.read(1 << 20), b"")):
@@ -139,11 +142,12 @@ def fs_search(root: str, name_pattern: str = "*", contains: str = "", max_result
     """Find files under ``root`` by glob name pattern and optional text content (files <= 5 MiB). Every
     folder and file is checked with the owner's scope and the secret/credential denylist; links (symlinks,
     junctions, any reparse point) are never followed. ``skipped`` counts refused entries."""
-    base = fs_path(root)
+    base = read_path(root)
     limit = max(1, min(int(max_results), MAX_SEARCH))
     found, scanned, skipped = [], 0, 0
     needle = contains.casefold()
-    for _dir, files, refused in scoped_walk(base, max_depth=int(max_depth), skip_names=SEARCH_SKIP):
+    for _dir, files, refused in scoped_walk(base, max_depth=int(max_depth), skip_names=SEARCH_SKIP,
+                                            read=True):
         skipped += refused
         checkpoint()
         for full in files:
@@ -176,7 +180,7 @@ def fs_copy(source: str, destination: str, overwrite: bool = False, approval_id:
     A tree copy checks every source entry (scope, secret denylist, no links) and every destination entry
     (write scope); refused source entries are skipped and counted in ``skipped``."""
     with NAMESPACE_LOCK:
-        src = fs_path(source)
+        src = read_path(source)
         dst = fs_path(destination, write=True)
         with write_reservation(dst):  # PM-S1-08-R4: parent creation, temp files and publication
             replace = _replace_ok(overwrite)
@@ -205,7 +209,7 @@ def _copy_tree(src: Path, dst: Path, replace: bool) -> int:
         deny_c_delete(dst)  # open owner mode: refuse a replacing tree copy onto C: before any file is copied
     dst.parent.mkdir(parents=True, exist_ok=True)
     identities: dict[Path, os.stat_result] = {}
-    for directory, files, refused in scoped_walk(src, identities=identities):
+    for directory, files, refused in scoped_walk(src, identities=identities, read=True):
         skipped += refused
         checkpoint()
         target_dir = dst / directory.relative_to(src)
@@ -228,7 +232,8 @@ def _copy_tree(src: Path, dst: Path, replace: bool) -> int:
 def fs_move(source: str, destination: str, overwrite: bool = False, approval_id: str | None = None) -> dict[str, Any]:
     """Move or rename a file or directory inside the scope. Replacing an existing destination needs an approval.
     A directory is moved only when every entry inside it passes the write policy (no protected entry, no link
-    or reparse point anywhere in the tree), else MOVE_REFUSED_PROTECTED_OR_LINK."""
+    or reparse point anywhere in the tree), else MOVE_REFUSED_PROTECTED_OR_LINK. Every resulting destination
+    path must pass the write policy too, and a secret file may not move to a name or place where it is readable."""
     with NAMESPACE_LOCK:
         src = fs_path(source, write=True)
         dst = fs_path(destination, write=True)
@@ -239,12 +244,15 @@ def fs_move(source: str, destination: str, overwrite: bool = False, approval_id:
             if not _on_c_drive(dst):
                 deny_c_delete(src)  # open owner mode: a move that leaves C: removes the data from C:
             checkpoint()
+            _check_moved(src, dst)
             if src.is_dir() and not is_link(src):
                 # PM-S1-03-R2: a directory move carries every descendant; refuse when the walk skipped anything.
-                for _dir, _files, refused in scoped_walk(src, write=True):
+                for directory, files, refused in scoped_walk(src, write=True):
                     checkpoint()
                     if refused:
                         raise ValueError("MOVE_REFUSED_PROTECTED_OR_LINK")
+                    for item in (directory, *files):
+                        _check_moved(item, dst / item.relative_to(src))
             dst.parent.mkdir(parents=True, exist_ok=True)
             if os.path.lexists(dst):
                 if not replace:
@@ -269,6 +277,66 @@ def fs_move(source: str, destination: str, overwrite: bool = False, approval_id:
             return {"source": str(src), "destination": str(dst)}
 
 
+def _check_moved(source: Path, target: Path) -> None:
+    """One entry of a move: the path it ends up at must be writable, and a file that may not be read where it
+    is may not become readable there (a rename or a new folder would otherwise declassify it)."""
+    fs_path(str(target), write=True)
+    try:
+        refuse_sensitive_read(source)
+    except PolicyError as exc:
+        try:
+            refuse_sensitive_read(target)
+        except PolicyError:
+            return
+        raise PolicyError(f"{exc}: {source}") from None
+
+
+def _protected_in_git(policy: Policy, name: str) -> bool:
+    """A secret file, credential folder or agent settings folder by name, found inside a ``.git``."""
+    return (policy.is_protected_name(name) or Path(name).suffix in CREDENTIAL_SUFFIXES
+            or name in AGENT_DIR_COMPONENTS or name in policy.protected_components - {".git"})
+
+
+@batch_checks()
+def _refuse_protected_below(root: Path) -> None:
+    """Before a folder is deleted: no entry below it may be protected. A link is judged by its own name (the
+    link is removed, not what it points to) and never followed. An unreadable folder cannot be verified.
+    A ``.git`` below the folder does not block (a repository stays deletable); inside it only the names are
+    checked, outside git's own data folders (no hard-link walk: removing a name leaves the other names)."""
+    policy = Policy()
+    refused: list[str] = []
+    stack = [(root, False)]
+    while stack and len(refused) < 10:
+        directory, in_git = stack.pop()
+        checkpoint()
+        try:
+            with os.scandir(directory) as it:
+                entries = list(it)
+        except OSError:
+            refused.append(str(directory))
+            continue
+        for entry in entries:
+            child = Path(entry.path)
+            name = entry.name.casefold()
+            try:
+                if in_git or name == ".git":
+                    if in_git and _protected_in_git(policy, name):
+                        refused.append(str(child))
+                    elif not is_link(child) and entry.is_dir(follow_symlinks=False)                             and not (in_git and name in GIT_DATA_DIRS):
+                        stack.append((child, True))
+                    continue
+                if is_link(child):
+                    policy.refuse_protected(child, write=True, requested=child)
+                    continue
+                fs_path(str(child), write=True)
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append((child, False))
+            except (ValueError, PermissionError, OSError):
+                refused.append(str(child))
+    if refused:
+        raise ValueError("DELETE_REFUSED_PROTECTED_BELOW:" + "; ".join(refused[:10]))
+
+
 @gated({"filesystem"}, classify=existing_dest_classify("zip_path"), cancellable=True)
 def fs_archive_create(paths: list[str], zip_path: str, overwrite: bool = False,
                       approval_id: str | None = None) -> dict[str, Any]:
@@ -281,7 +349,7 @@ def fs_archive_create(paths: list[str], zip_path: str, overwrite: bool = False,
             replace = _replace_ok(overwrite)
             if os.path.lexists(target) and (not replace or is_link(target) or not target.is_file()):
                 raise ValueError("DESTINATION_EXISTS")
-            sources = [fs_path(p) for p in paths][:500]
+            sources = [read_path(p) for p in paths][:500]
             count, skipped = 0, 0
             target.parent.mkdir(parents=True, exist_ok=True)
             tmp, fh = temp_beside(target)
@@ -294,7 +362,7 @@ def fs_archive_create(paths: list[str], zip_path: str, overwrite: bool = False,
                             fs_path(str(src))  # validated after the identity snapshot
                             walk = [(src.parent, [src], 0)]
                         else:
-                            walk = scoped_walk(src, identities=identities)
+                            walk = scoped_walk(src, identities=identities, read=True)
                         for _dir, files, refused in walk:
                             skipped += refused
                             for item in files:
@@ -336,7 +404,7 @@ def fs_archive_extract(zip_path: str, destination: str) -> dict[str, Any]:
     PM-S1-10-R2: the archive is extracted into a fresh staging folder and published with no-replace renames,
     so nothing that appears at the destination meanwhile is ever overwritten (DESTINATION_EXISTS)."""
     with NAMESPACE_LOCK:
-        src = fs_path(zip_path)
+        src = read_path(zip_path)
         dest = fs_path(destination, write=True)
         with write_reservation(dest):  # PM-S1-08-R4: staging (beside or inside dest) and publication
             existed = os.path.lexists(dest)
@@ -530,7 +598,8 @@ def _recycle(path: Path) -> None:
 @gated({"filesystem", "file_deletion"}, risk="destructive")
 def fs_delete(path: str, approval_id: str | None = None) -> dict[str, Any]:
     """Move a file or folder inside the scope to the Recycle Bin. Always needs an operator approval and the
-    File Deletion switch. Drive roots and the owner's scope roots themselves are refused."""
+    File Deletion switch. Drive roots and the owner's scope roots themselves are refused, and so is a folder
+    with anything protected below it, whatever was approved."""
     with NAMESPACE_LOCK:
         p = fs_path(path, write=True)
         deny_c_delete(p)  # open owner mode: no deletion on drive C: (allowed on D:)
@@ -538,6 +607,8 @@ def fs_delete(path: str, approval_id: str | None = None) -> dict[str, Any]:
             raise ValueError("REFUSED_SHALLOW_PATH")
         if not p.exists():
             raise ValueError("NOT_FOUND")
+        if p.is_dir() and not is_link(p):
+            _refuse_protected_below(p)
         refusal = _recycle_available(p)
         if refusal:  # never a permanent delete
             raise ValueError(refusal)

@@ -100,9 +100,11 @@ def run_scp(alias: str, local: Path, remote_path: str, upload: bool = True, time
 
 
 def run(executable: str, args: list[str], cwd: str | Path, timeout: int = 120,
-        *, literal_pathspecs: bool = False) -> dict[str, Any]:
+        *, literal_pathspecs: bool = False, stdin_text: str | None = None,
+        full_output: bool = False) -> dict[str, Any]:
     """Run an allowlisted executable. ``literal_pathspecs`` (git only) makes git take every path argument as a
-    plain name, for callers that check each path before git sees it."""
+    plain name, for callers that check each path before git sees it. ``full_output`` returns untruncated stdout
+    (file name listings, read as UTF-8); ``stdin_text`` is sent as UTF-8."""
     policy = Policy()
     safe_cwd = policy.resolve_path(cwd)
     exe, safe_args = policy.validate_command(executable, args)
@@ -117,7 +119,8 @@ def run(executable: str, args: list[str], cwd: str | Path, timeout: int = 120,
             [exe, *safe_args],
             cwd=str(safe_cwd),
             env=_child_env(),
-            stdin=subprocess.DEVNULL,
+            **({"input": stdin_text} if stdin_text is not None else {"stdin": subprocess.DEVNULL}),
+            **({"encoding": "utf-8"} if full_output or stdin_text is not None else {}),
             capture_output=True,
             text=True,
             errors="replace",
@@ -127,7 +130,7 @@ def run(executable: str, args: list[str], cwd: str | Path, timeout: int = 120,
         )
         result = {
             "exit_code": proc.returncode,
-            "stdout": proc.stdout[-MAX_CAPTURE:],
+            "stdout": proc.stdout if full_output else proc.stdout[-MAX_CAPTURE:],
             "stderr": proc.stderr[-MAX_CAPTURE:],
             "duration_s": round(time.monotonic() - started, 3),
         }
@@ -149,3 +152,14 @@ def run(executable: str, args: list[str], cwd: str | Path, timeout: int = 120,
             "duration_s": round(time.monotonic() - started, 3),
             "timeout": True,
         }
+
+
+def query(executable: str, args: list[str], cwd: str | Path, timeout: int = 60,
+          *, literal_pathspecs: bool = False) -> dict[str, Any]:
+    """``run`` with complete output, for the checks a tool makes before or after its actual command."""
+    return run(executable, args, cwd, timeout, literal_pathspecs=literal_pathspecs, full_output=True)
+
+
+def feed(executable: str, args: list[str], cwd: str | Path, stdin_text: str, timeout: int = 60) -> dict[str, Any]:
+    """``run`` with ``stdin_text`` as the command's input (a pathspec list too long for a command line)."""
+    return run(executable, args, cwd, timeout, stdin_text=stdin_text)
