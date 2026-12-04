@@ -660,3 +660,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the client-settings rule written for staging was reused for reading and refused ordinary source under any agent folder ancestor, including worktrees inside `.claude`.
 - **Root cause**: the pattern had no limit on depth and was reused for a wider purpose without rechecking what else it matches. Layer that missed it: author; caught by code review.
 - Rule next time: before reusing a refusal pattern for another operation, list ordinary paths it would newly refuse.
+
+## 2026-12-04 -- A killed process was read as a normal exit code
+- **Kind**: FAILURE
+- **Facts**: the staging tool accepted exit code 1 as "an ignored path was named"; the job runner also exits 1 when it kills a process on timeout, so a partial listing passed.
+- **Root cause**: the exit code was read without the timeout flag. Layer that missed it: author and two earlier reviews.
+- Rule next time: before accepting a nonzero exit code as harmless, check that the process was not killed.

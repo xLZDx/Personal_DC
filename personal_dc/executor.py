@@ -153,7 +153,7 @@ def run(executable: str, args: list[str], cwd: str | Path, timeout: int = 120,
                           for item in (exc.stdout, exc.stderr))
         return {
             "exit_code": None,
-            "stdout": stdout if full_output else stdout[-MAX_CAPTURE:],
+            "stdout": stdout[-MAX_CAPTURE:],  # partial after a timeout, so never needed in full
             "stderr": stderr[-MAX_CAPTURE:],
             "duration_s": round(time.monotonic() - started, 3),
             "timeout": True,

@@ -218,7 +218,8 @@ def git_stage_paths(project: str, paths: list[str]) -> dict[str, Any]:
             raise ValueError(f"PATH_OUTSIDE_PROJECT:{raw}"[:200]) from None
     # Literal pathspecs: git must not expand "[.]env" or ".en?" into a file the checks above would refuse.
     res, listing = _git_names(p, ["--literal-pathspecs", "add", "--dry-run", "--", *rel])
-    if res.get("exit_code") not in (0, 1):  # 1: an ignored path was named, the others are still listed
+    # 1: an ignored path was named, the others are still listed. A killed process also exits 1: its listing is partial.
+    if res.get("timed_out") or res.get("exit_code") not in (0, 1):
         return res
     entries = add_listing(listing)
     names = [name for name, _removed in entries]

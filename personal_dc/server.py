@@ -764,7 +764,7 @@ def replace_text(path: str, old: str, new: str, expected_replacements: int = 1) 
     if not safe.is_file():
         raise FileNotFoundError(str(safe))
     check_file_modification(safe)
-    refuse_sensitive_read(safe)  # the match count would reveal the content
+    _content_path(Policy(), path)  # the match count would reveal the content
     if safe.stat().st_size > 10 * 1024 * 1024:
         raise ValueError("File is larger than the 10 MiB edit limit.")
     data = safe.read_text(encoding="utf-8", errors="strict")

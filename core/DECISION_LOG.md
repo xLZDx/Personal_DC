@@ -681,3 +681,7 @@ Durable decisions and evidence only. Newest entries at the bottom. Full per-comm
 ## 2026-12-04 -- S9: minor findings of the 853de67 reviews
 * **Evidence:** code-reviewer: 0 BLOCKER, 0 MAJOR, 5 MINOR. security-reviewer: 0 BLOCKER, 0 MAJOR, 4 MINOR. implementation-engineer fixed them and ran manual probes only; pytest and tests NOT_RUN.
 * **Decision:** agent credential and settings names are refused only directly inside an agent folder, because the broader match blocked ordinary worktree source and the owner requires broad access (deeper copies such as a backups subfolder are readable again); git diff judges listed names as files; v1 reads judge the requested spelling too; the extension diff and listings are capped at 32 MiB; moving a folder that holds an existing `*.env` stays allowed. `.mcp.json` classification and rename pairing are BL-22 and BL-23.
+
+## 2026-12-04 -- S9: review of 4fec4c9 and its three fixes
+* **Evidence:** code-reviewer on 853de67..4fec4c9, reading only: 0 BLOCKER, 1 MAJOR (a timed-out `git add --dry-run` exited 1 and its partial listing was accepted; in a narrow inferred case a cut line could name a directory holding a secret), 2 MINOR. No defect found in the folder-move exception or the narrowed settings rule.
+* **Decision:** a timed-out dry run returns without staging; timeout output of a v1 query is bounded; `replace_text` judges the requested spelling too. pytest and tests NOT_RUN by operator order.
