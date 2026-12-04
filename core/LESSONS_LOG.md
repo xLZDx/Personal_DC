@@ -546,3 +546,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: three review rounds were needed on S7: field types, then request binding for listed tools, then request binding for task tools, authority fields and the transport layer.
 - **Root cause**: no table of every tool, every response representation and the request field each success must answer was written before coding. Layer that missed it: author and design; caught by GPT-PM.
 - Rule next time: before tightening what counts as success, write a table of all tools and all response paths with the identity each must prove.
+
+## 2026-12-04 -- A timing test was run while another sprint's tests loaded the machine
+- **Kind**: SHORTCOMING
+- **Facts**: a second tester was allowed to run while the S7 verification with 0.22 s deadline cases was active; one case failed.
+- **Root cause**: parallel agents were told to wait for a process name, which does not stop one that is already running or a later one. Layer that missed it: author.
+- Rule next time: run suites with sub-second deadlines alone; do not start another test agent until they finish.

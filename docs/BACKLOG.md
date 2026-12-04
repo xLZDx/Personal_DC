@@ -69,3 +69,17 @@
 - **Finding:** The running backend still answers from the cached root `D:\AEVE_runtime\6787c8db`, where a copy of the clone is kept for that reason.
 - **Recommended action:** After the next restart, call bridged `aeve_tools_list` and require `project_root` to equal `D:\Repo\AEVE_runtime\6787c8db`; only then remove the copy.
 - **Acceptance:** The recorded response shows the new root and `COMPLETE`.
+
+## BL-15 — Non-AEVE bridged answers are compared less strictly
+
+- **State:** Open. code-reviewer MINOR on S7 head 6966bde (2026-12-04). Reachable only from a producer that is not the genuine production backend.
+- **Finding:** repeated keys inside the content text of a non-AEVE tool are parsed leniently (the last value wins), and a `structuredContent` with the single key `result` is not compared with the content.
+- **Recommended action:** parse those texts strictly and compare the `result` wrapper with the texts.
+- **Acceptance:** a test per input shows a non-success.
+
+## BL-16 — A 0.22 s initialize-hang deadline case failed once under load
+
+- **State:** Open. Seen on S7 head 6966bde (2026-12-04): `tests_ext/test_ext43_gptpm_s4_fixes.py::test_h_call_production_terminates_within_deadline[e_initialize_hang-0.22-as_shipped]`, 890 passed 1 failed, while another test run was active.
+- **Finding:** the result and deadline checks passed; the fake server recorded no peer close. By reading, the fake records a close only after it has read the whole request, so a client that gives up earlier leaves no record. Not proven.
+- **Recommended action:** have the fake record an early close, or report the accepted connections in the assertion. This changes a protected test and needs the owner's approval.
+- **Acceptance:** the case passes repeatedly under load, or the cause is shown to be a product defect and fixed.
