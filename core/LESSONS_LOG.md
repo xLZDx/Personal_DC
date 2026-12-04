@@ -630,3 +630,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the two failures of the merged tree were rerun on exports of the sprint head and of main and reproduced there.
 - **Why it worked**: both parents were exported and run the same way, so no time went into changing correct code.
 - Rule next time: after a merge, compare every failure with exports of both parents before changing anything.
+
+## 2026-12-04 -- A checked path was handed to a tool that reads it as a pattern
+- **Kind**: FAILURE
+- **Facts**: the staging tools checked each path literally and passed it to `git add`, which expands globs onto protected files. Older than this sprint; found by the security-reviewer after several rounds.
+- **Root cause**: the checks were written against file names, not against how the receiving program parses the argument. Layer that missed it: author and earlier reviews.
+- Rule next time: when a checked argument goes to another program, switch off its pattern syntax or check what it expands to.

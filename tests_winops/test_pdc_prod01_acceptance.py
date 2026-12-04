@@ -2831,3 +2831,108 @@ def test_list_directory_hides_protected_names_and_client_settings_copies(fake_us
     # Hidden entries do not use up the limit.
     limited = server.list_directory(str(folder), limit=len(visible))
     assert {row["name"] for row in limited} == visible
+
+
+# =========================================================================== git_stage_paths takes paths literally
+
+PROTECTED_UNTRACKED = [".env", ".claude/settings.local.json"]
+GLOB_INPUTS = ["[.]env", ".en?", ".claud?/settings.local.json", "*"]
+
+
+def _git_out(repo: Path, *args: str) -> str:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    done = subprocess.run(["git", *args], cwd=str(repo), env=env, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, (args, done.stderr)
+    return done.stdout
+
+
+def _cached(repo: Path) -> list[str]:
+    return sorted(filter(None, _git_out(repo, "diff", "--cached", "--no-renames", "--name-only", "-z").split("\0")))
+
+
+def _put(repo: Path, relative: str, text: str = "content\n") -> None:
+    (repo / relative).parent.mkdir(parents=True, exist_ok=True)
+    (repo / relative).write_text(text, encoding="utf-8")
+
+
+@pytest.fixture()
+def literal_repo(fake_user, shipped_policy, work, tmp_path):
+    """A real repository under the shipped policy; the server runs the real git."""
+    (shipped_policy / "config" / "projects.json").write_text(json.dumps({"projects": {}}), encoding="utf-8")
+    repo = work / "literal-repo"
+    repo.mkdir()
+    _git_out(repo, "init", "-q", "-b", "main")
+    for key, value in (("user.name", "t"), ("user.email", "t@example.invalid"), ("core.autocrlf", "false"),
+                       # No machine-wide ignore file may hide the protected files from the git under test.
+                       ("core.excludesFile", str(tmp_path / "no-excludes"))):
+        _git_out(repo, "config", key, value)
+    _put(repo, "a.txt")
+    _git_out(repo, "add", "a.txt")
+    _git_out(repo, "commit", "-q", "-m", "init")
+    return repo
+
+
+@pytest.mark.parametrize("form", ["relative", "absolute", "after-an-ordinary-file"])
+@pytest.mark.parametrize("pattern", GLOB_INPUTS)
+def test_stage_takes_a_pattern_literally_and_stages_no_protected_file(literal_repo, pattern, form):
+    repo = literal_repo
+    _put(repo, "c.txt")
+    for relative in PROTECTED_UNTRACKED:
+        _put(repo, relative, "secret-material\n")
+    untracked = _git_out(repo, "ls-files", "--others", "--exclude-standard").split()
+    assert set(PROTECTED_UNTRACKED) <= set(untracked)                  # untracked and not ignored
+    # control: read as a glob, this input does reach a protected file
+    expanded = _git_out(repo, "add", "--dry-run", "--", pattern)
+    assert any(f"add '{p}'" in expanded for p in PROTECTED_UNTRACKED), expanded
+    spelled = str(repo) + os.sep + pattern.replace("/", os.sep) if form == "absolute" else pattern
+    paths = ["c.txt", spelled] if form == "after-an-ordinary-file" else [spelled]
+    try:
+        result = server.git_stage_paths(str(repo), paths)
+    except (PolicyError, ValueError, OSError):
+        pass                                                            # refused before git ran
+    else:
+        assert result["exit_code"] not in (0, None), result
+        assert "did not match any files" in result["stderr"] or "Invalid" in result["stderr"], result
+    assert _cached(repo) == []
+    assert server.git_stage_paths(str(repo), ["c.txt"])["exit_code"] == 0    # control: the project is stageable
+    assert _cached(repo) == ["c.txt"]
+
+
+# requested paths -> exactly the names that become staged; "ABS:" marks a path given in absolute form
+LITERAL_CASES = {
+    "bracket-file": (["[id].tsx"], ["[id].tsx"]),
+    "bracket-file-absolute": (["ABS:[id].tsx"], ["[id].tsx"]),
+    "bracket-directory": (["[slug]"], ["[slug]/page.tsx"]),
+    "file-in-bracket-directory": (["[slug]/page.tsx"], ["[slug]/page.tsx"]),
+    "ordinary-file": (["plain.txt"], ["plain.txt"]),
+    "ordinary-directory": (["folder"], ["folder/one.txt", "folder/sub/two.txt"]),
+    "ordinary-directory-absolute": (["ABS:folder"], ["folder/one.txt", "folder/sub/two.txt"]),
+    "ordinary-file-absolute": (["ABS:plain.txt"], ["plain.txt"]),
+    "deletion": (["gone.txt"], ["gone.txt"]),
+    "deletion-absolute": (["ABS:gone.txt"], ["gone.txt"]),
+    "bracket-deletion": (["[old].txt"], ["[old].txt"]),
+    "several": (["[id].tsx", "plain.txt", "gone.txt"], ["[id].tsx", "gone.txt", "plain.txt"]),
+}
+
+
+@pytest.mark.parametrize("case", list(LITERAL_CASES))
+def test_stage_stages_exactly_what_was_named(literal_repo, case):
+    repo = literal_repo
+    for relative in ("gone.txt", "[old].txt", "o.txt"):
+        _put(repo, relative)
+    _git_out(repo, "--literal-pathspecs", "add", "--", "gone.txt", "[old].txt", "o.txt")
+    _git_out(repo, "commit", "-q", "-m", "tracked")
+    (repo / "gone.txt").unlink()
+    (repo / "[old].txt").unlink()
+    _put(repo, "o.txt", "changed\n")                  # what "[old].txt" would also match as a glob
+    # "i.tsx", "d.tsx" and "s/page.tsx" are what the bracket names would match as globs
+    for relative in ("[id].tsx", "i.tsx", "d.tsx", "[slug]/page.tsx", "s/page.tsx", "plain.txt",
+                     "folder/one.txt", "folder/sub/two.txt", *PROTECTED_UNTRACKED):
+        _put(repo, relative)
+    assert _cached(repo) == []
+    requested, expected = LITERAL_CASES[case]
+    paths = [str(repo / p[4:]) if p.startswith("ABS:") else p for p in requested]
+    result = server.git_stage_paths(str(repo), paths)
+    assert result["exit_code"] == 0, result
+    assert _cached(repo) == expected

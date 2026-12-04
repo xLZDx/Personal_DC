@@ -168,7 +168,8 @@ def git_stage_paths(project: str, paths: list[str]) -> dict[str, Any]:
             rel.append(str(safe.relative_to(p)))
         except ValueError:
             raise ValueError(f"PATH_OUTSIDE_PROJECT:{raw}"[:200]) from None
-    return _git(p, ["add", "--", *rel])
+    # Literal pathspecs: git must not expand "[.]env" or ".en?" into a file the checks above would refuse.
+    return _git(p, ["--literal-pathspecs", "add", "--", *rel])
 
 
 @gated({"devtools", "git"}, risk="elevated", classify=_git_classify("elevated", write=True))

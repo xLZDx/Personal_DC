@@ -99,12 +99,16 @@ def run_scp(alias: str, local: Path, remote_path: str, upload: bool = True, time
                                            "local": str(local), "remote": remote_path})
 
 
-def run(executable: str, args: list[str], cwd: str | Path, timeout: int = 120) -> dict[str, Any]:
+def run(executable: str, args: list[str], cwd: str | Path, timeout: int = 120,
+        *, literal_pathspecs: bool = False) -> dict[str, Any]:
+    """Run an allowlisted executable. ``literal_pathspecs`` (git only) makes git take every path argument as a
+    plain name, for callers that check each path before git sees it."""
     policy = Policy()
     safe_cwd = policy.resolve_path(cwd)
     exe, safe_args = policy.validate_command(executable, args)
     if Path(exe).name.casefold() in {"git", "git.exe"}:
-        safe_args = ["-c", "core.fsmonitor=false", *safe_args]
+        literal = ["--literal-pathspecs"] if literal_pathspecs else []
+        safe_args = [*literal, "-c", "core.fsmonitor=false", *safe_args]
     timeout = max(1, min(int(timeout), 1800))
     started = time.monotonic()
     record("command", "START", executable=exe, args=safe_args, cwd=str(safe_cwd), timeout=timeout)

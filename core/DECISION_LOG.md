@@ -652,3 +652,7 @@ Durable decisions and evidence only. Newest entries at the bottom. Full per-comm
 ## 2026-12-04 -- S9 merged with main and tested before the merge commit
 * **Evidence:** functional-test-reviewer on the conflict-resolved tree, one batch at a time: acceptance 849 passed 11 skipped; seven further batches including the S7 files and `test_ext71`; total 2651 passed, 2 failed, 11 skipped. Both failures reproduce on `origin/main` 907059d (BL-17, BL-18). NOT_RUN: 10 short-name cases, 1 long-path case, full suite, lint, typecheck, CI.
 * **Decision:** the two failures predate the sprint and go to the backlog; the conflicts in the logs and backlog keep both sides, the generated report takes main's copy.
+
+## 2026-12-04 -- S9: git staging takes paths literally
+* **Evidence:** security-reviewer on 5ebc4b9: one MINOR, a glob such as `[.]env` passed the literal check and git expanded it onto protected files. functional-test-reviewer on the fix: `test_ext71` 86 passed; the acceptance file 849 passed with 24 failures from a missing file in the new fixture, those 24 passed after the fixture fix; policy, smoke and ssh files 96 passed.
+* **Decision:** both staging tools run git with `--literal-pathspecs`; callers can no longer stage by glob. Rejected here: listing and checking every file below a staged folder (BL-13), because it needs its own limits and the execution tools are unrestricted by the owner's choice.

@@ -788,7 +788,8 @@ def git_stage_paths(project: str, paths: list[str]) -> dict[str, Any]:
         except ValueError as exc:
             raise ValueError(f"Stage path must be inside project: {raw}") from exc
         relative_paths.append(str(relative))
-    return run("git", ["add", "--", *relative_paths], cwd, 60)
+    # Literal pathspecs: git must not expand "[.]env" or ".en?" into a file the checks above would refuse.
+    return run("git", ["add", "--", *relative_paths], cwd, 60, literal_pathspecs=True)
 
 
 @_tool(LOCAL_ADDITIVE)
