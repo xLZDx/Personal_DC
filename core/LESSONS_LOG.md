@@ -522,3 +522,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: S7 was implemented, tested and reviewed on 2026-12-03 but not sent to the final review or merged, so successful AEVE results still reached callers as errors a day later.
 - **Root cause**: the sprint was left in a side session that stopped after its local commit. Layer that missed it: author (orchestrator); caught by a live call after the operator asked for simple AEVE requests.
 - Rule next time: when a side session ends with a green local commit, carry it to the final review in the same program run or record it as an open item at once.
+
+## 2026-12-04 -- A test asserted on the last record of a log shared by the whole session
+- **Kind**: SHORTCOMING
+- **Facts**: the cancel test waited for any `done` record of the tool, so an older test's record satisfied it; it failed once on the merged branch and could also pass without looking at its own call.
+- **Root cause**: no correlation between the assertion and the operation under test. Layer that missed it: test author, earlier reviews; caught by the post-merge test run.
+- Rule next time: an assertion on a shared log selects its record by the identifier of the operation the test started.

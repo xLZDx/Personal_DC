@@ -532,3 +532,7 @@ Durable decisions and evidence only. Newest entries at the bottom. Full per-comm
 ## 2026-12-04 -- S7: main merged into the sprint branch; operator asked to merge the sprint
 * **Evidence:** the only conflicts were in the two core logs and the generated report. Live check on production before the merge: `aeve_tools_list` COMPLETE; `aeve.routes.list` returned its successful payload as a truncated `UPSTREAM_ERROR` with code `AEVE_AVAILABLE`, the defect S7 fixes.
 * **Decision:** both log sides are kept; the operator chose in chat to merge S7 and then S9, then stop. S8 is removed from the plan by the operator and its branch stays unmerged.
+
+## 2026-12-04 -- S7: one protected test corrected with the owner's confirmation
+* **Evidence:** functional-test-reviewer on 855969c: 538 passed, 1 failed (`test_ext42 ... cancelled bridged call ... audits non-OK`); the audit log showed the assertion read an earlier test's record and the product recorded the cancelled call as `CANCELLED`. After the edit: 539 passed on the uncommitted tree. code-reviewer on 855969c: no findings.
+* **Decision (owner chose it in chat):** the test waits for the done record of its own operation and requires exactly `CANCELLED`. Rejected: leaving it and rerunning it alone.
