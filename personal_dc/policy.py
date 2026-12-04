@@ -127,7 +127,8 @@ def _client_secret_dirs() -> list[Path]:
             home / ".config" / "gh", roaming / "GitHub CLI", roaming / "gnupg",
             roaming / "Claude", roaming / "tunnel-client", *windows_stores, *kubeconfigs,
             *_env_paths("CODEX_HOME", "CLAUDE_CONFIG_DIR", "CLOUDSDK_CONFIG", "DOCKER_CONFIG", "GH_CONFIG_DIR",
-                        "AZURE_CONFIG_DIR", "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "GNUPGHOME")]
+                        "AZURE_CONFIG_DIR", "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "GNUPGHOME",
+                        "GOOGLE_APPLICATION_CREDENTIALS", "AWS_WEB_IDENTITY_TOKEN_FILE")]
 
 
 def refuse_sensitive_read(path: Path) -> None:

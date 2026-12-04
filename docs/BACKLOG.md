@@ -80,7 +80,7 @@
 ## BL-11 — Residual write routes around the v1 protected list
 
 - **State:** Open. Found by functional-test-reviewer in sprint S9 (2026-12-03).
-- **Finding:** command and process execution tools can write anywhere by running code (launch approval is off by default; unmediated execution is what the owner asked for). `git_push` checks the project for read only; `deployment_apply` install_dir and the 1C `.vrd` repair and rollback writes use their own root lists; a junction inside a protected folder that points outside resolves outside and is accepted; 8.3 short-name variants were not testable on this host.
+- **Finding:** command and process execution tools can write anywhere by running code (launch approval is off by default; unmediated execution is what the owner asked for). `deployment_apply` install_dir and the 1C `.vrd` repair and rollback writes use their own root lists; a junction inside a protected folder that points outside resolves outside and is accepted; 8.3 short-name variants were not testable on this host.
 - **Recommended action:** Route the remaining file-writing tools through the shared protected list; record execution tools as outside the path boundary unless a dedicated backend account is introduced.
 - **Acceptance:** A test per route shows the refusal, or the limitation is recorded in the user guide.
 
@@ -94,7 +94,7 @@
 ## BL-13 — Items left after the S9 review fixes
 
 - **State:** Open. Review round 1 of sprint S9 (2026-12-03).
-- **Finding:** the global lock is held during a 1 GiB publish; a retry after a lost finish reply gets `UPLOAD_NOT_FOUND`; interrupted publishes and H3 writes can leave temp or `.corrupt-*` files that nothing sweeps; extension `mod_fs` upload metadata keeps the temp name; large H3 reads have no concurrency limit and receipt issue re-reads sources under the H3 lock; `project_git_diff` can print tracked content that a direct read refuses; `ssh_download` to a new C: path leaves a window before scp writes; git tools can still switch or commit in the production checkout; extension search, checksum, copy and archive tools do not apply the new read refusals; Python installations on other drives are not covered. A local path spelled `./~name` is read as a home reference by every v1 file tool (pathlib drops the leading `./`), the same as before this sprint. A junctioned agent settings folder written through its target path is not matched. A rewrite through a memory mapping that outlives every file handle may keep the download digest cache valid. When a writer has frozen the timestamps, chunks requested out of order after the last one may still carry the older cached digest (from reading the code, not tested). Review round 2 added: a junctioned PowerShell folder under a redirected Documents folder is not matched when written through its target path; queued `h3_pdf_read` calls can hold the shared worker threads for up to 25 s each; the isolated PDF parser cannot start when the server runs from a virtual environment (its job allows one active process, and `pypdf` is installed only in user site-packages).
+- **Finding:** the global lock is held during a 1 GiB publish; a retry after a lost finish reply gets `UPLOAD_NOT_FOUND`; interrupted publishes and H3 writes can leave temp or `.corrupt-*` files that nothing sweeps; extension `mod_fs` upload metadata keeps the temp name; large H3 reads have no concurrency limit and receipt issue re-reads sources under the H3 lock; `project_git_diff` can print tracked content that a direct read refuses; `ssh_download` to a new C: path leaves a window before scp writes; git tools can still switch or commit in the production checkout; extension search, checksum, copy and archive tools do not apply the new read refusals; Python installations on other drives are not covered. A local path spelled `./~name` is read as a home reference by every v1 file tool (pathlib drops the leading `./`), the same as before this sprint. A junctioned agent settings folder written through its target path is not matched. A rewrite through a memory mapping that outlives every file handle may keep the download digest cache valid. When a writer has frozen the timestamps, chunks requested out of order after the last one may still carry the older cached digest (from reading the code, not tested). Review round 2 added: a junctioned PowerShell folder under a redirected Documents folder is not matched when written through its target path; queued `h3_pdf_read` calls can hold the shared worker threads for up to 25 s each; the isolated PDF parser cannot start when the server runs from a virtual environment (its job allows one active process, and `pypdf` is installed only in user site-packages). While another program holds a file open for writing, every download chunk hashes the whole file again, so a very large file in that state is practically not downloadable (availability only). Not covered by the relocated key-file list: `NETRC`, `PGPASSFILE`, `AZURE_FEDERATED_TOKEN_FILE`, `AZURE_CLIENT_CERTIFICATE_PATH`, `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`, `NPM_CONFIG_USERCONFIG`, `PIP_CONFIG_FILE`. `git add` of a folder checks the folder and not each file below it. `dc_v2/policy.py` keeps its own shorter protected-name list.
 - **Recommended action:** take these in a follow-up sprint, extension read refusals first.
 - **Acceptance:** each item has a test or a recorded decision to accept it.
 
@@ -104,3 +104,32 @@
 - **Finding:** `tests_ext/test_ext43_gptpm_s4_fixes.py::test_h_call_production_terminates_within_deadline[c_body_dribbled-0.22-as_shipped]` failed twice while the CPU was at 100% (another test run in parallel). The same file then passed 159 of 159 on the same HEAD after the competing run was stopped.
 - **Recommended action:** give the case a margin that survives a loaded machine, or mark it as timing-sensitive and run it alone.
 - **Acceptance:** the case passes repeatedly during a parallel test run, or the sensitivity is documented next to the test.
+
+## BL-15 — Non-AEVE bridged answers are compared less strictly
+
+- **State:** Open. code-reviewer MINOR on S7 head 6966bde (2026-12-04). Reachable only from a producer that is not the genuine production backend.
+- **Finding:** repeated keys inside the content text of a non-AEVE tool are parsed leniently (the last value wins), and a `structuredContent` with the single key `result` is not compared with the content.
+- **Recommended action:** parse those texts strictly and compare the `result` wrapper with the texts.
+- **Acceptance:** a test per input shows a non-success.
+
+## BL-16 — A 0.22 s initialize-hang deadline case failed once under load
+
+- **State:** Open. Seen on S7 head 6966bde (2026-12-04): `tests_ext/test_ext43_gptpm_s4_fixes.py::test_h_call_production_terminates_within_deadline[e_initialize_hang-0.22-as_shipped]`, 890 passed 1 failed, while another test run was active.
+- **Finding:** the result and deadline checks passed; the fake server recorded no peer close. By reading, the fake records a close only after it has read the whole request, so a client that gives up earlier leaves no record. Not proven.
+- **Recommended action:** have the fake record an early close, or report the accepted connections in the assertion. This changes a protected test and needs the owner's approval.
+- **Acceptance:** the case passes repeatedly under load, or the cause is shown to be a product defect and fixed.
+- **Comparison (2026-12-04):** on `main` 6195bef the same short-deadline family fails under load (`a_headers_never_sent-0.22` and the finished-calls leak case), so the sensitivity predates S7. Likely fixes are test-side: a warm-up call, recording an early peer close in the fake, waiting for `calls()` before asserting.
+
+## BL-17 — The real-child kill case fails on main
+
+- **State:** Open. Seen in sprint S9 (2026-12-04).
+- **Finding:** `tests_ext/test_ext17_gptpm_round3.py::test_r3_27_real_child_killed_by_identity` fails 3 of 3 on `sprint/s9`, on `7c43b66` and on `origin/main` 907059d: the child is listed as `gone_or_reused` and another process as `terminated`. A possible cause is a descendant killed first; not proven.
+- **Recommended action:** identify the descendant, then fix the kill order or the test; changing the test needs the owner's approval.
+- **Acceptance:** the case passes repeatedly, or the cause is recorded as a product defect and fixed.
+
+## BL-18 — A 0.5 s slow-headers deadline case is intermittent on main
+
+- **State:** Open. Seen in sprint S9 (2026-12-04).
+- **Finding:** `tests_ext/test_ext43_gptpm_s4_fixes.py::test_a_slow_headers_total_exceeds_deadline_though_each_read_is_short` returned `UPSTREAM_DOWN/TIMEOUT` once in the full run; isolated it passed 3 of 3 on S9 and `7c43b66` and 2 of 3 on `origin/main`. Same family as BL-14 and BL-16.
+- **Recommended action:** handle with BL-16.
+- **Acceptance:** same as BL-16.

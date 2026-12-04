@@ -143,8 +143,7 @@ def list_directory(path: str, limit: int = 250) -> list[dict[str, Any]]:
         try:
             if policy.is_internal_path(child):
                 continue
-            folded = child.name.casefold()
-            if folded in policy.protected_components or folded in policy.protected_names or folded.startswith(".env"):
+            if child.name.casefold() in policy.protected_components or policy.is_protected_name(child.name):
                 continue
             child.name.encode("utf-8")  # an unencodable name would break the whole response
             is_dir = child.is_dir()

@@ -576,3 +576,57 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: 1416 passed, 11 skipped, 0 failed on the named files after the whole-mechanism review fixes and the two tester defects.
 - **Why it worked**: one reviewer was given the whole mechanism, and the tester wrote cases for sibling tools.
 - Rule next time: after external findings, give one reviewer the whole mechanism before sending the fix back.
+
+## 2026-12-03 -- Successful AEVE calls were classified as failures by the extension bridge (PM-S6-01)
+- **Kind**: FAILURE
+- **Facts**: the S4 outcome mapping accepted only status COMPLETE; the pinned AEVE runtime reports AVAILABLE for routes.list, profile.get and profiles.compose and no status for profiles.list, so these successes became UPSTREAM_ERROR or UPSTREAM_OUTCOME_UNKNOWN with strings cut to 2000 characters. Inherited defect, recorded by GPT-PM during S6.
+- **Root cause**: the success vocabulary was taken from the bridge envelope only, and the fake production answers in the tests carried a hand-written COMPLETE status instead of shapes produced by the real runtime. Layer that missed it: author, tests, S4 reviewers and S4 GPT-PM rounds.
+- Rule next time: when mapping another component's outcomes, list every success status per operation from its source, and build the test fixtures from responses the real producer generates.
+
+## 2026-12-04 -- A finished AEVE fix sat unmerged while users hit the defect
+- **Kind**: SHORTCOMING
+- **Facts**: S7 was implemented, tested and reviewed on 2026-12-03 but not sent to the final review or merged, so successful AEVE results still reached callers as errors a day later.
+- **Root cause**: the sprint was left in a side session that stopped after its local commit. Layer that missed it: author (orchestrator); caught by a live call after the operator asked for simple AEVE requests.
+- Rule next time: when a side session ends with a green local commit, carry it to the final review in the same program run or record it as an open item at once.
+
+## 2026-12-04 -- A test asserted on the last record of a log shared by the whole session
+- **Kind**: SHORTCOMING
+- **Facts**: the cancel test waited for any `done` record of the tool, so an older test's record satisfied it; it failed once on the merged branch and could also pass without looking at its own call.
+- **Root cause**: no correlation between the assertion and the operation under test. Layer that missed it: test author, earlier reviews; caught by the post-merge test run.
+- Rule next time: an assertion on a shared log selects its record by the identifier of the operation the test started.
+
+## 2026-12-04 -- A strict check was added beside a permissive fallback
+- **Kind**: FAILURE
+- **Facts**: S7 added per-tool success contracts but checked only field types, left the older COMPLETE branch able to accept what the contract rejected, and did not compare an answer with its request. External review found two MAJOR; the tester found the request binding gap afterwards.
+- **Root cause**: the author described the new success path instead of listing every path that can end in OK. Layer that missed it: author and the internal code review; caught by GPT-PM and tests.
+- Rule next time: when tightening a success classification, enumerate every path to success and require identity of tool and request on each.
+
+## 2026-12-04 -- A new local variable overwrote a flag read by a closure
+- **Kind**: FAILURE
+- **Facts**: the request-binding change reused the name `sent`, which the cancel callback reads to decide whether a stop is verified. 630 tests passed with it; the code-reviewer found it.
+- **Root cause**: a long function with nested callbacks, and no test of cancel after a completed exchange. Layer that missed it: author and tests; caught by review.
+- Rule next time: before adding a local to a function with closures, search the function for that name.
+
+## 2026-12-04 -- Success checks were added tool by tool as findings arrived
+- **Kind**: FAILURE
+- **Facts**: three review rounds were needed on S7: field types, then request binding for listed tools, then request binding for task tools, authority fields and the transport layer.
+- **Root cause**: no table of every tool, every response representation and the request field each success must answer was written before coding. Layer that missed it: author and design; caught by GPT-PM.
+- Rule next time: before tightening what counts as success, write a table of all tools and all response paths with the identity each must prove.
+
+## 2026-12-04 -- A timing test was run while another sprint's tests loaded the machine
+- **Kind**: SHORTCOMING
+- **Facts**: a second tester was allowed to run while the S7 verification with 0.22 s deadline cases was active; one case failed.
+- **Root cause**: parallel agents were told to wait for a process name, which does not stop one that is already running or a later one. Layer that missed it: author.
+- Rule next time: run suites with sub-second deadlines alone; do not start another test agent until they finish.
+
+## 2026-12-04 -- Comparing a flaky failure with the base branch settled it
+- **Kind**: SUCCESS
+- **Facts**: alternating the deadline cases between the sprint head and an export of `main` showed the same failures on both within twenty minutes.
+- **Why it worked**: both sides ran under the same machine load, and the diff was checked for code on the failing path.
+- Rule next time: when a timing test fails, run it alternately on the base branch before changing code or calling it flaky.
+
+## 2026-12-04 -- Failures after a merge were checked against both parents
+- **Kind**: SUCCESS
+- **Facts**: the two failures of the merged tree were rerun on exports of the sprint head and of main and reproduced there.
+- **Why it worked**: both parents were exported and run the same way, so no time went into changing correct code.
+- Rule next time: after a merge, compare every failure with exports of both parents before changing anything.

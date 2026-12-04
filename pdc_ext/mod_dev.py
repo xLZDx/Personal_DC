@@ -36,7 +36,8 @@ from .gate import GATE, checkpoint, current_op, file_sha256, gated, verify_bound
 from .modules import with_parents
 from .scope import entry_ok, fs_path, is_link, trusted_project
 
-from personal_dc.projects import project_path
+from personal_dc.policy import Policy
+from personal_dc.projects import project_path, project_spelling
 
 NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,128}$")
 
@@ -48,6 +49,14 @@ def _exe(name: str) -> str:
 def _project(project: str) -> Path:
     path = project_path(project)
     return fs_path(str(path))  # must be inside the owner's scope as well
+
+
+def _writable_project(project: str) -> Path:
+    """Project folder for a tool that changes it: the v1 write check sees the configured spelling (a
+    ``.claude`` junction keeps its name there), the extension's write check sees the resolved folder (an
+    ordinary junction keeps working, as in v1)."""
+    resolved = Policy().resolve_path(project_spelling(project), write=True)
+    return fs_path(str(resolved), write=True)
 
 
 def _admit_all_on(modules: set[str]) -> None:
@@ -87,10 +96,12 @@ def dev_toolchain_versions() -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- git
-def _git_classify(risk: str, *, network: bool = False):
-    """Refuse before admission when the repository config can run programs (PM-S1-02)."""
+def _git_classify(risk: str, *, network: bool = False, write: bool = False):
+    """Refuse before admission when the repository config can run programs (PM-S1-02); with ``write`` also when
+    the project may not be changed, so no approval is requested for a call that would be refused."""
     def classify(params: dict[str, Any]) -> tuple[set[str], str]:
-        git_hardened(_project(params.get("project") or ""), network=network)
+        resolve = _writable_project if write else _project
+        git_hardened(resolve(params.get("project") or ""), network=network)
         return set(), risk
     return classify
 
@@ -131,24 +142,28 @@ def project_git_log(project: str, limit: int = 20) -> dict[str, Any]:
 BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/\-]{0,119}$")
 
 
-@gated({"devtools", "git"}, classify=_git_classify("routine"))
+@gated({"devtools", "git"}, classify=_git_classify("routine", write=True))
 def git_create_branch(project: str, branch: str) -> dict[str, Any]:
     """Create and switch to a new branch (no branch is deleted)."""
     if not BRANCH_RE.match(branch or "") or ".." in branch or branch.endswith((".lock", "/", ".")):
         raise ValueError("INVALID_BRANCH")
-    return _git(_project(project), ["switch", "-c", branch], timeout=30)
+    return _git(_writable_project(project), ["switch", "-c", branch], timeout=30)
 
 
-@gated({"devtools", "git", "filesystem"}, classify=_git_classify("routine"))
+@gated({"devtools", "git", "filesystem"}, classify=_git_classify("routine", write=True))
 def git_stage_paths(project: str, paths: list[str]) -> dict[str, Any]:
-    """Stage selected files of the project (each path in scope and inside the project)."""
-    p = _project(project)
+    """Stage selected files of the project (each path writable, in scope and inside the project)."""
+    p = _writable_project(project)
+    base = Path(project_spelling(project)).expanduser()
     if not paths or len(paths) > 200:
         raise ValueError("PATHS_COUNT_1_TO_200")
     rel: list[str] = []
     for raw in paths:
-        cand = Path(raw) if Path(raw).is_absolute() else p / raw
-        safe = fs_path(str(cand))
+        spelled = base / raw  # an absolute ``raw`` replaces ``base``
+        Policy().resolve_path(spelled, write=True)  # v1 write check on the requested spelling
+        # Below the resolved folder a link is still refused by ``fs_path``; only the project's own spelling is not.
+        cand = p / spelled.relative_to(base) if spelled.is_relative_to(base) else spelled
+        safe = fs_path(str(cand), write=True)
         try:
             rel.append(str(safe.relative_to(p)))
         except ValueError:
@@ -156,18 +171,19 @@ def git_stage_paths(project: str, paths: list[str]) -> dict[str, Any]:
     return _git(p, ["add", "--", *rel])
 
 
-@gated({"devtools", "git"}, risk="elevated", classify=_git_classify("elevated"))
+@gated({"devtools", "git"}, risk="elevated", classify=_git_classify("elevated", write=True))
 def git_commit(project: str, message: str, approval_id: str | None = None) -> dict[str, Any]:
     """Commit what is staged; needs an operator approval (bound to project and message). Hooks never run."""
     if not isinstance(message, str) or not message.strip():
         raise ValueError("EMPTY_MESSAGE")
-    return _git(_project(project), ["commit", "-m", message], timeout=120)
+    return _git(_writable_project(project), ["commit", "-m", message], timeout=120)
 
 
 REMOTE_RE = re.compile(r"^[A-Za-z0-9._\-]{1,60}$")
 
 
-@gated({"devtools", "git", "network"}, risk="elevated", classify=_git_classify("elevated", network=True))
+@gated({"devtools", "git", "network"}, risk="elevated",
+       classify=_git_classify("elevated", network=True, write=True))
 def git_push(project: str, remote: str = "origin", branch: str = "HEAD", approval_id: str | None = None) -> dict[str, Any]:
     """Normal git push of a configured remote name (no force, no deletes); always needs an operator approval.
     Credentials come only from the pinned Git Credential Manager (``credential_helper`` in the result); without
@@ -176,7 +192,7 @@ def git_push(project: str, remote: str = "origin", branch: str = "HEAD", approva
             not re.fullmatch(r"[A-Za-z0-9._/\-]{1,120}", branch or "") or branch.startswith(("-", "/"))
             or ".." in branch)):
         raise ValueError("INVALID_REMOTE_OR_BRANCH")
-    p = _project(project)
+    p = _writable_project(project)
     names = _git(p, ["remote"], timeout=30, network=True)
     if names.get("status") == "REFUSED":
         return names

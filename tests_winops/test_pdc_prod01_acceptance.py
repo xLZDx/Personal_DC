@@ -2719,3 +2719,115 @@ def test_one_large_chunk_to_the_end_after_a_timestamp_freezing_rewrite_fails(wor
     _rewrite_with_frozen_times(target, 0, NEW_BYTES)
     with pytest.raises(PolicyError, match="FILE_CHANGED_DURING_TRANSFER"):
         bt.binary_download_chunk(str(target), 8192, 192 * 1024, expected_sha256=OLD_SHA)    # 8192 + 196608 > size
+
+
+# =========================================================================== S9 review round 7
+
+# --------------------------------------------------------------------------- 1: retried finish, frozen timestamps
+
+@pytest.mark.parametrize("primed", ["file-info", "download", "earlier-retried-finish"])
+def test_retried_finish_refuses_a_published_file_rewritten_with_frozen_timestamps(work, monkeypatch, primed):
+    uid, target = _published_with_leftover_staging(work, monkeypatch)
+    published = hashlib.sha256(OLD_BYTES[:3000]).hexdigest()
+    if primed == "file-info":
+        assert bt.file_info(str(target))["sha256"] == published
+    elif primed == "download":
+        assert bt.binary_download_chunk(str(target))["sha256"] == published
+    else:
+        with monkeypatch.context() as patch:              # the cleanup 'fails' again: one more retry is possible
+            patch.setattr(bt, "_cleanup", lambda meta, part: None)
+            assert bt.binary_upload_finish(uid)["sha256"] == published
+    forged = b"C" * 3000
+    _rewrite_with_frozen_times(target, 0, forged)         # asserts size, mtime and change time did not move
+    for _ in range(2):                                    # the refusal neither publishes nor wears off
+        with pytest.raises(PolicyError, match="PUBLISHED_TARGET_CHANGED"):
+            bt.binary_upload_finish(uid)
+    assert target.read_bytes() == forged
+    # Control: once the published bytes are back (timestamps still frozen) the same retry succeeds.
+    _rewrite_with_frozen_times(target, 0, OLD_BYTES[:3000])
+    out = bt.binary_upload_finish(uid)
+    assert (out["already_published"], out["sha256"]) == (True, published)
+
+
+# --------------------------------------------------------------------------- 2: credential files named by variables
+
+TOKEN_VARIABLES = ["GOOGLE_APPLICATION_CREDENTIALS", "AWS_WEB_IDENTITY_TOKEN_FILE"]
+
+
+@pytest.mark.parametrize("exists", [True, False], ids=["existing", "not-yet-created"])
+@pytest.mark.parametrize("alias", ["direct", "upper", "junction"])
+@pytest.mark.parametrize("variable", TOKEN_VARIABLES)
+def test_cloud_token_files_named_by_a_variable_refuse_read_and_write(
+        fake_user, work, make_junction, monkeypatch, variable, alias, exists):
+    for name in TOKEN_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    started = _recorded_scp(monkeypatch)
+    folder = _protected_folder(work / "relocated")
+    real = folder / "named.txt"                           # nothing in the name itself is protected
+    server.write_text_file(str(real), "secret-material")
+    assert server.read_text_file(str(real))["content"] == "secret-material"     # ordinary until named
+    if not exists:
+        real.unlink()
+    monkeypatch.setenv(variable, str(real))
+    seen = _alias_of(alias, folder, work, make_junction) + "\\named.txt"
+    if alias == "upper":
+        seen = str(real).upper()
+    writes = {
+        "v1 overwrite": lambda: server.write_text_file(seen, "forged", overwrite=True),
+        "v1 download over": lambda: server.ssh_download("any", "r/x.txt", seen, overwrite=True),
+        "v1 download dir": lambda: server.ssh_download("any", "r/named.txt", str(Path(seen).parent), overwrite=True),
+        "v2 safe_path": lambda: safe_path(seen, write=True),
+        "v2 upload": lambda: bt.binary_upload_begin(seen, 3, ABC_SHA),
+    }
+    reads = {}
+    if exists:
+        writes["v1 replace"] = lambda: server.replace_text(seen, "secret", "forged")
+        reads = {"v1 read": lambda: server.read_text_file(seen), "v2 file_info": lambda: bt.file_info(seen),
+                 "v2 download": lambda: bt.binary_download_chunk(seen),
+                 "v1 ssh upload": lambda: server.ssh_upload("any", seen, "/srv/x")}
+    for attempts, expected in ((reads, ROUND5_READ), (writes, WRITE_REFUSALS + "|REPARSE_POINT_IN_PATH")):
+        accepted = []
+        for label, attempt in attempts.items():
+            try:
+                attempt()
+            except PolicyError as exc:
+                assert re.search(expected, str(exc)), f"{label}: unexpected refusal {exc}"
+            else:
+                accepted.append(label)
+        assert accepted == []
+    assert started == []
+    assert real.exists() is exists
+    if exists:
+        assert real.read_text(encoding="utf-8") == "secret-material"
+    # Only the named file is protected.
+    assert server.read_text_file(str(folder / "keep.txt"))["content"] == "original"
+    server.write_text_file(str(folder / "neighbour.txt"), "ok")
+    assert (folder / "neighbour.txt").read_text(encoding="utf-8") == "ok"
+
+
+# --------------------------------------------------------------------------- 3: list_directory hides protected names
+
+HIDDEN_COPIES = [".claude.json.backup", ".claude.json.tmp.123", ".Claude.Json.old.json", ".credentials.json.bak",
+                 ".CREDENTIALS.JSON.copy.txt"]
+HIDDEN_BY_ANY_POLICY = [*HIDDEN_COPIES, ".env", ".env.local", "id_rsa", ".npmrc", ".git-credentials"]
+LOOKALIKES = ["claude.json", "notes.claude.json", "my.credentials.json.txt", "readme.txt"]
+
+
+@pytest.mark.parametrize("policy", ["shipped", "minimal"])
+def test_list_directory_hides_protected_names_and_client_settings_copies(fake_user, tmp_path, set_policy, work, policy):
+    if policy == "minimal":
+        set_policy(tmp_path)
+    folder = work / "listing"
+    folder.mkdir()
+    hidden = list(HIDDEN_BY_ANY_POLICY)
+    if policy == "shipped":                               # names from the checkout's config/policy.json
+        hidden += [".claude.json", ".credentials.json", "secrets.json", "hosts.yml"]
+    for name in [*hidden, *LOOKALIKES]:
+        (folder / name).write_text("secret-material", encoding="utf-8")
+    for name in (".git", ".claude.json.d", "sub"):
+        (folder / name).mkdir()
+    visible = {*LOOKALIKES, "sub"}
+    assert {row["name"] for row in server.list_directory(str(folder))} == visible
+    # Hidden entries do not use up the limit.
+    limited = server.list_directory(str(folder), limit=len(visible))
+    assert {row["name"] for row in limited} == visible

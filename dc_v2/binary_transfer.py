@@ -353,8 +353,9 @@ def _file_sha256(path: Path, handle: BinaryIO, cacheable: bool, *, fresh: bool =
 
 
 def _current_sha256(path: Path) -> str:
+    """Digest of the bytes now on disk (never answered from the cache)."""
     with _open_for_digest(path) as (handle, cacheable):
-        return _file_sha256(path, handle, cacheable)
+        return _file_sha256(path, handle, cacheable, fresh=True)
 
 
 def _readable(path: str) -> Path:
