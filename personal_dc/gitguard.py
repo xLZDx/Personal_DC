@@ -5,40 +5,62 @@ Callers run git themselves (each server has its own hardened runner) and pass th
 from __future__ import annotations
 
 import os
-import re
 from pathlib import Path
 
-from .policy import AGENT_DIR_COMPONENTS, Policy, PolicyError, batch_checks, link_names, syntactic_check
+from .policy import Policy, PolicyError, batch_checks, is_client_settings, link_names, syntactic_check
 
 _SHOWN = 20
 # ``git diff`` has no pathspec file, and a Windows command line holds 32767 characters.
 _MAX_EXCLUDE_CHARS = 28000
-# Credential and settings files of agent clients inside their folders, with every copy named after them.
-_AGENT_PRIVATE = re.compile(r"auth\.json|(oauth|settings).*\.json")
 # Settings that keep diff output complete and free of repository-chosen formats.
-DIFF_FLAGS = ("--no-ext-diff", "--no-textconv", "--no-relative", "--submodule=short", "-M")
+# The fixed prefixes and no colour keep every patch header in the one form ``verify_diff`` accepts.
+DIFF_FLAGS = ("--no-ext-diff", "--no-textconv", "--no-relative", "--submodule=short", "-M", "--no-color",
+              "--src-prefix=a/", "--dst-prefix=b/")
+# Lines of ``git diff`` output that start the content of a file. No line of file content starts like this.
+_PATCH_HEADERS = ("diff --", "* Unmerged path ")
+_C_ESCAPES = {7: "\\a", 8: "\\b", 9: "\\t", 10: "\\n", 11: "\\v", 12: "\\f", 13: "\\r", 34: '\\"', 92: "\\\\"}
 
 
-def _client_settings(path: Path) -> bool:
-    """Agent client settings and credential files. Other files in agent folders (agents, commands) may be staged."""
-    parts = [part.casefold() for part in path.parts]
-    name = parts[-1] if parts else ""
-    if name.startswith((".claude.json", ".credentials")):
-        return True
-    agents = AGENT_DIR_COMPONENTS & set(parts[:-1])
-    if not agents:
-        return False
-    return bool(_AGENT_PRIVATE.match(name)) or (".codex" in agents and name.startswith("config.toml"))
+def _exact(name: str) -> str:
+    """A listed name that was not decoded exactly would be checked as a different file."""
+    if "\ufffd" in name:
+        raise PolicyError("GIT_NAME_UNDECODABLE")
+    return name
+
+
+def _quoted(name: str, quote_high: bool) -> str:
+    """``name`` as git writes it in a patch header (``quote_high``: core.quotepath)."""
+    out: list[str] = []
+    changed = False
+    for char in name:
+        code = ord(char)
+        if code in _C_ESCAPES:
+            out.append(_C_ESCAPES[code])
+        elif code < 32 or code == 127 or (code > 127 and quote_high):
+            out.append("".join(f"\\{byte:03o}" for byte in char.encode("utf-8")))
+        else:
+            out.append(char)
+            continue
+        changed = True
+    return f'"{"".join(out)}"' if changed else name
+
+
+def _headers(old: str, new: str) -> set[str]:
+    found = {f"* Unmerged path {new}"}
+    for high in (True, False):
+        found.add(f"diff --git {_quoted('a/' + old, high)} {_quoted('b/' + new, high)}")
+        found.update(f"diff --{kind} {_quoted(new, high)}" for kind in ("cc", "combined"))
+    return found
 
 
 def _refuse_content_to_stage(policy: Policy, requested: Path) -> None:
     """Staging copies a file's content into the repository: the read rules, the allowed roots and client settings
     decide. Where the file may be written is irrelevant."""
     resolved = policy.resolve_path(requested)
-    policy.refuse_content(requested)
     for item in (Path(os.path.abspath(requested)), resolved, *link_names(resolved)):
-        if _client_settings(item):
+        if is_client_settings(item):
             raise PolicyError("AGENT_OR_STARTUP_LOCATION_PROTECTED")
+    policy.refuse_content(requested)
 
 
 def check_stage_request(requested: Path) -> Path:
@@ -66,7 +88,7 @@ def add_listing(output: str) -> list[tuple[str, bool]]:
         verb = line[:first].strip() if first > 0 else ""
         if verb not in ("add", "remove") or last <= first + 1:
             raise PolicyError("GIT_STAGE_SET_UNVERIFIABLE")
-        entries.append((line[first + 1:last], verb == "remove"))
+        entries.append((_exact(line[first + 1:last]), verb == "remove"))
     return entries
 
 
@@ -79,7 +101,7 @@ def status_entries(output: str) -> list[tuple[str, str, str]]:
     for field in fields:
         if len(field) < 4 or field[2] != " " or field[0] not in " MTADRCU?!" or field[1] not in " MTADRCU?!":
             raise PolicyError("GIT_STAGE_SET_UNVERIFIABLE")
-        entries.append((field[0], field[1], field[3:]))
+        entries.append((field[0], field[1], _exact(field[3:])))
         if "R" in field[:2] or "C" in field[:2]:
             next(fields, None)  # the original name
     return entries
@@ -102,16 +124,19 @@ def refuse_staging(top: Path, names: list[str]) -> None:
 
 
 @batch_checks()
-def diff_exclusions(top: Path, name_status: str) -> tuple[list[str], list[str]]:
-    """(exclude pathspecs, names) for ``git diff --name-status -z`` output. Both sides of a rename or copy are
-    excluded when either is refused: excluding only one side would print the other as a whole new file."""
+def diff_exclusions(top: Path, name_status: str) -> tuple[list[str], list[str], set[str]]:
+    """(exclude pathspecs, refused names, patch headers the diff may print) for ``git diff --name-status -z``
+    output. Both sides of a rename or copy are refused when either is: leaving out only one side would print the
+    other as a whole new file. No allowed header means that there is nothing to run a diff for."""
     policy = Policy()
     fields = iter(name_status.split("\0"))
+    entries: list[list[str]] = []
     refused: dict[str, None] = {}
     for status in fields:
         if not status:
             continue
-        names = [next(fields, "") for _ in range(2 if status[0] in "RC" else 1)]
+        names = [_exact(next(fields, "")) for _ in range(2 if status[0] in "RC" else 1)]
+        entries.append(names)
         try:
             for name in names:
                 policy.refuse_content(top / name)
@@ -120,4 +145,18 @@ def diff_exclusions(top: Path, name_status: str) -> tuple[list[str], list[str]]:
     excludes = [f":(top,exclude,literal){name}" for name in refused]
     if sum(len(item) + 3 for item in excludes) > _MAX_EXCLUDE_CHARS:
         raise PolicyError(f"GIT_DIFF_TOO_MANY_PROTECTED_FILES: {len(excludes)} files would have to be left out")
-    return excludes, list(refused)
+    allowed: set[str] = set()
+    for names in entries:
+        if not any(name in refused for name in names):
+            allowed |= _headers(names[0], names[-1])
+    return excludes, list(refused), allowed
+
+
+def verify_diff(output: str, allowed: set[str]) -> None:
+    """The exclude pathspecs are not trusted: the complete ``git diff`` output is returned only when every file
+    in it was listed and allowed."""
+    lines = output.split("\n")
+    if output and not lines[0].startswith(_PATCH_HEADERS):
+        raise PolicyError("GIT_DIFF_OUTPUT_UNVERIFIABLE")
+    if any(line.startswith(_PATCH_HEADERS) and line not in allowed for line in lines):
+        raise PolicyError("GIT_DIFF_OUTPUT_UNVERIFIABLE")

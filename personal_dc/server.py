@@ -31,8 +31,8 @@ from .aeve_bridge import (
 )
 from .audit import recent, record
 from .config import policy_config
-from .executor import check_remote_path, feed, query, run, run_scp, run_ssh
-from .gitguard import DIFF_FLAGS, add_listing, check_stage_request, diff_exclusions, refuse_staging
+from .executor import MAX_CAPTURE, check_remote_path, feed, query, run, run_scp, run_ssh
+from .gitguard import DIFF_FLAGS, add_listing, check_stage_request, diff_exclusions, refuse_staging, verify_diff
 from .policy import Policy, PolicyError, check_file_destination, check_file_modification, refuse_sensitive_read
 from .projects import describe_projects, project_path, project_spelling
 from dc_v2.winops import procs
@@ -653,11 +653,16 @@ def project_git_diff(project: str, staged: bool = False, max_chars: int = 40000)
     listing = query("git", [*args, "--name-status", "-z"], cwd)
     if listing["exit_code"] != 0:
         return listing
-    excludes, excluded = diff_exclusions(Path(top["stdout"].strip()), listing["stdout"])
-    result = run("git", [*args, "--", *excludes] if excludes else args, cwd, 60)
+    excludes, excluded, allowed = diff_exclusions(Path(top["stdout"].strip()), listing["stdout"])
+    if excluded and not allowed:
+        result = {**listing, "stdout": ""}
+    else:
+        result = query("git", [*args, "--", *excludes] if excludes else args, cwd)
+        verify_diff(result.get("stdout", ""), allowed)
     if excluded:
         result["excluded_protected_paths"] = excluded
-    result["stdout"] = _bounded(result.get("stdout", ""), max_chars)
+    text = result.get("stdout", "").replace("\r\n", "\n")
+    result["stdout"] = _bounded(text[-MAX_CAPTURE:], max_chars)
     result["stderr"] = _bounded(result.get("stderr", ""), 10000)
     return result
 

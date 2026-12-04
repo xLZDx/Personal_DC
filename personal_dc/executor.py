@@ -104,7 +104,8 @@ def run(executable: str, args: list[str], cwd: str | Path, timeout: int = 120,
         full_output: bool = False) -> dict[str, Any]:
     """Run an allowlisted executable. ``literal_pathspecs`` (git only) makes git take every path argument as a
     plain name, for callers that check each path before git sees it. ``full_output`` returns untruncated stdout
-    (file name listings, read as UTF-8); ``stdin_text`` is sent as UTF-8."""
+    (read as UTF-8 without newline translation, so NUL-separated file names stay exact); ``stdin_text`` is sent
+    as UTF-8."""
     policy = Policy()
     safe_cwd = policy.resolve_path(cwd)
     exe, safe_args = policy.validate_command(executable, args)
@@ -119,19 +120,21 @@ def run(executable: str, args: list[str], cwd: str | Path, timeout: int = 120,
             [exe, *safe_args],
             cwd=str(safe_cwd),
             env=_child_env(),
-            **({"input": stdin_text} if stdin_text is not None else {"stdin": subprocess.DEVNULL}),
-            **({"encoding": "utf-8"} if full_output or stdin_text is not None else {}),
+            **({"input": stdin_text.encode("utf-8") if full_output else stdin_text} if stdin_text is not None
+               else {"stdin": subprocess.DEVNULL}),
+            **({} if full_output else {"text": True, "errors": "replace",
+                                      **({"encoding": "utf-8"} if stdin_text is not None else {})}),
             capture_output=True,
-            text=True,
-            errors="replace",
             timeout=timeout,
             shell=False,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
+        stdout, stderr = ((item.decode("utf-8", errors="replace") if full_output else item)
+                          for item in (proc.stdout, proc.stderr))
         result = {
             "exit_code": proc.returncode,
-            "stdout": proc.stdout if full_output else proc.stdout[-MAX_CAPTURE:],
-            "stderr": proc.stderr[-MAX_CAPTURE:],
+            "stdout": stdout if full_output else stdout[-MAX_CAPTURE:],
+            "stderr": stderr[-MAX_CAPTURE:],
             "duration_s": round(time.monotonic() - started, 3),
         }
         record(

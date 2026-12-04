@@ -648,3 +648,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: through S7 and S9 the session had test agents run `pytest` in large batches (2651 tests in one verification) and used the results as evidence for the ledger and GPT-PM. The operator asked who had allowed it. The running tester was stopped; no `pytest` process remained.
 - **Root cause**: the session followed the harness clause that lets test agents run named files and ignored the stricter rule that `pytest` suites are never run and never used as evidence; it did not ask about the contradiction. Layer that missed it: author.
 - Rule next time: do not run or delegate `pytest` until the operator has explicitly allowed it in chat; when two rules disagree about it, ask first and take the stricter one meanwhile.
+
+## 2026-12-04 -- An inferred cause from truncated output was reported to the operator as fact
+- **Kind**: SHORTCOMING
+- **Facts**: the code-reviewer inferred from truncated test output that `.env` leaked into `git diff`; the session told the operator so and that the security review had missed the leak. A reproduction showed the file was `.claude/settings.json`, exactly the gap the security review had reported as MAJOR.
+- **Root cause**: the reviewer marked it as an inference and the session dropped that mark and did not compare the two reports. Layer that missed it: author.
+- Rule next time: keep a reviewer's "inferred" mark when relaying a finding, and reconcile two reports on the same path before drawing a conclusion.

@@ -147,3 +147,10 @@
 - **Finding:** races remain between each check and the following operation (staged file content, a hard link made after the check, a file recreated after a probe); under an active writer a download can be a torn view whose bytes still match the reported digest; recursive search, copy and folder deletion are slow on large trees (about 30 ms per entry in the existing walk); `objects`, `refs` and `logs` inside a `.git` below a deleted folder are not inspected; `dc_v2` `git show`, `log` and `diff` through command tools can still print secrets; Docker compose `env_file` and bind checks do not apply the read rules.
 - **Recommended action:** take the speed of the walk first, then the remaining read routes.
 - **Acceptance:** each item has a test or a recorded decision to accept it.
+
+## BL-21 — An untrusted native git call is not probed when approvals are required
+
+- **State:** Open. Sprint S9 (2026-12-04).
+- **Finding:** `dc_v2/winops/process_tools.py` checks the staged set of a native git call only when the call is trusted or approvals are waived, so an approved `git add .` can stage a nested secret. Two items of the last run are unexplained: (1) in `tests_ext/test_ext71_git_write_protection.py`, with `CLAUDE_CONFIG_DIR` set to the repository itself, the git read tools now exclude all files (this follows the read rule; the older test expects the diff); (2) an approved commit through a junction returned `GIT_WORKTREE_OUTSIDE_ALLOWED_ROOTS` once, and `_git_containment_risk` hides the cause.
+- **Recommended action:** probe the staged set after the approval and before the launch; decide the expected read result for a relocated config folder; report the exception type from the containment check.
+- **Acceptance:** an approved native `git add .` with a nested secret is refused, and both unexplained items have a recorded cause.

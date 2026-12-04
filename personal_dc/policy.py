@@ -68,6 +68,8 @@ AGENT_DIR_COMPONENTS = {".claude", ".codex", ".gemini"}
 POWERSHELL_PROFILE_DIRS = ("powershell", "windowspowershell")
 # Client settings files and every copy named after them (.backup, .tmp, ...).
 CLIENT_SETTINGS_PREFIXES = (".claude.json", ".credentials.json")
+# Credential and settings files of agent clients inside their folders, with every copy named after them.
+_AGENT_PRIVATE = re.compile(r"auth\.json|(oauth|settings).*\.json")
 # Browser credential / session stores, matched on the file name.
 SENSITIVE_STORE_NAMES = {
     base + suffix
@@ -206,6 +208,18 @@ def _enumerate_links(path: Path) -> list[Path]:
         kernel.FindClose(handle)
 
 
+def is_client_settings(path: Path) -> bool:
+    """Agent client settings and credential files. Other files in agent folders (agents, commands) are not."""
+    parts = [part.casefold() for part in path.parts]
+    name = parts[-1] if parts else ""
+    if name.startswith((".claude.json", ".credentials")):
+        return True
+    agents = AGENT_DIR_COMPONENTS & set(parts[:-1])
+    if not agents:
+        return False
+    return bool(_AGENT_PRIVATE.match(name)) or (".codex" in agents and name.startswith("config.toml"))
+
+
 def refuse_sensitive_read(path: Path) -> None:
     """Refuse reading gateway state, agent / cloud / SSH settings and credential stores.
 
@@ -219,7 +233,7 @@ def refuse_sensitive_read(path: Path) -> None:
         if _under_any(item, folders) or _is_packaged_claude(item, local):
             raise PolicyError("SENSITIVE_LOCATION_READ_REFUSED")
         name = item.name.casefold()
-        if (name in SENSITIVE_STORE_NAMES or name.endswith(".env")) and not item.is_dir():
+        if (name in SENSITIVE_STORE_NAMES or name.endswith(".env") or is_client_settings(item)) and not item.is_dir():
             raise PolicyError("SENSITIVE_FILE_READ_REFUSED")
 
 
@@ -357,6 +371,9 @@ class Policy:
             raise PolicyError("PROTECTED_WINDOWS_LOCATION")
         if write and self.is_agent_or_startup_path(path):
             raise PolicyError("AGENT_OR_STARTUP_LOCATION_PROTECTED")
+        # A new "*.env" file may be created; an existing one, which cannot be read, is not replaced or removed.
+        if write and path.name.casefold().endswith(".env") and os.path.lexists(path) and not path.is_dir():
+            raise PolicyError("EXISTING_ENV_FILE_PROTECTED")
 
     def is_protected_name(self, raw_name: str) -> bool:
         """File names that are never read or written, including backup and temporary copies of client settings."""

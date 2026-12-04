@@ -320,7 +320,8 @@ def _refuse_protected_below(root: Path) -> None:
             name = entry.name.casefold()
             try:
                 if in_git or name == ".git":
-                    if in_git and _protected_in_git(policy, name):
+                    if in_git and (_protected_in_git(policy, name)
+                                   or (name.endswith(".env") and not entry.is_dir(follow_symlinks=False))):
                         refused.append(str(child))
                     elif not is_link(child) and entry.is_dir(follow_symlinks=False)                             and not (in_git and name in GIT_DATA_DIRS):
                         stack.append((child, True))
@@ -718,10 +719,12 @@ def binary_upload_abort(upload_id: str) -> dict[str, Any]:
 
 
 @gated({"filesystem"})
-def binary_download_chunk(path: str, offset: int = 0, length: int = 65536) -> dict[str, Any]:
-    """Read one base64 chunk of a file in the scope."""
+def binary_download_chunk(path: str, offset: int = 0, length: int = 65536,
+                          expected_sha256: str = "") -> dict[str, Any]:
+    """Read one base64 chunk of a file in the scope. Pass the first chunk's sha256 as ``expected_sha256`` on
+    every later chunk: the call fails when the file changed in between."""
     fs_path(path)
-    return bt.binary_download_chunk(path, offset, length)
+    return bt.binary_download_chunk(path, offset, length, expected_sha256)
 
 
 TOOLS = [list_directory, read_text_file, write_text_file, replace_text, create_directory, fs_stat, fs_checksum,

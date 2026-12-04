@@ -36,7 +36,8 @@ from .gate import GATE, checkpoint, current_op, file_sha256, gated, verify_bound
 from .modules import with_parents
 from .scope import entry_ok, fs_path, is_link, trusted_project
 
-from personal_dc.gitguard import DIFF_FLAGS, add_listing, check_stage_request, diff_exclusions, refuse_staging
+from personal_dc.gitguard import (DIFF_FLAGS, add_listing, check_stage_request, diff_exclusions, refuse_staging,
+                                  verify_diff)
 from personal_dc.policy import Policy
 from personal_dc.projects import project_path, project_spelling
 
@@ -147,9 +148,16 @@ def project_git_diff(project: str, staged: bool = False, max_chars: int = 40000)
     res, listing = _git_names(p, [*args, "--name-status", "-z"])
     if res.get("exit_code") != 0:
         return res
-    excludes, excluded = diff_exclusions(Path(top.strip()), listing)
-    result = _git(p, [*args, "--", *excludes] if excludes else args,
-                  max_out=max(1000, min(int(max_chars), 200_000)))
+    excludes, excluded, allowed = diff_exclusions(Path(top.strip()), listing)
+    if excluded and not allowed:
+        result = {**res, "stdout": "", "stdout_bytes": 0}
+    else:
+        result = _git(p, [*args, "--", *excludes] if excludes else args, binary_stdout=True)
+        if "stdout" in result:  # verified complete, then bounded
+            data, limit = result["stdout"], max(1000, min(int(max_chars), 200_000))
+            verify_diff(data.decode("utf-8", errors="replace"), allowed)
+            result["stdout"] = data[:limit].decode("utf-8", errors="replace")
+            result["stdout_truncated"] = len(data) > limit
     if excluded:
         result["excluded_protected_paths"] = excluded
     return result
