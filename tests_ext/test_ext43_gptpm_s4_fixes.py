@@ -22,6 +22,7 @@ import pytest
 from pdc_ext import mod_prod
 from pdc_ext.gate import GATE
 from tests_ext.conftest import PASSPHRASE, audit_lines
+from tests_ext.test_ext41_prod_bridge import _aeve_call_answer, _aeve_list_answer, _task_view_payload
 
 PRODUCTION_PORTS = {18765, 18790, 18791}
 SLACK = 0.6  # allowed overrun of the wall time over the deadline
@@ -390,8 +391,13 @@ def test_default_deadline_margin_is_5s():
 
 
 # ================================================================================ PM-S4-02 outcome
-OK_LIST = {"status": "COMPLETE", "operation_status": "COMPLETE", "bridge_status": "COMPLETE",
-           "transport_status": "RECEIVED", "mcp_result_status": "COMPLETE", "tools": [{"name": "aeve.x"}]}
+OK_LIST = {**_aeve_list_answer([{"name": "aeve.x"}]), "operation_status": "COMPLETE",
+           "transport_status": "RECEIVED", "mcp_result_status": "COMPLETE"}
+TASK_ARGS = {"task_id": "a" * 32}
+TASK_OK = _aeve_call_answer("aeve.task.get", _task_view_payload(TASK_ARGS["task_id"]))
+# profile_runtime.finish_task success payload
+FINISH_OK = _aeve_call_answer("aeve.task.finish", {"status": "COMPLETE", "task_id": TASK_ARGS["task_id"],
+                                                   "host_reasoning_status": "NOT_VERIFIED", "tool_calls": 0})
 
 
 def _records(tool: str, event: str) -> list[dict]:
@@ -408,17 +414,31 @@ def _events(tool: str) -> list[str]:
     return [r.get("event") for r in recs if (r.get("details") or {}).get("tool") == tool]
 
 
-SUCCESS = [
-    ("plain", {"status": "COMPLETE", "tool_name": "t", "result": {"a": 1}}),
-    ("full", OK_LIST),
-    ("lowercase", {"status": "complete", "operation_status": "complete"}),
-]
+# (outer tool, case) -> (success envelope, requested AEVE tool name)
+SUCCESS = {
+    ("aeve_tools_list", "plain"): ({**_aeve_list_answer([]), "result": {"a": 1}}, None),
+    ("aeve_tools_list", "full"): (OK_LIST, None),
+    ("aeve_tools_call", "plain"): ({**FINISH_OK, "result": {"a": 1}}, "aeve.task.finish"),
+    ("aeve_tools_call", "full"): (TASK_OK, "aeve.task.get"),
+}
 
 
-@pytest.mark.parametrize("name,payload", SUCCESS, ids=[s[0] for s in SUCCESS])
+@pytest.mark.parametrize("tool,name", list(SUCCESS), ids=[f"{t}-{n}" for t, n in SUCCESS])
+def test_n_success_unchanged(tool, name):
+    payload, requested = SUCCESS[(tool, name)]
+    assert mod_prod._normalize_outcome(tool, dict(payload), requested, TASK_ARGS) == payload
+
+
+@pytest.mark.parametrize("shape", ["bare", "enveloped"])
 @pytest.mark.parametrize("tool", ["aeve_tools_list", "aeve_tools_call"])
-def test_n_success_unchanged(tool, name, payload):
-    assert mod_prod._normalize_outcome(tool, dict(payload)) == payload
+def test_n_lowercase_complete_is_not_success(tool, shape):
+    """PDC-AEVE-02: success requires the real bridge envelope; a lowercase "complete" is not it."""
+    base, requested = SUCCESS[(tool, "full")]
+    lower = {"status": "complete", "operation_status": "complete"}
+    payload = lower if shape == "bare" else {**base, **lower}
+    out = mod_prod._normalize_outcome(tool, dict(payload), requested, TASK_ARGS)
+    assert out["status"] == "UPSTREAM_OUTCOME_UNKNOWN" and out["code"].startswith("AEVE_"), out
+    assert out["upstream"]["status"] == "complete" and out["upstream"]["operation_status"] == "complete"
 
 
 FAIL_ERR = [
@@ -531,8 +551,8 @@ def test_p_audit_ok_for_complete_and_list_path(owner_store, monkeypatch, servers
     assert mod_prod.aeve_tools_list() == OK_LIST
     assert _records("aeve_tools_list", "done")[-1]["status"] == "OK"
     _open_on(owner_store)
-    srv.call_result = {"status": "COMPLETE", "operation_status": "COMPLETE", "tool_name": "aeve.routes.list"}
-    r = mod_prod.aeve_tools_call(tool_name="aeve.routes.list", arguments={})
+    srv.call_result = TASK_OK  # aeve.routes.list never reports COMPLETE; aeve.task.get does
+    r = mod_prod.aeve_tools_call(tool_name="aeve.task.get", arguments=TASK_ARGS)
     assert r == srv.call_result
     assert _records("aeve_tools_call", "done")[-1]["status"] == "OK"
 

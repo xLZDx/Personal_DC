@@ -430,12 +430,8 @@ def test_b_cancelled_bridged_call_reports_cancel_and_audits_non_ok_done(owner_st
     res = box["res"]
     assert res["status"] in ("UPSTREAM_OUTCOME_UNKNOWN", "CANCELLED"), res
     assert res.get("cancelled") is True and res.get("cancel_reason") == "EMERGENCY_STOP", res
-    end = time.monotonic() + 8
-    while time.monotonic() < end and not _records("run_project_tests", "done"):
-        time.sleep(0.2)  # the done record of a cancelled op may be written by the watcher a moment later
-    done = _records("run_project_tests", "done")
-    assert done, "no done record for the cancelled call"
-    assert done[-1]["status"] != "OK", done[-1]
+    done = _done_details("run_project_tests")  # this call's own record; the watcher may write it a moment later
+    assert done["status"] == "CANCELLED", done
 
 
 def test_b_emergency_stop_cancels_aeve_tools_call_and_closes_connection(owner_store, fake):
