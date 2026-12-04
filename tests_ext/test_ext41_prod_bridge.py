@@ -99,6 +99,28 @@ def _routes_payload() -> dict[str, Any]:
             "routes": [{"intent": "demo_intent", "roles": ["demo-role"], "skills": ["demo-skill"]}]}
 
 
+def _task_view_payload(task_id: str) -> dict[str, Any]:
+    """A successful aeve.task.get payload: profile_runtime.task_view around a record as begin_task writes it."""
+    sha = hashlib.sha256(b"fake task record").hexdigest()
+    task = {"schema_version": "e12.task.v3", "task_id": task_id, "created_at": "2026-01-01T00:00:00+00:00",
+            "label": "Fake task", "provider_reported": None, "model_reported": None,
+            "host_reasoning_status": "NOT_VERIFIED", "root": "D:\\fake\\project", "server_instance_id": "b" * 32,
+            "head": "c" * 40, "dirty": False, "snapshot_status": "COMPLETE", "snapshot_uncovered": [],
+            "snapshot_sha256": sha,
+            "composition": {"schema_version": "e12.profile-bundle.v3", "request_sha256": sha,
+                            "composition_sha256": sha, "catalog_sha256": sha, "intent": "demo_intent",
+                            "primary_role_id": "demo-role", "selected_profile_ids": ["demo-role"],
+                            "expected_profile_hashes": {"demo-role": sha},
+                            "expected_profile_source_hashes": {"demo-role": sha},
+                            "composition_validation": "STRUCTURAL_ONLY",
+                            "semantic_compatibility_status": "NOT_VERIFIED; HOST_REVIEW_REQUIRED",
+                            "semantic_review": {"disposition": "COMPATIBLE", "reviewed_profile_ids": ["demo-role"],
+                                                "composition_sha256": sha}},
+            "profiles": [{"id": "demo-role", "contract_sha256": sha, "source_sha256": sha}],
+            "tool_calls": [], "status": "IN_PROGRESS"}
+    return {"status": "COMPLETE", "task": task}
+
+
 def _upstream_answer(tool: str, args: Any) -> dict[str, Any]:
     """Default fake answer: an echo of the request; the two aeve_* tools add their real success envelope."""
     echo = {"ok": True, "tool": tool, "args": args}
@@ -106,7 +128,13 @@ def _upstream_answer(tool: str, args: Any) -> dict[str, Any]:
         return {**echo, **_aeve_list_answer([{"name": "aeve.x"}])}
     if tool == "aeve_tools_call":
         asked = args["tool_name"]
-        payload = _routes_payload() if asked == "aeve.routes.list" else {"status": "COMPLETE"}
+        task_id = (args.get("arguments") or {}).get("task_id")
+        if asked == "aeve.routes.list":
+            payload = _routes_payload()
+        elif asked == "aeve.task.get" and task_id:
+            payload = _task_view_payload(task_id)
+        else:
+            payload = {"status": "COMPLETE"}
         return {**echo, **_aeve_call_answer(asked, payload)}
     return echo
 

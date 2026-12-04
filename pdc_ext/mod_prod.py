@@ -77,6 +77,21 @@ def _error(message: Any) -> dict[str, Any]:
     return {"status": "UPSTREAM_ERROR", "message": text}
 
 
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):  # a repeated key can hide a second, contradicting value
+        raise ValueError("DUPLICATE_JSON_KEY")
+    return obj
+
+
+def _strict_loads(text: str) -> Any:
+    return json.loads(text, object_pairs_hook=_unique_keys)
+
+
+def _answers_id(msg: dict[str, Any], request_id: int) -> bool:
+    return type(msg.get("id")) is int and msg["id"] == request_id
+
+
 class _DeadlineExceeded(Exception):
     """The total monotonic deadline of the whole bridged call passed."""
 
@@ -108,12 +123,14 @@ async def _post(client: httpx.AsyncClient, url: str, body: dict[str, Any], timeo
     if status != 200:  # the status code decides first; a non-JSON error body must not mask it
         return status, None
     text = raw.decode("utf-8")
-    if "text/event-stream" in ctype:  # tolerate SSE framing: first data event carrying a JSON-RPC response
-        for line in text.splitlines():
-            if line.startswith("data:"):
-                return status, json.loads(line[5:].strip())
-        raise ValueError("NO_DATA_EVENT")
-    return status, json.loads(text)
+    if "text/event-stream" in ctype:  # tolerate SSE framing: exactly one data event carries a JSON-RPC response
+        events = [_strict_loads(line[5:].strip()) for line in text.splitlines()
+                  if line.startswith("data:") and line[5:].strip()]
+        responses = [e for e in events if isinstance(e, dict) and ("result" in e or "error" in e)]
+        if len(responses) != 1:
+            raise ValueError("NOT_ONE_RESPONSE_EVENT")
+        return status, responses[0]
+    return status, _strict_loads(text)
 
 
 def _new_loop() -> asyncio.AbstractEventLoop:
@@ -183,7 +200,8 @@ def _call_production(tool: str, arguments: dict[str, Any], read_timeout_s: float
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
             "params": {"protocolVersion": PROTOCOL_VERSION, "capabilities": {},
                        "clientInfo": {"name": "pdc-ext-bridge", "version": "1"}}}, timeout_for(), deadline)
-        if status != 200 or not isinstance(msg, dict) or "result" not in msg:
+        if (status != 200 or not isinstance(msg, dict) or "result" not in msg or "error" in msg
+                or not _answers_id(msg, 1)):
             return _down(f"HTTP_{status}" if status != 200 else "BAD_INITIALIZE"), status, None
         checkpoint()  # a stop that arrived during initialize cancels the call before it is sent
         with lock:
@@ -253,6 +271,10 @@ def _call_production(tool: str, arguments: dict[str, Any], read_timeout_s: float
         return _unknown(f"HTTP_{status}_AFTER_SEND")
     if not isinstance(msg, dict):
         return _unknown("INVALID_RESPONSE_AFTER_SEND")
+    if not _answers_id(msg, 2):  # not the answer to the tools/call that was sent
+        return _unknown("RESPONSE_ID_MISMATCH_AFTER_SEND")
+    if "error" in msg and "result" in msg:
+        return _unknown("INCONSISTENT_RESPONSE_AFTER_SEND")
     if "error" in msg:
         err = msg["error"]
         return _error(err.get("message") if isinstance(err, dict) else err)
@@ -262,22 +284,59 @@ def _call_production(tool: str, arguments: dict[str, Any], read_timeout_s: float
     content = result.get("content")
     first_text = next((c.get("text") for c in content if isinstance(c, dict) and c.get("type") == "text"
                        and isinstance(c.get("text"), str)), None) if isinstance(content, list) else None
+    structured = result.get("structuredContent")
+    if structured is not None and (result.get("isError") or not _representations_agree(tool, structured, content)):
+        return _unknown("INCONSISTENT_RESPONSE_AFTER_SEND")
     if result.get("isError"):
         return _error(first_text if first_text is not None else "tool error")
     requested = arguments.get("tool_name")  # the AEVE tool asked for; only aeve_tools_call has it
     call_args = arguments.get("arguments")  # and the arguments it was asked with
-    structured = result.get("structuredContent")
-    if isinstance(structured, dict):
+    if structured is not None:
         return _normalize_outcome(tool, structured, requested, call_args)
     if tool in _AEVE_TOOLS and isinstance(content, list) and len(content) > 1:
         return _unknown("INVALID_RESPONSE_AFTER_SEND")  # which item is the answer cannot be verified
     if first_text is not None:
         try:
-            parsed = json.loads(first_text)
+            parsed = (_strict_loads if tool in _AEVE_TOOLS else json.loads)(first_text)
         except (ValueError, RecursionError):
             return _normalize_outcome(tool, {"text": first_text}, requested)
         return _normalize_outcome(tool, parsed if isinstance(parsed, dict) else {"result": parsed}, requested, call_args)
     return _normalize_outcome(tool, {"text": ""}, requested)
+
+
+# Keys that state an outcome. Non-AEVE tools may phrase the rest of the two representations differently.
+_OUTCOME_KEYS = ("status", "ok", "exit_code", "timed_out", "error", "isError")
+
+
+def _representations_agree(tool: str, structured: Any, content: Any) -> bool:
+    """False when ``structuredContent`` is not an object or the accompanying content contradicts it. FastMCP sends
+    a dict result twice (one JSON text item plus structuredContent) and wraps any other result as {"result": ...},
+    which for a list comes with one text item per element."""
+    if not isinstance(structured, dict):
+        return False
+    if content is None or content == []:
+        return True
+    if not isinstance(content, list):
+        return False
+    texts = [c.get("text") if isinstance(c, dict) and c.get("type") == "text" else None for c in content]
+    try:
+        if tool in _AEVE_TOOLS:  # always a dict result: exactly its own JSON
+            return (len(texts) == 1 and isinstance(texts[0], str)
+                    and _canonical(_strict_loads(texts[0])) == _canonical(structured))
+        if set(structured) == {"result"}:
+            return True
+        for text in texts:
+            try:
+                other = json.loads(text) if isinstance(text, str) else None
+            except ValueError:
+                continue
+            if isinstance(other, dict) and any(
+                    (k in other) != (k in structured) or _canonical(other.get(k)) != _canonical(structured.get(k))
+                    for k in _OUTCOME_KEYS):
+                return False
+    except (ValueError, RecursionError):
+        return False
+    return True
 
 
 # --- outcome normalisation: transport success is not execution success -------------------------------------
@@ -300,6 +359,22 @@ _UPSTREAM_MAX_DEPTH = 6
 # file bytes that neither the request nor the payload carries, so only their format is checked on their own.
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _PROFILE_KINDS = ("agent", "skill")
+# Outcome and authority claims that profile_runtime.py (and intelligence/snapshot.py) hard-code: no other value of
+# these fields is genuine.
+_FIXED_CLAIMS: dict[str, Any] = {
+    "composition_validation": "STRUCTURAL_ONLY",
+    "semantic_compatibility_status": "NOT_VERIFIED; HOST_REVIEW_REQUIRED",
+    "execution_authority": "PROFILE_TEXT_DOES_NOT_GRANT_TOOL_OR_WRITE_AUTHORITY",
+    "host_behavior_status": "NOT_VERIFIED_BY_COMPOSITION",
+    "host_reasoning_status": "NOT_VERIFIED",
+    "executed_project_code": False,
+    "llm_calls": 0,
+}
+_COMPOSE_CLAIMS = ("composition_validation", "semantic_compatibility_status", "execution_authority",
+                   "host_behavior_status")
+_CORE_REASON = "Declared core skill for the selected primary role."
+_TASK_ID = re.compile(r"[0-9a-f]{32}")
+_COMMIT = re.compile(r"[0-9a-fA-F]{40,64}")
 
 
 def _text(value: Any) -> bool:
@@ -312,6 +387,10 @@ def _digest(value: Any) -> bool:
 
 def _texts(value: Any) -> bool:
     return isinstance(value, list) and all(_text(v) for v in value)
+
+
+def _claims(obj: dict[str, Any], *names: str) -> bool:
+    return all(type(obj.get(n)) is type(_FIXED_CLAIMS[n]) and obj[n] == _FIXED_CLAIMS[n] for n in names)
 
 
 def _contract_ok(item: dict[str, Any]) -> bool:
@@ -334,12 +413,13 @@ def _valid_routes(payload: dict[str, Any]) -> bool:
 def _valid_profile(payload: dict[str, Any]) -> bool:
     profile = payload.get("profile")
     return (isinstance(profile, dict) and _text(profile.get("id")) and profile.get("kind") in _PROFILE_KINDS
-            and _contract_ok(payload))
+            and _contract_ok(payload) and _claims(payload, "execution_authority"))
 
 
 def _valid_bundle(payload: dict[str, Any]) -> bool:
     bundle = payload["bundle"]
-    if not (_digest(payload["composition_sha256"]) and _digest(payload.get("catalog_sha256")) and bundle):
+    if not (_digest(payload["composition_sha256"]) and _digest(payload.get("catalog_sha256")) and bundle
+            and _claims(payload, *_COMPOSE_CLAIMS)):
         return False
     if not all(isinstance(i, dict) and _text(i.get("profile_id")) and _contract_ok(i)
                and isinstance(i.get("origins"), list) and i["origins"]
@@ -369,6 +449,61 @@ def _canonical(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def _composition_digest(catalog_sha256: Any, request: dict[str, Any], ids: Any, hashes: Any,
+                        source_hashes: Any) -> str:
+    """composition_sha256 as profile_runtime.compose_profiles computes it for an accepted ``request``."""
+    identity = {
+        "catalog_sha256": catalog_sha256, "intent": request["intent"],
+        "primary_role_id": request["primary_role_id"], "selection_reason": request["selection_reason"],
+        "condition_results": sorted(request["condition_results"], key=lambda c: c["condition_id"]),
+        "route_skill_candidates": request.get("route_skill_candidates", []),
+        "selected_profile_ids": ids, "expected_profile_hashes": hashes,
+        "expected_profile_source_hashes": source_hashes,
+    }
+    return hashlib.sha256(_canonical(identity).encode("utf-8")).hexdigest()
+
+
+def _skills_follow_request(payload: dict[str, Any], conditions: dict[str, dict[str, Any]],
+                           wanted: dict[str, str]) -> bool:
+    """Every skill's origins and reasons are ones compose_profiles can derive from these condition results and
+    candidates, and every condition shows up as the request reported it. Which skills the catalog binds as core or
+    to which condition is in neither the request nor the payload, so that is not verified."""
+    matched = {k for k, c in conditions.items() if c["matched"]}
+    shown: set[str] = set()
+    for item in payload["bundle"][1:]:
+        ranked: list[tuple[int, str]] = []
+        for origin in item["origins"]:
+            cid = origin.get("condition_id") if isinstance(origin, dict) else None
+            if origin == {"type": "core"}:
+                ranked.append((0, _CORE_REASON))
+            elif isinstance(cid, str) and cid in matched and origin == {"type": "conditional", "condition_id": cid}:
+                ranked.append((1, conditions[cid]["reason"]))
+                shown.add(cid)
+            elif origin == {"type": "route_candidate"} and item["profile_id"] in wanted:
+                ranked.append((2, wanted[item["profile_id"]]))
+            else:
+                return False
+        ranks = [r for r, _ in ranked]
+        if (ranks != sorted(ranks) or ranks.count(0) > 1 or ranks.count(2) > 1
+                or len({_canonical(o) for o in item["origins"]}) != len(ranks)
+                or item["selection_reasons"] != list(dict.fromkeys(why for _, why in ranked))):
+            return False
+    excluded = payload.get("excluded_conditional_skills")
+    if not (isinstance(excluded, list) and all(
+            isinstance(e, dict) and set(e) == {"skill_id", "condition_id", "reason"} and _text(e["skill_id"])
+            and isinstance(e["condition_id"], str) and e["condition_id"] in conditions
+            and e["condition_id"] not in matched and e["reason"] == conditions[e["condition_id"]]["reason"]
+            and e["skill_id"] not in wanted for e in excluded)):
+        return False
+    unselected = payload.get("excluded_route_candidates")
+    selected = {*wanted, *payload["selected_profile_ids"]}
+    if not (isinstance(unselected, list) and all(
+            isinstance(e, dict) and set(e) == {"skill_id", "reason"} and _text(e["skill_id"])
+            and e["reason"] == "NOT_SELECTED_BY_HOST" and e["skill_id"] not in selected for e in unselected)):
+        return False
+    return shown == matched and {e["condition_id"] for e in excluded} == set(conditions) - matched
+
+
 def _answers_profile(payload: dict[str, Any], sent: dict[str, Any]) -> bool:
     return payload["profile"]["id"] == str(sent.get("profile_id", ""))  # the runtime applies the same str()
 
@@ -382,7 +517,8 @@ def _answers_bundle(payload: dict[str, Any], sent: dict[str, Any]) -> bool:
     if not (set(sent) <= {*texts, "condition_results", "route_skill_candidates"}
             and all(isinstance(sent.get(k), str) and payload.get(k) == sent[k] for k in texts)
             and isinstance(conditions, list) and isinstance(candidates, list)
-            and all(isinstance(c, dict) and isinstance(c.get("condition_id"), str) for c in conditions)
+            and all(isinstance(c, dict) and isinstance(c.get("condition_id"), str)
+                    and type(c.get("matched")) is bool and isinstance(c.get("reason"), str) for c in conditions)
             and all(isinstance(c, dict) and isinstance(c.get("skill_id"), str)
                     and isinstance(c.get("reason"), str) for c in candidates)):
         return False
@@ -394,18 +530,14 @@ def _answers_bundle(payload: dict[str, Any], sent: dict[str, Any]) -> bool:
         return False
     items = {i["profile_id"]: i for i in payload["bundle"]}
     wanted = {c["skill_id"]: c["reason"] for c in candidates}
-    if {k for k, i in items.items() if {"type": "route_candidate"} in i["origins"]} != set(wanted) \
-            or any(why not in items[k]["selection_reasons"] for k, why in wanted.items()):
+    by_id = {c["condition_id"]: c for c in conditions}
+    if (len(wanted) != len(candidates) or len(by_id) != len(conditions)
+            or {k for k, i in items.items() if {"type": "route_candidate"} in i["origins"]} != set(wanted)
+            or not _skills_follow_request(payload, by_id, wanted)):
         return False
-    identity = {
-        "catalog_sha256": payload["catalog_sha256"], "intent": sent["intent"],
-        "primary_role_id": sent["primary_role_id"], "selection_reason": reason,
-        "condition_results": ordered, "route_skill_candidates": candidates,
-        "selected_profile_ids": payload["selected_profile_ids"],
-        "expected_profile_hashes": payload["expected_profile_hashes"],
-        "expected_profile_source_hashes": payload["expected_profile_source_hashes"],
-    }
-    return payload["composition_sha256"] == hashlib.sha256(_canonical(identity).encode("utf-8")).hexdigest()
+    return payload["composition_sha256"] == _composition_digest(
+        payload["catalog_sha256"], sent, payload["selected_profile_ids"], payload["expected_profile_hashes"],
+        payload["expected_profile_source_hashes"])
 
 
 # routes.list and profiles.list take no arguments, so there is nothing to bind for them.
@@ -425,6 +557,104 @@ _AEVE_SUCCESS: dict[str, tuple[str, str, dict[str, type], Callable[[dict[str, An
     "aeve.profiles.list": ("UNREPORTED", "e12.profiles.v1", {"profiles": list, "count": int}, _valid_profiles),
 }
 _LISTED_SCHEMAS = frozenset(entry[1] for entry in _AEVE_SUCCESS.values())
+
+
+def _sent_task_id(value: Any) -> str | None:
+    """The task id the runtime looks up for ``value`` (it applies str()), or None when it can find no record."""
+    text = str(value)
+    return text if _TASK_ID.fullmatch(text) else None
+
+
+def _same_root(sent: Any, reported: Any) -> bool:
+    """``reported`` is the resolved form of the root sent. A relative root resolves against the production working
+    directory, which is unknown here, so it cannot be verified."""
+    if not (isinstance(sent, str) and isinstance(reported, str)):
+        return False
+    path = os.path.expanduser(sent)
+    return os.path.isabs(path) and os.path.normcase(os.path.realpath(path)) == os.path.normcase(reported)
+
+
+def _reflects(record: dict[str, Any], expected: dict[str, Any]) -> bool:
+    return all(k in record and _canonical(record[k]) == _canonical(v) for k, v in expected.items())
+
+
+def _done_task_finish(payload: dict[str, Any], sent: dict[str, Any]) -> bool:
+    """profile_runtime.finish_task."""
+    task_id, calls = _sent_task_id(sent.get("task_id", "")), payload.get("tool_calls")
+    return (task_id is not None and payload.get("task_id") == task_id and type(calls) is int and calls >= 0
+            and _claims(payload, "host_reasoning_status"))
+
+
+def _done_task_get(payload: dict[str, Any], sent: dict[str, Any]) -> bool:
+    """profile_runtime.task_view: only records written by the running server instance, so always e12.task.v3."""
+    task_id, task = _sent_task_id(sent.get("task_id", "")), payload.get("task")
+    if not (task_id is not None and isinstance(task, dict)):
+        return False
+    composition = task.get("composition")
+    return (task.get("schema_version") == "e12.task.v3" and task.get("task_id") == task_id
+            and isinstance(task.get("profiles"), list) and isinstance(task.get("tool_calls"), list)
+            and task.get("status") in ("IN_PROGRESS", "HOST_RESPONSE_NOT_VERIFIED")
+            and _claims(task, "host_reasoning_status") and isinstance(composition, dict)
+            and _claims(composition, "composition_validation", "semantic_compatibility_status"))
+
+
+def _done_task_begin(payload: dict[str, Any], sent: dict[str, Any]) -> bool:
+    """profile_runtime.begin_task: the new record reflects the accepted request."""
+    task, request, ids = payload.get("task"), sent.get("composition_request"), sent.get("profile_ids")
+    hashes, digest = sent.get("expected_profile_hashes"), sent.get("expected_composition_sha256")
+    if not (isinstance(task, dict) and isinstance(request, dict) and _texts(ids) and ids
+            and len(set(ids)) == len(ids) and isinstance(hashes, dict) and set(hashes) == set(ids)
+            and _digest(digest) and isinstance(sent.get("task_label"), str)
+            and isinstance(request.get("condition_results"), list)):
+        return False
+    review = {"disposition": "COMPATIBLE", "reviewed_profile_ids": ids, "composition_sha256": digest}
+    if _canonical(sent.get("semantic_review")) != _canonical({**review, "conflicting_profile_ids": []}):
+        return False
+    composition = task.get("composition")
+    if not isinstance(composition, dict):
+        return False
+    sources = composition.get("expected_profile_source_hashes")
+    if not (isinstance(sources, dict) and set(sources) == set(ids) and all(_digest(v) for v in sources.values())
+            and _digest(composition.get("catalog_sha256"))):
+        return False
+    reported = {k: sent[k] if isinstance(sent.get(k), str) else None for k in ("provider", "model")}
+    record = {"schema_version": "e12.task.v3", "status": "IN_PROGRESS", "tool_calls": [], "label": sent["task_label"],
+              "provider_reported": reported["provider"], "model_reported": reported["model"],
+              "profiles": [{"id": i, "contract_sha256": hashes[i], "source_sha256": sources[i]} for i in ids]}
+    bound = {"schema_version": "e12.profile-bundle.v3", "composition_sha256": digest,
+             "request_sha256": hashlib.sha256(_canonical(request).encode("utf-8")).hexdigest(),
+             "intent": request.get("intent"), "primary_role_id": request.get("primary_role_id"),
+             "selected_profile_ids": ids, "expected_profile_hashes": hashes, "semantic_review": review}
+    return (_reflects(task, record) and _reflects(composition, bound)
+            and _claims(composition, "composition_validation", "semantic_compatibility_status")
+            and _claims(task, "host_reasoning_status") and ids[0] == request.get("primary_role_id")
+            and _composition_digest(composition["catalog_sha256"], request, ids, hashes, sources) == digest
+            and _sent_task_id(task.get("task_id")) is not None and _same_root(sent.get("root"), task.get("root"))
+            and _text(task.get("server_instance_id")) and _text(task.get("created_at")) and _text(task.get("head"))
+            and _digest(task.get("snapshot_sha256")) and isinstance(task.get("snapshot_uncovered"), list)
+            and task.get("snapshot_status") in ("COMPLETE", "PARTIAL") and type(task.get("dirty")) is bool
+            and (sent.get("allow_dirty") is True or task["dirty"] is False))
+
+
+def _done_project_snapshot(payload: dict[str, Any], sent: dict[str, Any]) -> bool:
+    """RepositorySnapshot.to_dict without ``files``. COMPLETE means a clean worktree with nothing uncovered. The
+    task id is not echoed, so only the root binds the answer to the request."""
+    head = payload.get("head")
+    return (_sent_task_id(sent.get("task_id")) is not None and isinstance(sent.get("task_id"), str)
+            and _same_root(sent.get("root"), payload.get("root"))
+            and payload.get("schema_version") == "g1.snapshot.v1" and _text(payload.get("engine_version"))
+            and isinstance(head, str) and _COMMIT.fullmatch(head) is not None and _text(payload.get("branch"))
+            and payload.get("dirty") is False and payload.get("dirty_sha256") == hashlib.sha256(b"").hexdigest()
+            and _digest(payload.get("snapshot_sha256")) and isinstance(payload.get("source_types"), dict)
+            and payload.get("uncovered") == [] and _claims(payload, "executed_project_code", "llm_calls"))
+
+
+# The only AEVE tools of the pinned runtime that answer COMPLETE. A COMPLETE answer for any other name cannot be
+# verified.
+_AEVE_COMPLETE: dict[str, Callable[[dict[str, Any], dict[str, Any]], bool]] = {
+    "aeve.task.begin": _done_task_begin, "aeve.task.get": _done_task_get, "aeve.task.finish": _done_task_finish,
+    "aeve.project.snapshot": _done_project_snapshot,
+}
 # Success envelopes of personal_dc/aeve_bridge.py: what call_tool adds to the runtime answer besides ``status``,
 # ``operation_status``, ``tool_name`` and ``content``, and what list_tools returns besides its tools and paths.
 _CALL_ENVELOPE = {"bridge_status": "COMPLETE", "transport_status": "RECEIVED", "mcp_result_status": "COMPLETE"}
@@ -470,7 +700,7 @@ def _listed_success(result: dict[str, Any], requested: Any, sent: Any = _NOT_GIV
             and content[0].get("type") == "text" and isinstance(content[0].get("text"), str)):
         return False
     try:
-        payload = json.loads(content[0]["text"])
+        payload = _strict_loads(content[0]["text"])
     except (ValueError, RecursionError):
         return False
     if not isinstance(payload, dict) or payload.get("schema_version") != schema or "error" in payload:
@@ -491,7 +721,7 @@ def _listed_success(result: dict[str, Any], requested: Any, sent: Any = _NOT_GIV
         return False
 
 
-def _complete_conflict(result: dict[str, Any], requested: Any) -> tuple[str, str] | None:
+def _complete_conflict(result: dict[str, Any], requested: Any, sent: Any) -> tuple[str, str] | None:
     """Why an aeve_tools_call answer that says COMPLETE is still not a success: (outcome status, code), or None.
     Only the full bridge envelope for the requested tool counts. The runtime answers with JSON objects and the bridge
     copies COMPLETE verbatim from their ``status``, so other content or a contradiction here is never genuine."""
@@ -510,7 +740,7 @@ def _complete_conflict(result: dict[str, Any], requested: Any) -> tuple[str, str
     payloads = []
     for item in content:
         try:
-            payload = json.loads(item["text"])
+            payload = _strict_loads(item["text"])
         except (ValueError, RecursionError):  # not JSON, truncated, oversized integer or runaway nesting
             return unverifiable, "AEVE_PAYLOAD_UNVERIFIABLE"
         if not isinstance(payload, dict):
@@ -526,9 +756,14 @@ def _complete_conflict(result: dict[str, Any], requested: Any) -> tuple[str, str
             return unverifiable, "AEVE_PAYLOAD_UNVERIFIABLE"
     if not any("status" in payload for payload in payloads):  # nothing the bridge could have copied
         return unverifiable, "AEVE_PAYLOAD_UNVERIFIABLE"
-    if listed:  # a listed tool never reports COMPLETE: only _listed_success may accept its payload
-        return unverifiable, "AEVE_CONTRACT_NOT_MET"
-    return None
+    # A listed tool never reports COMPLETE (only _listed_success may accept its payload) and has no contract here.
+    contract = _AEVE_COMPLETE.get(requested)
+    try:  # the runtime answers with exactly one item; without the arguments sent nothing binds it to the request
+        if contract is not None and len(payloads) == 1 and isinstance(sent, dict) and contract(payloads[0], sent):
+            return None
+    except (KeyError, TypeError, OSError, ValueError, RecursionError):  # malformed request, surrogate, bad path
+        pass
+    return unverifiable, "AEVE_CONTRACT_NOT_MET"
 
 
 def _list_conflict(result: dict[str, Any]) -> tuple[str, str] | None:
@@ -550,7 +785,8 @@ def _normalize_outcome(tool: str, result: dict[str, Any], requested: Any = None,
     undeterminable outcome to UPSTREAM_OUTCOME_UNKNOWN; a clean success is returned unchanged. ``requested`` is
     the AEVE tool name of an aeve_tools_call and ``sent`` its arguments (the bridge always passes both; without
     ``sent`` a listed payload is not bound to a request). A COMPLETE answer must also be the bridge success envelope of its
-    tool (``_complete_conflict`` / ``_list_conflict``); without ``requested`` no aeve_tools_call is a success."""
+    tool and meet that tool's contract for the arguments sent (``_complete_conflict`` / ``_list_conflict``); without
+    ``requested`` or ``sent`` no aeve_tools_call COMPLETE is a success."""
     if tool not in _AEVE_TOOLS:
         return result
     if tool == "aeve_tools_call" and _listed_success(result, requested, sent):
@@ -576,7 +812,7 @@ def _normalize_outcome(tool: str, result: dict[str, Any], requested: Any = None,
         return {"status": "UPSTREAM_ERROR", "code": "AEVE_" + label,
                 "message": f"Production reported {label} for {tool}; the operation did not complete successfully.",
                 "upstream": _bounded(result)}
-    conflict = _complete_conflict(result, requested) if tool == "aeve_tools_call" else _list_conflict(result)
+    conflict = _complete_conflict(result, requested, sent) if tool == "aeve_tools_call" else _list_conflict(result)
     if conflict is not None:
         outcome, code = conflict
         return {"status": outcome, "code": code,

@@ -13,6 +13,7 @@ import copy
 import hashlib
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -26,7 +27,8 @@ import pytest
 from personal_dc import aeve_bridge
 from pdc_ext import gate, mod_prod
 from tests_ext.conftest import PASSPHRASE, audit_lines
-from tests_ext.test_ext41_prod_bridge import PRODUCTION_PORTS, Fake, _approved_call, _free_port, _mcp_result
+from tests_ext.test_ext41_prod_bridge import (PRODUCTION_PORTS, Fake, _approved_call, _free_port, _mcp_result,
+                                              _task_view_payload)
 
 CLONE = Path(r"D:\Repo\AEVE_runtime\6787c8db")
 BRIDGE_CONFIG = json.loads((Path(__file__).resolve().parents[1] / "config" / "aeve_bridge.json").read_text("utf-8-sig"))
@@ -490,7 +492,8 @@ def _complete_non_json(tool: str) -> dict[str, Any]:
 
 def _complete_json(tool: str) -> dict[str, Any]:
     # profile_runtime.task_view success shape with a long field
-    payload = {"status": "COMPLETE", "task": {"task_id": "a" * 32, "label": "y" * 5000}}
+    payload = _task_view_payload("a" * 32)
+    payload["task"]["snapshot_uncovered"] = ["y" * 5000]
     return {**_complete_non_json(tool), "content": [{"type": "text", "text": json.dumps(payload)}]}
 
 
@@ -498,7 +501,7 @@ def _complete_json(tool: str) -> dict[str, Any]:
 def test_v5_complete_success_is_unchanged_and_ok(wire, tool):
     wire["result"] = _complete_json(tool)
     before = len(_done("aeve_tools_call"))
-    assert _bridged(tool, {}) == wire["result"]
+    assert _bridged(tool, {"task_id": "a" * 32}) == wire["result"]
     _assert_audited("aeve_tools_call", before, "OK")
 
 
@@ -506,7 +509,7 @@ def test_v5_complete_success_is_unchanged_and_ok(wire, tool):
 def test_v5_complete_non_json_is_rejected(wire, tool):
     wire["result"] = _complete_non_json(tool)
     before = len(_done("aeve_tools_call"))
-    got = _bridged(tool, {})
+    got = _bridged(tool, {"task_id": "a" * 32} if tool == "aeve.task.get" else {})
     assert got["status"] == "UPSTREAM_OUTCOME_UNKNOWN", got
     _assert_audited("aeve_tools_call", before, "UPSTREAM_OUTCOME_UNKNOWN")
 
@@ -638,6 +641,7 @@ NOT_SUCCESS = ("UPSTREAM_ERROR", "UPSTREAM_OUTCOME_UNKNOWN")
 TASK_TOOL = "aeve.task.finish"
 # profile_runtime.finish_task success shape
 FINISHED = {"status": "COMPLETE", "task_id": "a" * 32, "host_reasoning_status": "NOT_VERIFIED", "tool_calls": 0}
+FINISH_ARGS = {"task_id": "a" * 32}  # the request FINISHED answers; negatives send it so only their defect rejects
 
 
 def _through_bridge(tool: str, *payloads: dict[str, Any], is_error: bool = False) -> dict[str, Any]:
@@ -654,7 +658,7 @@ def _through_bridge(tool: str, *payloads: dict[str, Any], is_error: bool = False
 def _assert_not_ok_over_wire(wire, requested: str, result: dict[str, Any]) -> None:
     wire["result"] = result
     before = len(_done("aeve_tools_call"))
-    got = _bridged(requested, {})
+    got = _bridged(requested, dict(FINISH_ARGS))
     assert got["status"] in NOT_SUCCESS and got["code"].startswith("AEVE_"), got
     _assert_audited("aeve_tools_call", before, got["status"])
 
@@ -665,7 +669,7 @@ def test_c3_unlisted_tool_success_from_the_real_envelope_is_unchanged_and_ok(wir
     assert (result["status"], result["tool_name"]) == ("COMPLETE", TASK_TOOL)
     wire["result"] = result
     before = len(_done("aeve_tools_call"))
-    assert _bridged(TASK_TOOL, {}) == result
+    assert _bridged(TASK_TOOL, dict(FINISH_ARGS)) == result
     _assert_audited("aeve_tools_call", before, "OK")
 
 
@@ -697,7 +701,9 @@ def test_c2_missing_call_envelope_field_is_not_ok(wire, field):
     ("content", [{"type": "image", "data": "x"}]), ("isError", "false"), ("error", "boom")])
 def test_c2_wrong_call_envelope_value_is_not_ok(field, value):
     result = {**_through_bridge(TASK_TOOL, FINISHED), field: value}
-    got = mod_prod._normalize_outcome("aeve_tools_call", result, TASK_TOOL)
+    base = _through_bridge(TASK_TOOL, FINISHED)
+    assert _classify(base, TASK_TOOL, FINISH_ARGS) == base  # control: only the changed field can reject
+    got = _classify(result, TASK_TOOL, FINISH_ARGS)
     assert got["status"] in NOT_SUCCESS, got
 
 
@@ -1017,11 +1023,14 @@ def test_c6_content_that_is_not_all_json_text_is_not_ok(wire, content):
 
 
 PLAIN_OBJECT = json.dumps({"detail": "Traceback is only a word here"})
-GENUINE = {
-    "one item": (GOOD,),
+# The producer emits exactly one content item: several are never its success.
+SEVERAL_ITEMS = {
     "two complete items": (GOOD, GOOD),
     "object without status after": (GOOD, PLAIN_OBJECT),
     "object without status before": (PLAIN_OBJECT, GOOD),
+}
+GENUINE = {
+    "one item": (GOOD,),
     "non-ASCII and large": (json.dumps({**FINISHED, "note": ODD_TEXT * 3000}, ensure_ascii=False),),
     "whitespace around JSON": ("\n  " + GOOD + "\n",),
 }
@@ -1031,7 +1040,15 @@ GENUINE = {
 def test_c6_genuine_json_success_is_unchanged_and_ok(wire, case):
     result = _bridge_texts(TASK_TOOL, *GENUINE[case])
     assert result["status"] == "COMPLETE"
-    _assert_ok_over_wire(wire, TASK_TOOL, {}, result)
+    _assert_ok_over_wire(wire, TASK_TOOL, dict(FINISH_ARGS), result)
+
+
+@pytest.mark.parametrize("case", list(SEVERAL_ITEMS))
+def test_c6_several_content_items_are_not_ok(wire, case):
+    result = _bridge_texts(TASK_TOOL, *SEVERAL_ITEMS[case])
+    if result["status"] != "COMPLETE":
+        result = _complete_around(*SEVERAL_ITEMS[case])
+    _assert_not_ok_over_wire(wire, TASK_TOOL, result)
 
 
 # ------------------------------------------------------------------------------------------ criterion 5
@@ -1058,9 +1075,586 @@ def test_c5_cancel_after_a_completed_exchange_is_not_a_verified_stop(fake, owner
 
     monkeypatch.setattr(gate.Op, "on_cancel", spy)
     res = BRIDGED_CALLS[case]()
-    assert res["ok"] is True, res  # the exchange completed
+    if case == "aeve_tools_call empty arguments":  # task.get without a task_id has no success answer
+        assert res["status"] == "UPSTREAM_OUTCOME_UNKNOWN", res
+    else:
+        assert res["ok"] is True, res  # the exchange completed
     assert len(fake.calls()) == 1
     assert len(registered) == 1, registered
     verdict = registered[0]()
     assert verdict == {"status": "STOP_INCOMPLETE"}, verdict
     assert gate.cancel_confirmed(verdict) is False
+
+
+# ================================================================================ external review, criteria A-D
+# Genuine task results come from the real begin_task / task_view / finish_task / project.snapshot code of the pinned
+# runtime. Its task persistence functions are stubbed with a dict, so no AEVE task state is ever written; the
+# configured root of the in-process server is a throwaway git repository.
+EIGHT = ["aeve.profiles.list", "aeve.routes.list", "aeve.profile.get", "aeve.profiles.compose", "aeve.task.begin",
+         "aeve.task.get", "aeve.task.finish", "aeve.project.snapshot"]
+TASK_CASES = ["begin", "begin_rich", "get", "get_after_snapshot", "snapshot", "finish", "get_finished"]
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                          check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _begin_args(root: str, request: dict[str, Any], composed: dict[str, Any], **extra: Any) -> dict[str, Any]:
+    """aeve.task.begin arguments as the tool's inputSchema in profile_runtime.TOOLS describes them."""
+    payload = _payload(composed)
+    ids = payload["selected_profile_ids"]
+    return {"root": root, "task_label": "Functional review of the demo project", "profile_ids": ids,
+            "expected_profile_hashes": payload["expected_profile_hashes"],
+            "expected_composition_sha256": payload["composition_sha256"],
+            "composition_request": copy.deepcopy(request),
+            "semantic_review": {"composition_sha256": payload["composition_sha256"], "reviewed_profile_ids": ids,
+                                "disposition": "COMPATIBLE", "conflicting_profile_ids": []}, **extra}
+
+
+@pytest.fixture(scope="module")
+def tasks(tmp_path_factory) -> dict[str, Any]:
+    base = tmp_path_factory.mktemp("aeve_tasks")
+    repo = base / "project"
+    repo.mkdir()
+    (repo / "main.py").write_bytes(b"VALUE = 1\n")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "main.py")
+    _git(repo, "commit", "-q", "-m", "init")
+    root = str(repo.resolve())
+    store: dict[str, Any] = {}
+    never = base / "never-written"
+    sent: dict[str, Any] = {}
+    got: dict[str, Any] = {}
+
+    def save(task: dict[str, Any]) -> None:
+        store[task["task_id"]] = copy.deepcopy(task)
+
+    def read(task_id: str, *, root_value: str | None = None) -> Any:
+        return copy.deepcopy(store.get(task_id))
+
+    with _runtime(CLONE) as bridge:
+        assert bridge.list_tools()["status"] == "COMPLETE"
+        runtime = sys.modules["aeve.profile_runtime"]
+        with mock.patch.object(runtime, "_save_task", save), mock.patch.object(runtime, "_read_task", read), \
+                mock.patch.object(runtime, "_memory_path", lambda: never / "memory.json"), \
+                mock.patch.object(bridge._server, "root", repo.resolve()):
+            def call(key: str, tool: str, arguments: dict[str, Any]) -> None:
+                sent[key] = (tool, copy.deepcopy(arguments))
+                got[key] = bridge.call_tool(tool, copy.deepcopy(arguments))
+
+            for key, request, spelled, extra in (
+                    ("begin", _compose_request(MAIN_ROUTE, MAIN_ROLE, candidates=True), root, {}),
+                    ("begin_rich", _rich_request(), root.replace("\\", "/") + "/",
+                     {"provider": "provider-x", "model": "model-y", "allow_dirty": True})):
+                composed = bridge.call_tool("aeve.profiles.compose", copy.deepcopy(request))
+                call(key, "aeve.task.begin", _begin_args(spelled, request, composed, **extra))
+                assert got[key]["status"] == "COMPLETE", _payload(got[key])
+            a, b = (_payload(got[k])["task"]["task_id"] for k in ("begin", "begin_rich"))
+            call("get", "aeve.task.get", {"task_id": a})
+            call("get_b", "aeve.task.get", {"task_id": b})
+            call("snapshot", "aeve.project.snapshot", {"task_id": a, "root": root})
+            call("get_after_snapshot", "aeve.task.get", {"task_id": a})
+            call("finish", "aeve.task.finish", {"task_id": a})
+            call("get_finished", "aeve.task.get", {"task_id": a})
+            call("finish_b", "aeve.task.finish", {"task_id": b})
+            call("fail.finish_again", "aeve.task.finish", {"task_id": a})
+            call("fail.get_unknown", "aeve.task.get", {"task_id": "0" * 32})
+    assert not never.exists()
+    return {"got": got, "sent": sent, "root": root, "head": _git(repo, "rev-parse", "HEAD"), "a": a, "b": b}
+
+
+def _case(tasks: dict[str, Any], key: str) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    tool, sent = tasks["sent"][key]
+    return tool, copy.deepcopy(sent), copy.deepcopy(tasks["got"][key])
+
+
+def _assert_rejected(wire, tool: str, sent: Any, result: dict[str, Any]) -> None:
+    wire["result"] = result
+    before = len(_done("aeve_tools_call"))
+    got = _bridged(tool, sent)
+    assert got["status"] in NOT_SUCCESS, got.get("status")
+    _assert_audited("aeve_tools_call", before, got["status"])
+
+
+def _not_ok(result: dict[str, Any], tool: str, sent: Any) -> bool:
+    return _classify(result, tool, sent).get("status") in NOT_SUCCESS
+
+
+# ------------------------------------------------------------------------------------------ criterion D
+def test_d_the_eight_tools_are_the_pinned_catalog(real):
+    assert sorted(t["name"] for t in real["tools_list"]["tools"]) == sorted(EIGHT)
+
+
+def test_d_genuine_task_results_match_the_producer_and_the_repository(tasks):
+    payloads = {k: _payload(v) for k, v in tasks["got"].items()}
+    for key in TASK_CASES:
+        assert tasks["got"][key]["status"] == "COMPLETE" and len(tasks["got"][key]["content"]) == 1, key
+    snap = payloads["snapshot"]
+    assert (snap["head"], snap["root"], snap["dirty"]) == (tasks["head"], tasks["root"], False)
+    assert snap["dirty_sha256"] == hashlib.sha256(b"").hexdigest()
+    assert payloads["get_after_snapshot"]["task"]["tool_calls"][0]["tool"] == "aeve.project.snapshot"
+    assert payloads["get_finished"]["task"]["status"] == "HOST_RESPONSE_NOT_VERIFIED"
+    assert payloads["finish"]["tool_calls"] == 1 and payloads["finish_b"]["tool_calls"] == 0
+    for key in ("begin", "begin_rich"):
+        sent = tasks["sent"][key][1]
+        composition = payloads[key]["task"]["composition"]
+        canonical = json.dumps(sent["composition_request"], ensure_ascii=False, sort_keys=True,
+                               separators=(",", ":"))
+        assert composition["request_sha256"] == _sha(canonical)
+        assert composition["composition_sha256"] == sent["expected_composition_sha256"]
+
+
+@pytest.mark.parametrize("key", TASK_CASES)
+def test_d_genuine_task_result_over_fastmcp_is_unchanged_and_ok(tasks, wire, key):
+    tool, sent, result = _case(tasks, key)
+    _assert_ok_over_wire(wire, tool, sent, result)
+
+
+@pytest.mark.parametrize("key", TASK_CASES)
+def test_d_genuine_task_result_text_only_is_unchanged_and_ok(tasks, fake, key):
+    tool, sent, result = _case(tasks, key)
+    fake.call_result = lambda t, a: _mcp_result(result, structured=False)
+    before = len(_done("aeve_tools_call"))
+    assert _bridged(tool, sent) == result
+    _assert_audited("aeve_tools_call", before, "OK")
+
+
+@pytest.mark.parametrize("key", ["fail.finish_again", "fail.get_unknown"])
+def test_d_genuine_task_failure_stays_an_error(tasks, wire, key):
+    tool, sent, result = _case(tasks, key)
+    wire["result"] = result
+    before = len(_done("aeve_tools_call"))
+    assert _bridged(tool, sent)["status"] == "UPSTREAM_ERROR"
+    _assert_audited("aeve_tools_call", before, "UPSTREAM_ERROR")
+
+
+@pytest.fixture(scope="module", params=["text-only", "sse"])
+def other_fastmcp(request):
+    """A real FastMCP app that answers without structuredContent (text-only), or over SSE framing."""
+    import uvicorn
+    from mcp.server.fastmcp import FastMCP
+
+    holder: dict[str, Any] = {}
+    port = _free_port()
+    assert port not in PRODUCTION_PORTS
+    m = FastMCP("fake-prod", host="127.0.0.1", port=port, stateless_http=True,
+                json_response=request.param == "text-only")
+    options = {"structured_output": False} if request.param == "text-only" else {}
+
+    @m.tool(**options)
+    async def aeve_tools_call(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        return holder["result"]
+
+    srv = uvicorn.Server(uvicorn.Config(m.streamable_http_app(), host="127.0.0.1", port=port,
+                                        log_level="error", lifespan="on"))
+    thread = threading.Thread(target=srv.run, daemon=True)
+    thread.start()
+    for _ in range(100):
+        if srv.started:
+            break
+        time.sleep(0.05)
+    assert srv.started
+    holder["url"] = f"http://127.0.0.1:{port}/mcp"
+    yield holder
+    srv.should_exit = True
+    thread.join(5)
+
+
+@pytest.mark.parametrize("key", ["begin_rich", "get", "snapshot", "finish"])
+def test_c_genuine_fastmcp_text_only_and_sse_responses_succeed(tasks, other_fastmcp, monkeypatch, owner_store, key):
+    tool, sent, result = _case(tasks, key)
+    other_fastmcp["result"] = result
+    monkeypatch.setenv("PDC_EXT_PROD_URL", other_fastmcp["url"])
+    before = len(_done("aeve_tools_call"))
+    assert _bridged(tool, sent) == result
+    _assert_audited("aeve_tools_call", before, "OK")
+
+
+# ------------------------------------------------------------------------------------------ criterion A
+@pytest.mark.parametrize("key,other", [("get", "get_b"), ("finish", "finish_b")])
+def test_a_answer_for_task_b_when_task_a_was_requested_is_not_ok(tasks, wire, key, other):
+    tool, sent, _ = _case(tasks, key)
+    _, sent_b, foreign = _case(tasks, other)
+    assert sent == {"task_id": tasks["a"]} and sent_b == {"task_id": tasks["b"]}
+    _assert_ok_over_wire(wire, tool, sent_b, foreign)  # control: it is B's genuine success
+    _assert_rejected(wire, tool, sent, foreign)
+
+
+@pytest.mark.parametrize("tool", EIGHT + ["aeve.task.delete", "t"])
+def test_a_status_only_complete_is_never_success(tasks, wire, tool):
+    result = _through_bridge(tool, {"status": "COMPLETE"})
+    assert result["status"] == "COMPLETE"
+    _assert_rejected(wire, tool, {"task_id": tasks["a"], "root": tasks["root"], "profile_id": MAIN_ROLE}, result)
+
+
+@pytest.mark.parametrize("tool", ["aeve.task.delete", "aeve.no.such.tool", "t", "aeve.task.finish.v2",
+                                  "AEVE.TASK.FINISH"])
+def test_a_genuine_payload_under_an_unverifiable_tool_name_is_not_ok(tasks, wire, tool):
+    _, sent, result = _case(tasks, "finish")
+    _assert_rejected(wire, tool, sent, _through_bridge(tool, _payload(result)))
+
+
+@pytest.mark.parametrize("key,asked", [("begin_rich", "get"), ("get", "finish"), ("finish", "get"),
+                                       ("snapshot", "get"), ("get", "snapshot")])
+def test_a_genuine_result_of_one_task_tool_does_not_answer_another(tasks, key, asked):
+    _, _, result = _case(tasks, key)
+    tool, sent, _ = _case(tasks, asked)
+    assert _not_ok(result, tool, sent)
+    assert _not_ok({**result, "tool_name": tool}, tool, sent)
+
+
+@pytest.mark.parametrize("key", TASK_CASES)
+def test_a_two_content_items_are_not_ok(tasks, wire, key):
+    tool, sent, result = _case(tasks, key)
+    _assert_rejected(wire, tool, sent, {**result, "content": result["content"] * 2})
+
+
+@pytest.mark.parametrize("tool", list(LISTED))
+def test_a_two_content_items_of_a_listed_tool_are_not_ok(real, wire, tool):
+    _assert_rejected(wire, tool, ARGUMENTS[tool], {**real[tool], "content": real[tool]["content"] * 2})
+
+
+@pytest.mark.parametrize("key", ["finish", "aeve.routes.list"])
+def test_a_two_outer_content_items_of_a_text_only_answer_are_not_ok(tasks, real, fake, key):
+    tool, sent, result = _case(tasks, key) if key == "finish" else (key, {}, real[key])
+    outer = _mcp_result(result, structured=False)
+    outer["content"] = outer["content"] * 2
+    fake.call_result = lambda t, a: outer
+    before = len(_done("aeve_tools_call"))
+    assert _bridged(tool, sent)["status"] == "UPSTREAM_OUTCOME_UNKNOWN"
+    _assert_audited("aeve_tools_call", before, "UPSTREAM_OUTCOME_UNKNOWN")
+
+
+@pytest.mark.parametrize("sent", [{}, {"task_id": None}, {"task_id": "f" * 32}, {"task_id": "x"}, None, []],
+                         ids=["empty", "null-id", "unrelated-id", "short-id", "null", "list"])
+@pytest.mark.parametrize("key", TASK_CASES)
+def test_a_task_answer_to_other_arguments_is_not_ok(tasks, key, sent):
+    tool, _, result = _case(tasks, key)
+    assert _not_ok(result, tool, sent)
+
+
+def _set(obj: dict[str, Any], path: str, value: Any) -> dict[str, Any]:
+    out = copy.deepcopy(obj)
+    *parents, leaf = path.split(".")
+    node: Any = out
+    for name in parents:
+        node = node[name]
+    if value is _DROP:
+        del node[leaf]
+    else:
+        assert leaf not in node or type(node[leaf]) is not type(value) or node[leaf] != value, path  # a real change
+        node[leaf] = value
+    return out
+
+
+H = "d" * 64
+ELSEWHERE = "D:\\somewhere\\else"
+PAYLOAD_DEFECTS: dict[str, list[tuple[str, Any]]] = {
+    "finish": [("task_id", "f" * 32), ("task_id", _DROP), ("host_reasoning_status", "VERIFIED"),
+               ("host_reasoning_status", _DROP), ("tool_calls", -1), ("tool_calls", "1"), ("tool_calls", True),
+               ("tool_calls", _DROP)],
+    "get": [("task", _DROP), ("task", None), ("task.task_id", "f" * 32), ("task.task_id", _DROP),
+            ("task.schema_version", "e12.task.v9"), ("task.status", "DONE"), ("task.status", _DROP),
+            ("task.host_reasoning_status", "VERIFIED"), ("task.profiles", _DROP), ("task.tool_calls", None),
+            ("task.composition", _DROP), ("task.composition.composition_validation", "SEMANTIC"),
+            ("task.composition.semantic_compatibility_status", "VERIFIED")],
+    "begin_rich": [
+        ("task", _DROP), ("task.task_id", "x"), ("task.task_id", _DROP), ("task.schema_version", "e12.task.v2"),
+        ("task.status", "HOST_RESPONSE_NOT_VERIFIED"), ("task.label", "Other label"),
+        ("task.provider_reported", "someone"), ("task.model_reported", None), ("task.tool_calls", [{}]),
+        ("task.profiles", []), ("task.profiles", [{"id": "ghost", "contract_sha256": H, "source_sha256": H}]),
+        ("task.root", ELSEWHERE), ("task.root", _DROP), ("task.dirty", 0), ("task.head", ""),
+        ("task.snapshot_sha256", "x"), ("task.snapshot_status", "FAILED"), ("task.snapshot_uncovered", None),
+        ("task.server_instance_id", ""), ("task.created_at", _DROP), ("task.host_reasoning_status", "VERIFIED"),
+        ("task.composition", _DROP), ("task.composition.schema_version", "e12.profile-bundle.v2"),
+        ("task.composition.composition_sha256", H), ("task.composition.catalog_sha256", H),
+        ("task.composition.request_sha256", H), ("task.composition.intent", "other"),
+        ("task.composition.primary_role_id", "other"), ("task.composition.selected_profile_ids", []),
+        ("task.composition.expected_profile_hashes", {}), ("task.composition.expected_profile_source_hashes", {}),
+        ("task.composition.composition_validation", "SEMANTIC"),
+        ("task.composition.semantic_compatibility_status", "VERIFIED"),
+        ("task.composition.semantic_review.disposition", "CONFLICT"),
+        ("task.composition.semantic_review.composition_sha256", H),
+        ("task.composition.semantic_review.reviewed_profile_ids", [])],
+    "begin": [("task.dirty", True), ("task.label", "Other label"), ("task.provider_reported", "someone")],
+    "snapshot": [
+        ("schema_version", "g1.snapshot.v2"), ("engine_version", _DROP), ("root", ELSEWHERE), ("root", _DROP),
+        ("head", "main"), ("head", _DROP), ("branch", ""), ("dirty", True), ("dirty", 0), ("dirty_sha256", H),
+        ("snapshot_sha256", "x"), ("snapshot_sha256", _DROP), ("source_types", None),
+        ("uncovered", ["DIRTY_WORKTREE"]), ("uncovered", _DROP), ("executed_project_code", True),
+        ("executed_project_code", 0), ("executed_project_code", _DROP), ("llm_calls", 1), ("llm_calls", False),
+        ("llm_calls", _DROP)],
+}
+
+
+@pytest.mark.parametrize("key", list(PAYLOAD_DEFECTS))
+def test_a_task_payload_contradicting_request_or_fixed_claims_is_not_ok(tasks, key):
+    tool, sent, result = _case(tasks, key)
+    assert _classify(result, tool, sent) == result  # control
+    wrong = [(path, "drop" if value is _DROP else value) for path, value in PAYLOAD_DEFECTS[key]
+             if not _not_ok(_with_payload(result, _set(_payload(result), path, value)), tool, sent)]
+    assert not wrong, wrong
+
+
+@pytest.mark.parametrize("key,path,value", [
+    ("finish", "task_id", "f" * 32), ("get", "task.task_id", "f" * 32), ("begin", "task.label", "Other label"),
+    ("begin", "task.composition.semantic_compatibility_status", "VERIFIED"),
+    ("snapshot", "root", ELSEWHERE), ("snapshot", "llm_calls", 1)])
+def test_a_task_payload_defect_over_the_gated_call_is_audited_non_ok(tasks, wire, key, path, value):
+    tool, sent, result = _case(tasks, key)
+    _assert_rejected(wire, tool, sent, _with_payload(result, _set(_payload(result), path, value)))
+
+
+SENT_DEFECTS: dict[str, list[tuple[str, Any]]] = {
+    "begin_rich": [
+        ("task_label", "Another label"), ("task_label", _DROP), ("provider", "other"), ("provider", _DROP),
+        ("model", "other"), ("root", ELSEWHERE), ("root", _DROP), ("root", "relative\\path"), ("profile_ids", []),
+        ("profile_ids", ["ghost"]), ("expected_profile_hashes", {}), ("expected_composition_sha256", H),
+        ("composition_request", _DROP), ("composition_request.selection_reason", "Other reason"),
+        ("composition_request.intent", "other"), ("composition_request.primary_role_id", "other"),
+        ("composition_request.condition_results", []), ("semantic_review", _DROP),
+        ("semantic_review.disposition", "CONFLICT"), ("semantic_review.composition_sha256", H),
+        ("semantic_review.reviewed_profile_ids", []), ("semantic_review.conflicting_profile_ids", ["ghost"])],
+    "snapshot": [("root", ELSEWHERE), ("root", _DROP), ("root", "."), ("task_id", _DROP), ("task_id", "x")],
+}
+
+
+@pytest.mark.parametrize("key", list(SENT_DEFECTS))
+def test_a_task_answer_to_a_changed_request_is_not_ok(tasks, key):
+    tool, sent, result = _case(tasks, key)
+    wrong = [(path, "drop" if value is _DROP else value) for path, value in SENT_DEFECTS[key]
+             if not _not_ok(result, tool, _set(sent, path, value))]
+    assert not wrong, wrong
+
+
+# ------------------------------------------------------------------------------------------ criterion B
+COMPOSE_CLAIMS = ("composition_validation", "semantic_compatibility_status", "execution_authority",
+                  "host_behavior_status")
+
+
+@pytest.mark.parametrize("value", ["OTHER", "VERIFIED", "", None, True, _DROP],
+                         ids=["other", "verified", "empty", "null", "true", "drop"])
+@pytest.mark.parametrize("field", COMPOSE_CLAIMS)
+def test_b_each_compose_claim_changed_alone_is_not_ok(rich, wire, field, value):
+    payload = _payload(rich["full"])
+    changed = _set(payload, field, value)
+    assert changed["composition_sha256"] == payload["composition_sha256"]
+    _assert_rejected(wire, "aeve.profiles.compose", rich["request"], _with_payload(rich["full"], changed))
+
+
+@pytest.mark.parametrize("value", ["PROFILE_TEXT_GRANTS_AUTHORITY", "", None, _DROP],
+                         ids=["grants", "empty", "null", "drop"])
+def test_b_profile_get_requires_its_exact_execution_authority(real, wire, value):
+    res = real["aeve.profile.get"]
+    _assert_rejected(wire, "aeve.profile.get", ARGUMENTS["aeve.profile.get"],
+                     _with_payload(res, _set(_payload(res), "execution_authority", value)))
+
+
+@pytest.fixture(scope="module")
+def unmatched() -> tuple[dict[str, Any], dict[str, Any]]:
+    with _runtime(CLONE) as bridge:
+        for route in _catalog()["routes"]:
+            for role in route["roles"]:
+                request = _compose_request(route, role)
+                if not request["condition_results"]:
+                    continue
+                result = bridge.call_tool("aeve.profiles.compose", copy.deepcopy(request))
+                if result["status"] == "AVAILABLE" and len(_payload(result)["bundle"]) > 1:
+                    return request, result
+    raise AssertionError("no composition with an unmatched condition and a skill in the pinned catalog")
+
+
+@pytest.mark.parametrize("forgery", ["added", "added and exclusion removed", "replaces the genuine origins"])
+def test_b_conditional_origin_for_an_unmatched_condition_is_not_ok(unmatched, wire, forgery):
+    request, result = unmatched
+    _assert_ok_over_wire(wire, "aeve.profiles.compose", request, result)  # control
+    payload = _payload(result)
+    condition = request["condition_results"][0]
+    assert condition["matched"] is False
+    skill = payload["bundle"][1]
+    origin = {"type": "conditional", "condition_id": condition["condition_id"]}
+    if forgery == "replaces the genuine origins":
+        skill["origins"], skill["selection_reasons"] = [origin], [condition["reason"]]
+    else:
+        skill["origins"] = [*skill["origins"], origin]
+        skill["selection_reasons"] = list(dict.fromkeys([*skill["selection_reasons"], condition["reason"]]))
+    if forgery != "added":
+        payload["excluded_conditional_skills"] = [e for e in payload["excluded_conditional_skills"]
+                                                  if e["condition_id"] != condition["condition_id"]]
+    _assert_rejected(wire, "aeve.profiles.compose", request, _with_payload(result, payload))
+
+
+# ------------------------------------------------------------------------------------------ criterion C
+def _envelope(body: dict[str, Any], result: dict[str, Any], structured: bool = True) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": body["id"], "result": _mcp_result(result, structured=structured)}
+
+
+def _raw(fake, tool: str, sent: dict[str, Any], build, ctype: str = "application/json") -> tuple[Any, str]:
+    """The gated call against a fake whose tools/call body is ``build(request body)``; returns (answer, audit)."""
+    fake.call_override = lambda body: (200, ctype, build(body).encode("utf-8"), {})
+    before = len(_done("aeve_tools_call"))
+    got = _bridged(tool, sent)
+    new = _done("aeve_tools_call")[before:]
+    assert len(new) == 1 and len(fake.calls()) == 1, new
+    return got, new[0]["status"]
+
+
+def _assert_raw_unknown(fake, tool: str, sent: dict[str, Any], build, ctype: str = "application/json") -> None:
+    got, audited = _raw(fake, tool, sent, build, ctype)
+    assert (got["status"], audited) == ("UPSTREAM_OUTCOME_UNKNOWN", "UPSTREAM_OUTCOME_UNKNOWN"), got
+
+
+BAD_IDS = {"other": 99, "initialize id": 1, "string": "2", "float": 2.0, "bool": True, "null": None, "missing": _DROP}
+
+
+@pytest.mark.parametrize("case", list(BAD_IDS))
+def test_c_response_id_differing_from_the_request_id_is_not_ok(tasks, fake, case):
+    tool, sent, result = _case(tasks, "finish")
+
+    def build(body):
+        env = _envelope(body, result)
+        assert body["id"] == 2
+        if BAD_IDS[case] is _DROP:
+            del env["id"]
+        else:
+            env["id"] = BAD_IDS[case]
+        return json.dumps(env)
+
+    _assert_raw_unknown(fake, tool, sent, build)
+
+
+@pytest.mark.parametrize("bad", [99, "1", None])
+def test_c_initialize_answer_with_another_id_sends_no_call(tasks, fake, bad):
+    tool, sent, _ = _case(tasks, "finish")
+    fake.init_override = lambda b: (200, "application/json",
+                                    json.dumps({"jsonrpc": "2.0", "id": bad, "result": {}}).encode(), {})
+    before = len(_done("aeve_tools_call"))
+    assert _bridged(tool, sent)["status"] == "UPSTREAM_DOWN"
+    _assert_audited("aeve_tools_call", before, "UPSTREAM_DOWN")
+    assert fake.calls() == []
+
+
+@pytest.mark.parametrize("error", [{"code": -32000, "message": "boom"}, None, {}], ids=["object", "null", "empty"])
+def test_c_result_together_with_error_is_not_ok(tasks, fake, error):
+    tool, sent, result = _case(tasks, "finish")
+    _assert_raw_unknown(fake, tool, sent, lambda b: json.dumps({**_envelope(b, result), "error": error}))
+
+
+CONTRADICTIONS = ["content says error", "structured says error", "inner payload differs", "content not JSON",
+                  "two content items", "content not text", "content not a list", "structured is a list",
+                  "structured is a string", "isError true"]
+
+
+def _contradiction(case: str, result: dict[str, Any]) -> dict[str, Any]:
+    good = _mcp_result(result)
+    other = {**result, "status": "ERROR", "operation_status": "ERROR"}
+    text = good["content"][0]
+    foreign = _with_payload(result, {**_payload(result), "task_id": "f" * 32})
+    change = {
+        "content says error": {"content": [{"type": "text", "text": json.dumps(other)}]},
+        "structured says error": {"structuredContent": other},
+        "inner payload differs": {"content": [{"type": "text", "text": json.dumps(foreign)}]},
+        "content not JSON": {"content": [{"type": "text", "text": "Traceback: boom"}]},
+        "two content items": {"content": [text, text]},
+        "content not text": {"content": [{"type": "image", "data": "x"}]},
+        "content not a list": {"content": "x"},
+        "structured is a list": {"structuredContent": [result]},
+        "structured is a string": {"structuredContent": "x"},
+        "isError true": {"isError": True},
+    }[case]
+    return {**good, **change}
+
+
+@pytest.mark.parametrize("case", CONTRADICTIONS)
+def test_c_contradicting_structured_content_is_not_ok(tasks, fake, case):
+    tool, sent, result = _case(tasks, "finish")
+    _assert_raw_unknown(fake, tool, sent, lambda b: json.dumps(
+        {"jsonrpc": "2.0", "id": b["id"], "result": _contradiction(case, result)}))
+
+
+@pytest.mark.parametrize("structured,text", [
+    ({"status": "ok"}, {"status": "ERROR"}), ({"ok": True}, {"ok": False}),
+    ({"exit_code": 0}, {"exit_code": 1}), ({"ok": True}, {"ok": True, "error": "boom"}),
+    ({"timed_out": False}, {"timed_out": True})], ids=["status", "ok", "exit_code", "error", "timed_out"])
+def test_c_non_aeve_outcome_contradiction_is_not_ok(fake, owner_store, structured, text):
+    fake.call_result = lambda t, a: {"content": [{"type": "text", "text": json.dumps(text)}],
+                                     "structuredContent": structured, "isError": False}
+    assert mod_prod.health()["status"] == "UPSTREAM_OUTCOME_UNKNOWN"
+
+
+def _dup(text: str, member: str, first: str) -> str:
+    """Repeat the key of ``member`` (an exact '"key": value' fragment) with another value ahead of it."""
+    assert member in text, (member, text[:300])
+    return text.replace(member, first + ", " + member, 1)
+
+
+@pytest.mark.parametrize("where", ["response id", "response result", "isError", "structured status", "text status",
+                                   "inner task_id", "inner status"])
+def test_c_repeated_json_keys_are_not_ok(tasks, fake, where):
+    tool, sent, result = _case(tasks, "finish")
+    inner = result["content"][0]["text"]
+
+    def build(body):
+        if where.startswith("inner"):
+            name = where.split()[1]
+            member = f'"{name}":{json.dumps(_payload(result)[name])}'
+            doubled = copy.deepcopy(result)
+            doubled["content"][0]["text"] = _dup(inner, member, f'"{name}":"ERROR"')
+            return json.dumps(_envelope(body, doubled))
+        env = _envelope(body, result, structured=where != "text status")
+        if where == "text status":
+            env["result"]["content"][0]["text"] = _dup(env["result"]["content"][0]["text"], '"status": "COMPLETE"',
+                                                       '"status": "ERROR"')
+        text = json.dumps(env)
+        if where == "response id":
+            return _dup(text, '"id": 2', '"id": 7')
+        if where == "response result":
+            return _dup(text, '"result": {', '"result": null')
+        if where == "isError":
+            return _dup(text, '"isError": false', '"isError": true')
+        if where == "structured status":
+            head, tail = text.split('"structuredContent": ')
+            return head + '"structuredContent": ' + _dup(tail, '"status": "COMPLETE"', '"status": "ERROR"')
+        return text
+
+    got, audited = _raw(fake, tool, sent, build)
+    assert got["status"] in NOT_SUCCESS and audited == got["status"], got
+
+
+def test_c_repeated_key_in_a_listed_payload_is_not_ok(real, wire):
+    res = copy.deepcopy(real["aeve.profile.get"])
+    res["content"][0]["text"] = '{"execution_authority":"GRANTED",' + res["content"][0]["text"][1:]
+    assert json.loads(res["content"][0]["text"]) == _payload(real["aeve.profile.get"])  # a lenient parser sees no change
+    _assert_rejected(wire, "aeve.profile.get", ARGUMENTS["aeve.profile.get"], res)
+
+
+def _event(obj: Any) -> str:
+    return "event: message\ndata: " + (obj if isinstance(obj, str) else json.dumps(obj)) + "\n\n"
+
+
+NOTE = {"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "info", "data": "working"}}
+BAD_STREAMS = {
+    "no event": lambda b, r: ": keep-alive\n\n",
+    "only a notification": lambda b, r: _event(NOTE),
+    "two identical responses": lambda b, r: _event(_envelope(b, r)) * 2,
+    "success then error": lambda b, r: _event(_envelope(b, r)) + _event(
+        {"jsonrpc": "2.0", "id": b["id"], "error": {"code": 1, "message": "boom"}}),
+    "success then another id": lambda b, r: _event(_envelope(b, r)) + _event({**_envelope(b, r), "id": 9}),
+    "another id only": lambda b, r: _event({**_envelope(b, r), "id": 9}),
+    "success then broken data": lambda b, r: _event(_envelope(b, r)) + _event("{broken"),
+    "repeated key in data": lambda b, r: _event(_dup(json.dumps(_envelope(b, r)), '"id": 2', '"id": 7')),
+}
+
+
+@pytest.mark.parametrize("case", list(BAD_STREAMS))
+def test_c_sse_without_exactly_one_response_event_is_not_ok(tasks, fake, case):
+    tool, sent, result = _case(tasks, "finish")
+    _assert_raw_unknown(fake, tool, sent, lambda b: BAD_STREAMS[case](b, result), "text/event-stream")
+
+
+@pytest.mark.parametrize("prefix", ["", _event(NOTE)], ids=["alone", "after a notification"])
+def test_c_sse_with_exactly_one_response_event_succeeds(tasks, fake, prefix):
+    tool, sent, result = _case(tasks, "finish")
+    got, audited = _raw(fake, tool, sent, lambda b: prefix + _event(_envelope(b, result)), "text/event-stream")
+    assert got == result and audited == "OK"

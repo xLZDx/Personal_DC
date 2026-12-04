@@ -540,3 +540,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the request-binding change reused the name `sent`, which the cancel callback reads to decide whether a stop is verified. 630 tests passed with it; the code-reviewer found it.
 - **Root cause**: a long function with nested callbacks, and no test of cancel after a completed exchange. Layer that missed it: author and tests; caught by review.
 - Rule next time: before adding a local to a function with closures, search the function for that name.
+
+## 2026-12-04 -- Success checks were added tool by tool as findings arrived
+- **Kind**: FAILURE
+- **Facts**: three review rounds were needed on S7: field types, then request binding for listed tools, then request binding for task tools, authority fields and the transport layer.
+- **Root cause**: no table of every tool, every response representation and the request field each success must answer was written before coding. Layer that missed it: author and design; caught by GPT-PM.
+- Rule next time: before tightening what counts as success, write a table of all tools and all response paths with the identity each must prove.
