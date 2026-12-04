@@ -558,3 +558,21 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: GPT-PM found a relocated agent folder writable, an agent folder junction bypass, readable Windows credential stores and a stale download digest. The first two repeat patterns already fixed once for reads and for PowerShell profiles.
 - **Root cause**: each earlier finding was fixed for the reported instance, not for the whole class; later local reviews saw only deltas. Layer that missed it: author, tests, local reviewers; caught by GPT-PM.
 - Rule next time: when a path rule finding is fixed, apply it to every sibling rule in the same change (read and write lists, requested and resolved path, relocation environment variables), and give one reviewer the whole mechanism, not the delta.
+
+## 2026-12-04 -- A protected file name did not cover its backup copies
+- **Kind**: FAILURE
+- **Facts**: `.claude.json` was refused but `.claude.json.backup`, which exists on this machine and holds client settings, was readable after the root expansion. Found by security-reviewer reading the whole mechanism.
+- **Root cause**: protection matched exact names. Layer that missed it: author, tests, delta reviews, the first external review; caught by the whole-mechanism security review.
+- Rule next time: protect a secret-bearing file name by prefix, and list the real files in the user's home folder that hold the same data before calling the list complete.
+
+## 2026-12-04 -- A sibling tool was left without the write check added to the others
+- **Kind**: SHORTCOMING
+- **Facts**: the requested-spelling check was added to the project write helper, but `git_stage_paths` and `git_push` still used the read-only project path. Found by the functional-test-reviewer before commit.
+- **Root cause**: the fix followed the helper's callers instead of listing every tool that changes a repository. Layer that missed it: author; caught by tests.
+- Rule next time: when a check is added to a helper, list every tool that mutates the same resource and confirm each one calls it.
+
+## 2026-12-04 -- The whole S9 file set passes after fixing the whole class instead of the reported instances
+- **Kind**: SUCCESS
+- **Facts**: 1416 passed, 11 skipped, 0 failed on the named files after the whole-mechanism review fixes and the two tester defects.
+- **Why it worked**: one reviewer was given the whole mechanism, and the tester wrote cases for sibling tools.
+- Rule next time: after external findings, give one reviewer the whole mechanism before sending the fix back.

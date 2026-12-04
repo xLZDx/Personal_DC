@@ -33,7 +33,7 @@ from .audit import recent, record
 from .config import policy_config
 from .executor import check_remote_path, run, run_scp, run_ssh
 from .policy import Policy, PolicyError, check_file_destination, check_file_modification, refuse_sensitive_read
-from .projects import describe_projects, project_path
+from .projects import describe_projects, project_path, project_spelling
 from dc_v2.winops import procs
 from dc_v2.winops.common import dpapi_protect, dpapi_unprotect, file_lock, secret_path, state_dir
 
@@ -761,7 +761,7 @@ def create_directory(path: str) -> dict[str, Any]:
 
 def _writable_project(project: str) -> Path:
     """Project folder for a tool that changes it: it must pass the write checks, not only the read checks."""
-    return Policy().resolve_path(project_path(project), write=True)
+    return Policy().resolve_path(project_spelling(project), write=True)
 
 
 @_tool(LOCAL_ADDITIVE)
@@ -777,11 +777,12 @@ def git_stage_paths(project: str, paths: list[str]) -> dict[str, Any]:
     """Stage selected files inside a configured git project."""
     if not paths or len(paths) > 200:
         raise ValueError("Provide between 1 and 200 paths.")
-    cwd = project_path(project)
+    cwd = _writable_project(project)
+    base = Path(project_spelling(project)).expanduser()
     policy = Policy()
     relative_paths: list[str] = []
     for raw in paths:
-        candidate = Path(raw) if Path(raw).is_absolute() else cwd / raw
+        candidate = Path(raw) if Path(raw).is_absolute() else base / raw
         safe = policy.resolve_path(candidate, write=True)
         try:
             relative = safe.relative_to(cwd)
@@ -802,7 +803,7 @@ def git_commit(project: str, message: str) -> dict[str, Any]:
 @_tool(OPEN_WORLD_WRITE)
 def git_push(project: str, remote: str = "origin", branch: str = "HEAD") -> dict[str, Any]:
     """Perform a normal git push. This tool does not expose force options."""
-    cwd = project_path(project)
+    cwd = _writable_project(project)
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,60}", remote) or (branch != "HEAD" and not re.fullmatch(r"[A-Za-z0-9._/-]{1,120}", branch)):
         raise ValueError("Invalid remote or branch.")
     if branch.startswith("-") or branch.startswith("/") or ".." in branch:

@@ -717,7 +717,8 @@ def fake_user(tmp_path, monkeypatch, shipped_policy):
     for folder in (user, local, roaming, programdata):
         folder.mkdir()
     for name in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "CLOUDSDK_CONFIG", "DOCKER_CONFIG", "GH_CONFIG_DIR",
-                 "GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME", "PDC_EXT_STATE_DIR"):
+                 "GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME", "PDC_EXT_STATE_DIR", "AZURE_CONFIG_DIR",
+                 "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "GNUPGHOME", "KUBECONFIG"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("USERPROFILE", str(user))
     monkeypatch.setenv("LOCALAPPDATA", str(local))
@@ -2156,19 +2157,41 @@ def test_every_one_of_many_quick_in_place_swaps_is_noticed(work):
     assert stale == []
 
 
-def test_a_rewrite_during_one_chunk_call_never_pairs_new_bytes_with_the_old_digest(work, monkeypatch):
+@pytest.mark.parametrize("attack", ["open-for-write", "os.replace"])
+@pytest.mark.parametrize("reader", ["file_info", "chunk"])
+def test_a_normal_writer_cannot_interleave_while_the_server_reads(work, monkeypatch, reader, attack):
     target = _original(work)
-    _prime(target, "file_info")
+    other = work / "other.bin"
+    other.write_bytes(NEW_BYTES)
     real = bt._file_sha256
+    outcomes = []
 
-    def hash_then_rewrite(path, handle):
-        digest = real(path, handle)
-        _swap_keeping_size_and_mtime(target, "in-place")     # lands between the digest and the byte read
+    def hash_then_attack(*args, **kwargs):
+        digest = real(*args, **kwargs)
+        try:                                            # lands between the digest and the byte read
+            if attack == "os.replace":
+                os.replace(other, target)
+            else:
+                with target.open("r+b") as stream:
+                    stream.write(NEW_BYTES)
+        except PermissionError:
+            outcomes.append("refused")
+        else:
+            outcomes.append("interleaved")
         return digest
 
-    monkeypatch.setattr(bt, "_file_sha256", hash_then_rewrite)
-    with pytest.raises(PolicyError, match="FILE_CHANGED_DURING_TRANSFER"):
-        bt.binary_download_chunk(str(target), 0, 65536, expected_sha256=OLD_SHA)
+    monkeypatch.setattr(bt, "_file_sha256", hash_then_attack)
+    if reader == "file_info":
+        assert bt.file_info(str(target))["sha256"] == OLD_SHA
+    else:
+        out = bt.binary_download_chunk(str(target), 65536, 65536, expected_sha256=OLD_SHA)
+        assert out["sha256"] == OLD_SHA
+        assert base64.b64decode(out["data_base64"]) == OLD_BYTES[65536:131072]
+    assert outcomes == ["refused"]
+    assert target.read_bytes() == OLD_BYTES
+    with target.open("r+b") as stream:                  # the read handle is released afterwards
+        stream.write(NEW_BYTES)
+    assert target.read_bytes() == NEW_BYTES
 
 
 def test_an_unchanged_file_downloads_completely_across_several_chunks(work):
@@ -2226,3 +2249,473 @@ def test_retried_finish_refuses_a_published_file_swapped_behind_the_same_size_an
     with pytest.raises(PolicyError, match="PUBLISHED_TARGET_CHANGED"):
         bt.binary_upload_finish(uid)
     assert target.read_bytes() == forged
+
+
+# =========================================================================== S9 review round 5
+
+ROUND5_READ = ("SENSITIVE_(LOCATION|FILE)_READ_REFUSED|PROTECTED_LOCATION|Protected (file|path)|PROTECTED_PATH"
+               "|REPARSE_POINT_IN_PATH")         # the v2 layer refuses a junction before it looks at the target
+
+# --------------------------------------------------------------------------- 1: copies of client settings files
+
+CLIENT_COPIES = [".claude.json.backup", ".claude.json.tmp.123", ".credentials.json.bak", ".CLAUDE.JSON.BACKUP",
+                 ".Claude.Json.Tmp.123", ".CREDENTIALS.JSON.BAK", ".claude.json.old.json",
+                 ".credentials.json.copy.txt"]
+
+
+@pytest.mark.parametrize("policy", ["shipped", "minimal"])
+@pytest.mark.parametrize("name", CLIENT_COPIES)
+def test_copies_of_client_settings_files_refuse_read_write_and_transfer(
+        fake_user, tmp_path, set_policy, work, monkeypatch, name, policy):
+    if policy == "minimal":                             # no name list in the policy: the built-in rule alone
+        set_policy(tmp_path)
+    started = _recorded_scp(monkeypatch)
+    folder = _protected_folder(work / "plain")
+    target, absent = folder / name, folder / "sub" / name
+    target.write_text("secret-material", encoding="utf-8")
+    attempts = {
+        "v1 read": lambda: server.read_text_file(str(target)),
+        "v1 overwrite": lambda: server.write_text_file(str(target), "forged", overwrite=True),
+        "v1 replace": lambda: server.replace_text(str(target), "secret", "forged"),
+        "v1 create": lambda: server.write_text_file(str(absent), "forged"),
+        "v1 ssh upload": lambda: server.ssh_upload("any", str(target), "/srv/x"),
+        "v1 download over": lambda: server.ssh_download("any", "r/x.txt", str(target), overwrite=True),
+        "v1 download new": lambda: server.ssh_download("any", "r/x.txt", str(absent)),
+        "v1 download dir": lambda: server.ssh_download("any", "r/" + name, str(folder), overwrite=True),
+        "v2 file_info": lambda: bt.file_info(str(target)),
+        "v2 download": lambda: bt.binary_download_chunk(str(target)),
+        "v2 upload": lambda: bt.binary_upload_begin(str(absent), 3, ABC_SHA),
+    }
+    accepted = []
+    for label, attempt in attempts.items():
+        try:
+            attempt()
+        except PolicyError as exc:
+            assert re.search(ROUND5_READ, str(exc)), f"{label}: unexpected refusal {exc}"
+        else:
+            accepted.append(label)
+    assert accepted == []
+    assert started == []
+    assert target.read_text(encoding="utf-8") == "secret-material"
+    assert sorted(p.name for p in folder.iterdir()) == sorted(["keep.txt", name])
+
+
+@pytest.mark.parametrize("name", [".claude.json.backup", ".CREDENTIALS.JSON.BAK", ".claude.json.old.json",
+                                  ".credentials.json.copy.txt", ".claude.json"])
+def test_upload_under_the_extra_download_root_refuses_client_settings_copies(tmp_path, work, monkeypatch, name):
+    extra = tmp_path / "downloads"                      # outside the only allowed root (<tmp>/work)
+    extra.mkdir()
+    monkeypatch.setattr(bt, "_EXTRA_ROOTS", [str(extra)])
+    with pytest.raises(PolicyError, match="PROTECTED_PATH"):
+        bt.binary_upload_begin(str(extra / name), 3, ABC_SHA)
+    assert list(extra.iterdir()) == []
+    bt.binary_upload_begin(str(extra / "claude.json"), 3, ABC_SHA)      # control: the extra root itself works
+    bt.binary_upload_begin(str(extra / "notes.claude.json"), 3, ABC_SHA)
+
+
+@pytest.mark.parametrize("root", ["allowed", "extra"])
+@pytest.mark.parametrize("name", ["claude.json", "notes.claude.json", "Claude.JSON", "credentials.json.notes.txt",
+                                  "my.credentials.json.txt"])
+def test_similar_file_names_stay_usable(fake_user, tmp_path, work, monkeypatch, name, root):
+    if root == "extra":
+        extra = tmp_path / "downloads"
+        extra.mkdir()
+        monkeypatch.setattr(bt, "_EXTRA_ROOTS", [str(extra)])
+        uid = bt.binary_upload_begin(str(extra / name), 3, ABC_SHA)["upload_id"]
+        bt.binary_upload_chunk(uid, 0, base64.b64encode(b"abc").decode())
+        bt.binary_upload_finish(uid)
+        assert (extra / name).read_bytes() == b"abc"
+        return
+    target = work / name
+    server.write_text_file(str(target), "one")
+    server.write_text_file(str(target), "two", overwrite=True)
+    server.replace_text(str(target), "two", "three")
+    assert server.read_text_file(str(target))["content"] == "three"
+    digest = hashlib.sha256(b"three").hexdigest()
+    assert bt.file_info(str(target))["sha256"] == digest
+    assert base64.b64decode(bt.binary_download_chunk(str(target), expected_sha256=digest)["data_base64"]) == b"three"
+    if name.endswith((".json", ".JSON", ".txt")):
+        uid = bt.binary_upload_begin(str(work / "up" / name), 3, ABC_SHA)["upload_id"]
+        bt.binary_upload_chunk(uid, 0, base64.b64encode(b"abc").decode())
+        bt.binary_upload_finish(uid)
+        assert (work / "up" / name).read_bytes() == b"abc"
+
+
+# --------------------------------------------------------------------------- 2: cloud and GnuPG locations
+
+HOME_STORES = [("user", ".aws"), ("user", ".azure"), ("user", ".gnupg"), ("roaming", "gnupg"),
+               ("user", ".AWS"), ("roaming", "GnuPG")]
+
+
+def _assert_folder_reads_refused(seen: str) -> None:
+    target = seen + "\\keep.txt"
+    for attempt in (lambda: server.read_text_file(target), lambda: bt.file_info(target),
+                    lambda: bt.binary_download_chunk(target), lambda: server.list_directory(seen),
+                    lambda: server.ssh_upload("any", target, "/srv/x")):
+        with pytest.raises(PolicyError, match=ROUND5_READ):
+            attempt()
+
+
+def _assert_folder_writes_refused(seen: str, started: list) -> None:
+    keep, new = seen + "\\keep.txt", seen + "\\new.txt"
+    attempts = {
+        "v1 overwrite": lambda: server.write_text_file(keep, "forged", overwrite=True),
+        "v1 create": lambda: server.write_text_file(new, "forged"),
+        "v1 replace": lambda: server.replace_text(keep, "original", "forged"),
+        "v1 mkdir": lambda: server.create_directory(seen + "\\newdir"),
+        "v1 download new": lambda: server.ssh_download("any", "r/new.txt", new),
+        "v1 download over": lambda: server.ssh_download("any", "r/keep.txt", keep, overwrite=True),
+        "v1 download dir": lambda: server.ssh_download("any", "r/other.txt", seen, overwrite=True),
+        "v2 safe_path": lambda: safe_path(new, write=True),
+        "v2 upload": lambda: bt.binary_upload_begin(new, 3, ABC_SHA),
+    }
+    accepted = []
+    for label, attempt in attempts.items():
+        try:
+            attempt()
+        except PolicyError as exc:
+            assert re.search(WRITE_REFUSALS + "|Protected path component|PROTECTED_PATH|REPARSE_POINT_IN_PATH",
+                             str(exc)), f"{label}: {exc}"
+        else:
+            accepted.append(label)
+    assert accepted == []
+    assert started == []
+
+
+@pytest.mark.parametrize("policy", ["shipped", "minimal"])
+@pytest.mark.parametrize("alias", ["direct", "upper", "junction"])
+@pytest.mark.parametrize("base,relative", HOME_STORES, ids=_ids(HOME_STORES))
+def test_home_cloud_and_gnupg_folders_refuse_read_and_write(
+        fake_user, tmp_path, set_policy, work, make_junction, monkeypatch, base, relative, alias, policy):
+    if policy == "minimal":
+        set_policy(tmp_path)
+    started = _recorded_scp(monkeypatch)
+    real = _protected_folder(getattr(fake_user, base) / relative)
+    seen = _alias_of(alias, real, work, make_junction)
+    _assert_folder_reads_refused(seen)
+    _assert_folder_writes_refused(seen, started)
+    _assert_untouched(real)
+
+
+@pytest.mark.parametrize("alias", ["direct", "upper", "junction"])
+@pytest.mark.parametrize("variable", ["AZURE_CONFIG_DIR", "GNUPGHOME"])
+def test_relocated_cloud_and_gnupg_folders_refuse_read_and_write(
+        fake_user, work, make_junction, monkeypatch, variable, alias):
+    started = _recorded_scp(monkeypatch)
+    real = _protected_folder(work / "relocated")
+    assert server.read_text_file(str(real / "keep.txt"))["content"] == "original"   # ordinary until named
+    monkeypatch.setenv(variable, str(real))
+    seen = _alias_of(alias, real, work, make_junction)
+    _assert_folder_reads_refused(seen)
+    _assert_folder_writes_refused(seen, started)
+    _assert_untouched(real)
+    server.write_text_file(str(work / "relocated-notes.txt"), "ok")
+    assert server.read_text_file(str(work / "relocated-notes.txt"))["content"] == "ok"
+
+
+RELOCATED_FILES = ["AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "KUBECONFIG", "KUBECONFIG-first-of-list",
+                   "KUBECONFIG-last-of-list"]
+
+
+@pytest.mark.parametrize("exists", [True, False], ids=["existing", "not-yet-created"])
+@pytest.mark.parametrize("alias", ["direct", "upper", "junction"])
+@pytest.mark.parametrize("case", RELOCATED_FILES)
+def test_relocated_credential_files_refuse_read_and_write(
+        fake_user, work, make_junction, monkeypatch, case, alias, exists):
+    started = _recorded_scp(monkeypatch)
+    folder = _protected_folder(work / "relocated")
+    real = folder / "named.txt"
+    if exists:
+        real.write_text("secret-material", encoding="utf-8")
+    other = str(work / "elsewhere" / "other.yaml")
+    value = {"KUBECONFIG-first-of-list": f"{real};{other}",
+             "KUBECONFIG-last-of-list": f"{other};;{real};"}.get(case, str(real))
+    monkeypatch.setenv(case.split("-")[0], value)
+    seen = _alias_of(alias, folder, work, make_junction) + "\\named.txt"
+    if alias == "upper":
+        seen = str(real).upper()
+    writes = [
+        lambda: server.write_text_file(seen, "forged", overwrite=True),
+        lambda: server.ssh_download("any", "r/x.txt", seen, overwrite=True),
+        lambda: safe_path(seen, write=True),
+        lambda: bt.binary_upload_begin(seen, 3, ABC_SHA),
+    ]
+    reads = []
+    if exists:
+        writes.append(lambda: server.replace_text(seen, "secret", "forged"))
+        reads = [lambda: server.read_text_file(seen), lambda: bt.file_info(seen),
+                 lambda: bt.binary_download_chunk(seen), lambda: server.ssh_upload("any", seen, "/srv/x")]
+    for attempt in reads:
+        with pytest.raises(PolicyError, match=ROUND5_READ):
+            attempt()
+    for attempt in writes:
+        with pytest.raises(PolicyError, match=WRITE_REFUSALS + "|REPARSE_POINT_IN_PATH"):
+            attempt()
+    assert started == []
+    assert real.exists() is exists
+    if exists:
+        assert real.read_text(encoding="utf-8") == "secret-material"
+    # Only the named file is protected: its neighbour and an unrelated file in the working directory are not.
+    assert server.read_text_file(str(folder / "keep.txt"))["content"] == "original"
+    server.replace_text(str(folder / "keep.txt"), "original", "changed")
+    monkeypatch.chdir(work)
+    server.write_text_file(str(work / "unrelated.txt"), "ok")
+    assert server.read_text_file(str(work / "unrelated.txt"))["content"] == "ok"
+
+
+# --------------------------------------------------------------------------- 3: digest while a writer is open
+
+def _change_time_of(path: Path) -> int:
+    """FILE_BASIC_INFO.ChangeTime, queried independently of the code under test."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    info = (ctypes.c_longlong * 5)()
+    query = ctypes.WinDLL("kernel32", use_last_error=True).GetFileInformationByHandleEx
+    query.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    with path.open("rb") as handle:
+        assert query(msvcrt.get_osfhandle(handle.fileno()), 0, ctypes.byref(info), ctypes.sizeof(info))
+    return info[3]
+
+
+def _stop_timestamp_updates(stream) -> None:
+    """-1 in LastWriteTime / ChangeTime: writes through this handle no longer move them."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    class _BasicInfo(ctypes.Structure):
+        _fields_ = [("created", ctypes.c_longlong), ("accessed", ctypes.c_longlong),
+                    ("written", ctypes.c_longlong), ("changed", ctypes.c_longlong),
+                    ("attributes", wintypes.DWORD)]
+
+    setter = ctypes.WinDLL("kernel32", use_last_error=True).SetFileInformationByHandle
+    setter.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    info = _BasicInfo(0, -1, -1, -1, 0)
+    assert setter(msvcrt.get_osfhandle(stream.fileno()), 0, ctypes.byref(info), ctypes.sizeof(info)), \
+        ctypes.WinError(ctypes.get_last_error())
+
+
+def _check_current(target: Path, data: bytes) -> None:
+    digest = hashlib.sha256(data).hexdigest()
+    assert bt.file_info(str(target))["sha256"] == digest
+    out = bt.binary_download_chunk(str(target), 65536, 65536, expected_sha256=digest)
+    assert out["sha256"] == digest
+    assert base64.b64decode(out["data_base64"]) == data[65536:131072]
+
+
+@pytest.mark.parametrize("primed", ["before-writer", "with-writer"])
+@pytest.mark.parametrize("times", ["restored-with-utime", "frozen-on-the-writer-handle"])
+def test_digest_is_current_after_a_rewrite_through_a_still_open_writer(work, times, primed):
+    target = _original(work)
+    if primed == "before-writer":
+        _check_current(target, OLD_BYTES)
+    with open(target, "r+b", buffering=0) as writer:
+        if times == "frozen-on-the-writer-handle":
+            _stop_timestamp_updates(writer)
+        if primed == "with-writer":
+            _check_current(target, OLD_BYTES)
+        previous = OLD_BYTES
+        for fill in (b"B", b"C", b"D"):
+            before = (target.stat().st_size, target.stat().st_mtime_ns, _change_time_of(target))
+            data = fill * len(OLD_BYTES)
+            writer.seek(0)
+            assert writer.write(data) == len(data)
+            if times == "restored-with-utime":
+                os.utime(target, ns=(FIXED_MTIME_NS, FIXED_MTIME_NS))
+                assert (target.stat().st_size, target.stat().st_mtime_ns) == before[:2]
+            else:                                       # nothing the identity can see has moved
+                assert (target.stat().st_size, target.stat().st_mtime_ns, _change_time_of(target)) == before
+            with pytest.raises(PolicyError, match="FILE_CHANGED_DURING_TRANSFER"):
+                bt.binary_download_chunk(str(target), 0, 65536,
+                                         expected_sha256=hashlib.sha256(previous).hexdigest())
+            _check_current(target, data)
+            previous = data
+    if times == "restored-with-utime":
+        _check_current(target, previous)                # and after the writer has gone
+
+
+def test_a_digest_cached_before_a_timestamp_freezing_writer_is_not_served_after_it_closes(work):
+    """Deliberate case, beyond the plain criterion: the writer was seen by the server while it was open."""
+    target = _original(work)
+    _check_current(target, OLD_BYTES)
+    with open(target, "r+b", buffering=0) as writer:
+        _stop_timestamp_updates(writer)
+        writer.write(NEW_BYTES)
+        _check_current(target, NEW_BYTES)
+    _check_current(target, NEW_BYTES)
+
+
+def test_an_idle_open_writer_does_not_stop_a_complete_download(work):
+    target = _original(work)
+    with open(target, "r+b", buffering=0):
+        assert bt.file_info(str(target))["sha256"] == OLD_SHA
+        received, offset = b"", 0
+        for _ in range(4):                              # ceil(200000 / 65536)
+            out = bt.binary_download_chunk(str(target), offset, 65536, expected_sha256=OLD_SHA)
+            received += base64.b64decode(out["data_base64"])
+            offset = out["next_offset"]
+        assert out["eof"] is True
+    assert received == OLD_BYTES
+
+
+def test_two_server_reads_of_one_file_do_not_exclude_each_other(work):
+    target = _original(work)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        digests = list(pool.map(lambda _: bt.file_info(str(target))["sha256"], range(64)))
+    assert digests == [OLD_SHA] * 64
+
+
+# --------------------------------------------------------------------------- 4: project tools and .claude junctions
+
+@pytest.fixture()
+def agent_project(fake_user, shipped_policy, tmp_path, set_policy, work, make_junction, monkeypatch):
+    set_policy(work)
+    real = work / "ordinary-repo"
+    (real / "sub").mkdir(parents=True)
+    (real / "keep.txt").write_text("original", encoding="utf-8")
+    (real / "sub" / "keep.txt").write_text("original", encoding="utf-8")
+    subprocess.run(["git", "init", "-q", str(real)], check=True, capture_output=True)
+    holder = work / "holder"
+    holder.mkdir()
+    link = make_junction(holder / ".claude", real)
+    plain_link = make_junction(work / "plain-link", real)
+    (shipped_policy / "config" / "projects.json").write_text(json.dumps({"projects": {
+        "AgentRepo": str(link), "AgentSub": str(link / "sub"), "Ordinary": str(real),
+        "PlainLink": str(plain_link)}}), encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(server, "run", lambda *args, **kwargs: calls.append(args) or {"exit_code": 0})
+    return types.SimpleNamespace(real=real, holder=holder, link=link, plain_link=plain_link, calls=calls)
+
+
+def _project_writes(project: str) -> dict:
+    return {
+        "git_create_branch": lambda: server.git_create_branch(project, "feature-x"),
+        "git_commit": lambda: server.git_commit(project, "message"),
+        "git_stage_paths": lambda: server.git_stage_paths(project, ["keep.txt"]),
+        "run_project_tests npm": lambda: server.run_project_tests(project, "npm_test"),
+        "run_project_tests pytest": lambda: server.run_project_tests(project, "pytest"),
+    }
+
+
+AGENT_SPELLINGS = ["path", "path-upper", "path-sub", "relative", "name", "name-upper", "name-sub"]
+
+
+def _agent_spelling(kind, agent_project, monkeypatch) -> str:
+    if kind == "relative":
+        monkeypatch.chdir(agent_project.holder)
+        return ".claude"
+    return {"path": str(agent_project.link), "path-upper": str(agent_project.link).upper(),
+            "path-sub": str(agent_project.link / "sub"), "name": "AgentRepo", "name-upper": "AGENTREPO",
+            "name-sub": "agentsub"}[kind]
+
+
+@pytest.mark.parametrize("tool", list(_project_writes("x")))
+@pytest.mark.parametrize("kind", AGENT_SPELLINGS)
+def test_project_write_tools_refuse_a_claude_junction_to_a_repository(agent_project, monkeypatch, kind, tool):
+    project = _agent_spelling(kind, agent_project, monkeypatch)
+    with pytest.raises(PolicyError, match="AGENT_OR_STARTUP_LOCATION_PROTECTED"):
+        _project_writes(project)[tool]()
+    assert agent_project.calls == []
+
+
+@pytest.mark.parametrize("target", ["through-the-target-folder", "through-an-ordinary-junction"])
+@pytest.mark.parametrize("kind", ["path", "name"])
+def test_stage_refuses_a_claude_junction_project_even_with_an_absolute_file_path_elsewhere(
+        agent_project, monkeypatch, kind, target):
+    project = _agent_spelling(kind, agent_project, monkeypatch)
+    base = agent_project.real if target == "through-the-target-folder" else agent_project.plain_link
+    with pytest.raises(PolicyError, match="AGENT_OR_STARTUP_LOCATION_PROTECTED"):
+        server.git_stage_paths(project, [str(base / "keep.txt")])
+    assert agent_project.calls == []
+
+
+@pytest.mark.parametrize("kind", ["path", "name", "name-lower", "junction-path", "junction-name"])
+def test_project_write_tools_keep_working_for_an_ordinary_project(agent_project, kind):
+    project = {"path": str(agent_project.real), "name": "Ordinary", "name-lower": "ordinary",
+               "junction-path": str(agent_project.plain_link), "junction-name": "PlainLink"}[kind]
+    server.git_create_branch(project, "feature-x")
+    server.git_commit(project, "message")
+    server.git_stage_paths(project, ["keep.txt", str(agent_project.real / "sub" / "keep.txt")])
+    server.run_project_tests(project, "npm_test")
+    assert [(c[0], list(c[1]), Path(c[2])) for c in agent_project.calls] == [
+        ("git", ["switch", "-c", "feature-x"], agent_project.real),
+        ("git", ["commit", "-m", "message"], agent_project.real),
+        ("git", ["add", "--", "keep.txt", "sub\\keep.txt"], agent_project.real),
+        ("npm.cmd", ["test"], agent_project.real),
+    ]
+
+
+# =========================================================================== S9 review round 6
+
+@pytest.mark.parametrize("kind", AGENT_SPELLINGS)
+def test_git_push_refuses_a_claude_junction_to_a_repository(agent_project, monkeypatch, kind):
+    calls = []
+    monkeypatch.setattr(server, "run", lambda *args, **kwargs: calls.append(args)
+                        or {"exit_code": 0, "stdout": "origin\n"})
+    project = _agent_spelling(kind, agent_project, monkeypatch)
+    with pytest.raises(PolicyError, match="AGENT_OR_STARTUP_LOCATION_PROTECTED"):
+        server.git_push(project, "origin", "HEAD")
+    assert calls == []                                  # not even the remote listing is started
+
+
+@pytest.mark.parametrize("kind", ["path", "name", "junction-path", "junction-name"])
+def test_git_push_keeps_working_for_an_ordinary_project(agent_project, monkeypatch, kind):
+    calls = []
+    monkeypatch.setattr(server, "run", lambda *args, **kwargs: calls.append(args)
+                        or {"exit_code": 0, "stdout": "origin\n"})
+    project = {"path": str(agent_project.real), "name": "Ordinary",
+               "junction-path": str(agent_project.plain_link), "junction-name": "PlainLink"}[kind]
+    assert server.git_push(project, "origin", "HEAD")["exit_code"] == 0
+    assert [(c[0], list(c[1]), Path(c[2])) for c in calls] == [
+        ("git", ["remote"], agent_project.real), ("git", ["push", "origin", "HEAD"], agent_project.real)]
+
+
+def _rewrite_with_frozen_times(target: Path, offset: int, data: bytes) -> None:
+    """Open, freeze the timestamps, rewrite in place and close: size, mtime and change time all stay."""
+    before = (target.stat().st_size, target.stat().st_mtime_ns, _change_time_of(target))
+    with open(target, "r+b", buffering=0) as writer:
+        _stop_timestamp_updates(writer)
+        writer.seek(offset)
+        assert writer.write(data) == len(data)
+    assert (target.stat().st_size, target.stat().st_mtime_ns, _change_time_of(target)) == before
+
+
+@pytest.mark.parametrize("expected", [True, False], ids=["with-expected-digest", "without-expected-digest"])
+@pytest.mark.parametrize("final", [(196608, 65536), (196608, 3392), (200000, 65536)],
+                         ids=["short-last-chunk", "exactly-to-the-end", "empty-chunk-at-the-end"])
+@pytest.mark.parametrize("region", ["already-delivered", "not-yet-delivered"])
+def test_final_chunk_fails_after_a_timestamp_freezing_rewrite_between_chunks(work, region, final, expected):
+    target = _original(work)
+    sha = OLD_SHA if expected else ""
+    assert bt.binary_download_chunk(str(target), 0, 65536)["sha256"] == OLD_SHA
+    _rewrite_with_frozen_times(target, 0 if region == "already-delivered" else 199_000, b"Z" * 1000)
+    with pytest.raises(PolicyError, match="FILE_CHANGED_DURING_TRANSFER"):
+        bt.binary_download_chunk(str(target), final[0], final[1], expected_sha256=sha)
+
+
+@pytest.mark.parametrize("writer_state", ["closed", "still-open"])
+def test_a_sequential_download_cannot_complete_across_a_timestamp_freezing_rewrite(work, writer_state):
+    target = _original(work)
+    first = bt.binary_download_chunk(str(target), 0, 65536)
+    offset, completed = first["next_offset"], False
+    with open(target, "r+b", buffering=0) as writer:
+        _stop_timestamp_updates(writer)
+        writer.seek(100_000)
+        writer.write(b"Z" * 1000)
+        if writer_state == "closed":
+            writer.close()
+        with pytest.raises(PolicyError, match="FILE_CHANGED_DURING_TRANSFER"):
+            while not completed:
+                out = bt.binary_download_chunk(str(target), offset, 65536, expected_sha256=first["sha256"])
+                offset, completed = out["next_offset"], out["eof"]
+    assert completed is False                           # the client never receives an end-of-file answer
+
+
+def test_one_large_chunk_to_the_end_after_a_timestamp_freezing_rewrite_fails(work):
+    target = _original(work)
+    assert bt.binary_download_chunk(str(target), 0, 65536)["sha256"] == OLD_SHA     # now cached
+    _rewrite_with_frozen_times(target, 0, NEW_BYTES)
+    with pytest.raises(PolicyError, match="FILE_CHANGED_DURING_TRANSFER"):
+        bt.binary_download_chunk(str(target), 8192, 192 * 1024, expected_sha256=OLD_SHA)    # 8192 + 196608 > size

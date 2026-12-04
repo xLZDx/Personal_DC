@@ -584,3 +584,18 @@ Durable decisions and evidence only. Newest entries at the bottom. Full per-comm
 ## 2026-12-04 -- S9: GPT-PM requested changes on fbe5c98 (4 MAJOR), all accepted and fixed
 * **Evidence:** GPT-PM request 7d1c4a52-9b0e-4f3a-8c61-2e5f9a0b4d17, verdict CHANGES_REQUESTED for fbe5c98: PM-S9-01 relocated `CLAUDE_CONFIG_DIR` writable; PM-S9-02 a junctioned `.claude`/`.codex`/`.gemini` folder lost its name on resolution; PM-S9-03 Windows credential stores readable; PM-S9-04 the download digest cache could return a stale SHA-256 after a same-size, same-mtime replacement. The first three were confirmed by reading the source, as was the cache key for the fourth.
 * **Decision:** one list of client settings and credential stores serves both the read and the write refusal (so `.docker`, `.kube`, gcloud and gh settings become write-refused too); agent refusals are evaluated on the requested and the resolved path; the digest is cached by file identity including the file-system change time and one open handle serves identity, digest and bytes.
+
+## 2026-12-04 -- S9: whole-mechanism security review on c959e08 (1 MAJOR, 3 MINOR), all fixed
+* **Evidence:** functional-test-reviewer on c959e08: 1233 passed, 11 skipped, 0 failed. security-reviewer (static reading): the backup copy of the Claude client settings was readable; AWS, Azure and GnuPG folders and relocation variables were ignored; the digest cache could stay valid while a writer kept the file open; project write tools checked only the resolved project folder.
+* **Decision:** client settings names are refused by prefix; the listed folders and variables (also `KUBECONFIG`) join the shared client list; the digest is cached only while the read handle shuts writers out; project write tools check the configured spelling. A mapped-memory rewrite stays recorded in BL-13.
+
+## 2026-12-04 -- Owner raised the extension command ceiling to 24 hours
+* **Decision (owner chose it in chat):** `limits.max_timeout_s` 86400 in the extension's operator overlay `v2state/config/native.json`; no restart; per-call defaults unchanged. Rejected: 6 hours; a new download-only tool; keeping one hour. Revert by deleting the overlay file.
+* **Evidence:** live `command_start` with `timeout_s` 86400 was accepted by the running backend.
+
+## 2026-12-04 -- S9: two defects found by the tester on the whole-review fixes, both fixed
+* **Evidence:** functional-test-reviewer on the uncommitted tree: acceptance 800 passed 5 failed 11 skipped; the other three groups 135, 327, 122 passed. `git_stage_paths` accepted a `.claude` junction project for an absolute file path; a digest cached before a timestamp-freezing writer was served after it closed.
+* **Decision:** `git_stage_paths` and `git_push` pass the project write check; `file_info` always hashes the bytes and the last download chunk hashes the file again. Rejected: dropping the digest cache, which would hash a large file once per chunk.
+
+## 2026-12-04 -- S9 verification of the whole-review fixes before commit
+* **Evidence:** functional-test-reviewer on c959e08 plus the uncommitted fixes: `tests_winops/test_pdc_prod01_acceptance.py` 832 passed 11 skipped; six `tests/` files 135 passed; five `tests_ext/` files 327 passed; binary transfer, registry, security and v1 gate files 122 passed; 0 failed. NOT_RUN: 10 short-name (8.3) cases and 1 long-path case. Recorded BL-14 (S7 timing case under load) and one untested digest-order case in BL-13.

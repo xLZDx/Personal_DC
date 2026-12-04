@@ -65,6 +65,8 @@ def state_protected(v2_state: Path) -> list[Path]:
 # Agent settings folders: never writable wherever they are. CLAUDE.md / AGENTS.md outside them stay writable.
 AGENT_DIR_COMPONENTS = {".claude", ".codex", ".gemini"}
 POWERSHELL_PROFILE_DIRS = ("powershell", "windowspowershell")
+# Client settings files and every copy named after them (.backup, .tmp, ...).
+CLIENT_SETTINGS_PREFIXES = (".claude.json", ".credentials.json")
 # Browser credential / session stores, matched on the file name.
 SENSITIVE_STORE_NAMES = {
     base + suffix
@@ -118,11 +120,14 @@ def _client_secret_dirs() -> list[Path]:
     windows_stores = [base / "Microsoft" / name for base in (local, roaming)
                       for name in ("Credentials", "Vault", "Protect", "Crypto")]
     windows_stores += [program_data / "Microsoft" / name for name in ("Vault", "Crypto")]
-    return [*(home / name for name in (".claude", ".codex", ".gemini", ".ssh", ".docker", ".kube")),
+    kubeconfigs = [Path(item) for item in (os.environ.get("KUBECONFIG") or "").split(os.pathsep) if item]
+    return [*(home / name for name in (".claude", ".codex", ".gemini", ".ssh", ".docker", ".kube", ".aws",
+                                       ".azure", ".gnupg")),
             home / ".config" / "gcloud", roaming / "gcloud",
-            home / ".config" / "gh", roaming / "GitHub CLI",
-            roaming / "Claude", roaming / "tunnel-client", *windows_stores,
-            *_env_paths("CODEX_HOME", "CLAUDE_CONFIG_DIR", "CLOUDSDK_CONFIG", "DOCKER_CONFIG", "GH_CONFIG_DIR")]
+            home / ".config" / "gh", roaming / "GitHub CLI", roaming / "gnupg",
+            roaming / "Claude", roaming / "tunnel-client", *windows_stores, *kubeconfigs,
+            *_env_paths("CODEX_HOME", "CLAUDE_CONFIG_DIR", "CLOUDSDK_CONFIG", "DOCKER_CONFIG", "GH_CONFIG_DIR",
+                        "AZURE_CONFIG_DIR", "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "GNUPGHOME")]
 
 
 def refuse_sensitive_read(path: Path) -> None:
@@ -235,8 +240,7 @@ class Policy:
         if blocked:
             raise PolicyError(f"Protected path component: {blocked[0]}")
 
-        name = path.name.casefold()
-        if name in self.protected_names or name.startswith(".env"):
+        if self.is_protected_name(path.name):
             raise PolicyError(f"Protected file: {path.name}")
 
         if path.suffix.casefold() in CREDENTIAL_SUFFIXES:
@@ -253,6 +257,11 @@ class Policy:
         if write and (self.is_agent_or_startup_path(path) or self.is_agent_or_startup_path(requested)):
             raise PolicyError("AGENT_OR_STARTUP_LOCATION_PROTECTED")
         return path
+
+    def is_protected_name(self, raw_name: str) -> bool:
+        """File names that are never read or written, including backup and temporary copies of client settings."""
+        name = raw_name.casefold()
+        return name in self.protected_names or name.startswith((".env", *CLIENT_SETTINGS_PREFIXES))
 
     def is_agent_or_startup_path(self, path: Path) -> bool:
         """Agent settings, the user's global git configuration and the Startup folders (write refusal)."""

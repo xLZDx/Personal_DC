@@ -23,7 +23,7 @@ import shutil
 import threading
 import time
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Iterator
 
 from mcp.types import ToolAnnotations
 from personal_dc.policy import PolicyError, check_file_destination, refuse_sensitive_read
@@ -297,12 +297,47 @@ def _identity(handle: BinaryIO) -> tuple[int, int, int, int, int | None]:
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, _change_time(handle.fileno())
 
 
-def _file_sha256(path: Path, handle: BinaryIO) -> str:
-    """Digest of the open file, cached by file identity; without a change time nothing is cached."""
+@contextlib.contextmanager
+def _open_for_digest(path: Path) -> Iterator[tuple[BinaryIO, bool]]:
+    """Open for reading and report whether writers are shut out for as long as the handle lives.
+
+    A writer that keeps the file open need not move any timestamp, so while one exists nothing is cached and
+    the file is hashed again on every call.
+    """
+    if os.name != "nt":
+        with path.open("rb") as handle:
+            yield handle, True
+        return
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    create = ctypes.WinDLL("kernel32", use_last_error=True).CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                       wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    # GENERIC_READ, share read only, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL.
+    native = create(str(path), 0x80000000, 0x1, None, 3, 0x80, None)
+    if native == wintypes.HANDLE(-1).value:
+        if ctypes.get_last_error() != 32:               # ERROR_SHARING_VIOLATION: a writer holds the file
+            raise ctypes.WinError(ctypes.get_last_error())
+        with path.open("rb") as handle:
+            yield handle, False
+        return
+    with os.fdopen(msvcrt.open_osfhandle(native, os.O_RDONLY | os.O_BINARY), "rb") as handle:
+        yield handle, True
+
+
+def _file_sha256(path: Path, handle: BinaryIO, cacheable: bool, *, fresh: bool = False) -> str:
+    """Digest of the open file, cached by file identity only while writers are shut out.
+
+    ``fresh`` always hashes the bytes: a writer may have frozen the timestamps, which no cache key can see.
+    """
     identity = _identity(handle)
     key = (str(path), *identity)
+    cacheable = cacheable and identity[-1] is not None
     cached = _HASH_CACHE.get(key)
-    if cached:
+    if cacheable and cached and not fresh:
         return cached
     digest = hashlib.sha256()
     handle.seek(0)
@@ -310,7 +345,7 @@ def _file_sha256(path: Path, handle: BinaryIO) -> str:
         digest.update(block)
     if _identity(handle) != identity:
         raise PolicyError("FILE_CHANGED_DURING_TRANSFER")
-    if identity[-1] is not None:
+    if cacheable:
         if len(_HASH_CACHE) > 64:
             _HASH_CACHE.clear()
         _HASH_CACHE[key] = digest.hexdigest()
@@ -318,8 +353,8 @@ def _file_sha256(path: Path, handle: BinaryIO) -> str:
 
 
 def _current_sha256(path: Path) -> str:
-    with path.open("rb") as handle:
-        return _file_sha256(path, handle)
+    with _open_for_digest(path) as (handle, cacheable):
+        return _file_sha256(path, handle, cacheable)
 
 
 def _readable(path: str) -> Path:
@@ -333,11 +368,11 @@ def _readable(path: str) -> Path:
 def file_info(path: str) -> dict[str, Any]:
     """Size, mtime and SHA-256 (files up to the download limit) of a file in an allowed root."""
     safe = _readable(path)
-    with safe.open("rb") as handle:
+    with _open_for_digest(safe) as (handle, cacheable):
         st = os.fstat(handle.fileno())
         out: dict[str, Any] = {"path": str(safe), "size": st.st_size, "mtime_ns": st.st_mtime_ns}
         if st.st_size <= limit("max_download_bytes"):
-            out["sha256"] = _file_sha256(safe, handle)
+            out["sha256"] = _file_sha256(safe, handle, cacheable, fresh=True)
     return out
 
 
@@ -350,7 +385,7 @@ def binary_download_chunk(path: str, offset: int = 0, length: int = 65536,
     """
     safe = _readable(path)
     # One handle for the identity, the digest and the bytes: they always describe the same file.
-    with safe.open("rb") as handle:
+    with _open_for_digest(safe) as (handle, cacheable):
         identity = _identity(handle)
         st = os.fstat(handle.fileno())
         if st.st_size > limit("max_download_bytes"):
@@ -358,11 +393,14 @@ def binary_download_chunk(path: str, offset: int = 0, length: int = 65536,
         if type(offset) is not int or offset < 0 or offset > st.st_size:
             raise PolicyError("INVALID_OFFSET")
         length = max(1, min(int(length), _MAX_DOWNLOAD_CHUNK))
-        sha = _file_sha256(safe, handle)
+        sha = _file_sha256(safe, handle, cacheable)
         if expected_sha256 and expected_sha256.lower() != sha:
             raise PolicyError("FILE_CHANGED_DURING_TRANSFER")
         handle.seek(offset)
         data = handle.read(length)
+        # The last chunk closes the transfer: the whole file is hashed once more, whatever the cache says.
+        if offset + len(data) >= st.st_size and _file_sha256(safe, handle, cacheable, fresh=True) != sha:
+            raise PolicyError("FILE_CHANGED_DURING_TRANSFER")
         if _identity(handle) != identity:
             raise PolicyError("FILE_CHANGED_DURING_TRANSFER")
     if offset == 0:

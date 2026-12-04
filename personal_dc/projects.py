@@ -12,13 +12,17 @@ def all_projects() -> dict[str, str]:
     return {str(k): str(v) for k, v in cfg.get("projects", {}).items()}
 
 
-def project_path(name_or_path: str) -> Path:
-    projects = all_projects()
+def project_spelling(name_or_path: str) -> str:
+    """The folder as configured or requested, before resolution: write refusals also look at this spelling."""
     wanted = name_or_path.casefold()
-    for name, raw in projects.items():
+    for name, raw in all_projects().items():
         if name.casefold() == wanted:
-            return Policy().resolve_path(raw)
-    return Policy().resolve_path(name_or_path)
+            return raw
+    return name_or_path
+
+
+def project_path(name_or_path: str) -> Path:
+    return Policy().resolve_path(project_spelling(name_or_path))
 
 
 def describe_projects() -> list[dict[str, Any]]:
