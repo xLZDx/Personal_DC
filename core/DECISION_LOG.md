@@ -656,3 +656,6 @@ Durable decisions and evidence only. Newest entries at the bottom. Full per-comm
 ## 2026-12-04 -- S9: git staging takes paths literally
 * **Evidence:** security-reviewer on 5ebc4b9: one MINOR, a glob such as `[.]env` passed the literal check and git expanded it onto protected files. functional-test-reviewer on the fix: `test_ext71` 86 passed; the acceptance file 849 passed with 24 failures from a missing file in the new fixture, those 24 passed after the fixture fix; policy, smoke and ssh files 96 passed.
 * **Decision:** both staging tools run git with `--literal-pathspecs`; callers can no longer stage by glob. Rejected here: listing and checking every file below a staged folder (BL-13), because it needs its own limits and the execution tools are unrestricted by the owner's choice.
+
+## 2026-12-04 -- S9 verification at 4b63f0b
+* **Evidence:** functional-test-reviewer on a clean tree: acceptance 873 passed 11 skipped, `test_ext71` 86 passed, ten further files 228 passed; 0 failed. The merge-commit run covered the extension and AEVE files (2651 passed, 2 failed as on main, BL-17 and BL-18); those extension files were not run again after 4b63f0b, which changes only the two staging tools and the executor flag. code-reviewer on that delta: no findings. NOT_RUN: 10 short-name cases, 1 long-path case, full suite, lint, typecheck, CI, live services.
