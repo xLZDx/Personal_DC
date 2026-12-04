@@ -9,6 +9,7 @@ Expected values come from the acceptance criteria and the production tool signat
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import socket
 import threading
@@ -73,16 +74,52 @@ def _mcp_result(obj: Any, *, structured: bool = True) -> dict[str, Any]:
     return res
 
 
+def _aeve_call_answer(tool_name: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """The aeve_tools_call envelope as AeveBridge.call_tool (personal_dc/aeve_bridge.py) builds it around the
+    runtime's single JSON text item."""
+    status = payload.get("status", "UNREPORTED")
+    return {"content": [{"type": "text", "text": json.dumps(payload)}], "isError": False,
+            "status": status, "operation_status": status, "bridge_status": "COMPLETE",
+            "transport_status": "RECEIVED", "mcp_result_status": "COMPLETE", "tool_name": tool_name}
+
+
+def _aeve_list_answer(tools: list[dict[str, Any]]) -> dict[str, Any]:
+    """The aeve_tools_list envelope as AeveBridge.list_tools (personal_dc/aeve_bridge.py) builds it."""
+    return {"status": "COMPLETE", "bridge_status": "COMPLETE", "project_root": "D:\\fake\\aeve",
+            "runtime_file": "D:\\fake\\aeve\\src\\aeve\\profile_runtime.py",
+            "runtime_file_sha256": hashlib.sha256(b"fake runtime file").hexdigest(),
+            "runtime_identity_scope": "ALL_PYTHON_SOURCES_UNDER_SRC_AEVE",
+            "runtime_identity_status": "PINNED_AEVE_PYTHON_SOURCE_TREE_AND_ENTRYPOINT_ORIGIN", "tools": tools}
+
+
+def _routes_payload() -> dict[str, Any]:
+    """A successful aeve.routes.list payload (profile_runtime.list_routes shape)."""
+    return {"schema_version": "e12.routes.v2", "status": "AVAILABLE",
+            "catalog_sha256": hashlib.sha256(b"fake route catalog").hexdigest(),
+            "routes": [{"intent": "demo_intent", "roles": ["demo-role"], "skills": ["demo-skill"]}]}
+
+
+def _upstream_answer(tool: str, args: Any) -> dict[str, Any]:
+    """Default fake answer: an echo of the request; the two aeve_* tools add their real success envelope."""
+    echo = {"ok": True, "tool": tool, "args": args}
+    if tool == "aeve_tools_list":
+        return {**echo, **_aeve_list_answer([{"name": "aeve.x"}])}
+    if tool == "aeve_tools_call":
+        asked = args["tool_name"]
+        payload = _routes_payload() if asked == "aeve.routes.list" else {"status": "COMPLETE"}
+        return {**echo, **_aeve_call_answer(asked, payload)}
+    return echo
+
+
 class Fake:
     """Tiny stateless streamable-http JSON-RPC server answering initialize / tools/list / tools/call."""
 
     def __init__(self) -> None:
         self.requests: list[dict[str, Any]] = []
         self.lock = threading.Lock()
-        # c2257e3 (PM-S4-02): aeve_* results without a definite status are UPSTREAM_OUTCOME_UNKNOWN, so the default
-        # fake answer for those two tools carries the COMPLETE status a real production AEVE result has.
-        self.call_result = lambda tool, args: _mcp_result(
-            {"ok": True, "tool": tool, "args": args, **({"status": "COMPLETE"} if tool.startswith("aeve_") else {})})
+        # PDC-AEVE-02: an aeve_* answer is a success only inside the real bridge envelope, so the default fake answer
+        # for those two tools carries it (see _upstream_answer).
+        self.call_result = lambda tool, args: _mcp_result(_upstream_answer(tool, args))
         self.init_override = None       # callable(body) -> (status, ctype, bytes, headers)
         self.call_override = None       # callable(body) -> (status, ctype, bytes, headers)
         self.call_delay = 0.0
@@ -252,8 +289,8 @@ def test_c1_registry_carries_modules_and_risk_of_bridged_tools():
 @pytest.mark.parametrize("name", ROUTINE)
 def test_c2_routine_tool_reaches_upstream_with_exact_arguments_and_returns_result(owner_store, fake, name):
     res = _call(name)
-    assert res == {"ok": True, "tool": name, "args": UPSTREAM_ARGS[name],
-                   **({"status": "COMPLETE"} if name.startswith("aeve_") else {})}
+    assert res == _upstream_answer(name, UPSTREAM_ARGS[name])
+    assert res["ok"] is True and res["tool"] == name and res["args"] == UPSTREAM_ARGS[name]
     calls = fake.calls()
     assert len(calls) == 1
     assert calls[0]["body"]["params"] == {"name": name, "arguments": UPSTREAM_ARGS[name]}
@@ -264,8 +301,8 @@ def test_c2_routine_tool_reaches_upstream_with_exact_arguments_and_returns_resul
 @pytest.mark.parametrize("name", APPROVAL_GATED)
 def test_c2_approved_tool_reaches_upstream_once_with_exact_arguments(owner_store, fake, name):
     res = _approved_call(name)
-    assert res == {"ok": True, "tool": name, "args": UPSTREAM_ARGS[name],
-                   **({"status": "COMPLETE"} if name.startswith("aeve_") else {})}
+    assert res == _upstream_answer(name, UPSTREAM_ARGS[name])
+    assert res["ok"] is True and res["tool"] == name and res["args"] == UPSTREAM_ARGS[name]
     assert len(fake.calls()) == 1
     assert fake.calls()[0]["body"]["params"]["arguments"] == UPSTREAM_ARGS[name]
 
@@ -288,11 +325,11 @@ def test_c2_argument_types_survive_the_wire(owner_store, fake):
 
 
 def test_c2_aeve_round_trip_returns_upstream_structure_unchanged(owner_store, fake):
-    payload = {"status": "COMPLETE", "tool_name": "aeve.routes.list", "result": {"routes": ["a", "b"], "n": 2}}
+    payload = {**_aeve_call_answer("aeve.routes.list", _routes_payload()), "result": {"routes": ["a", "b"], "n": 2}}
     fake.call_result = lambda tool, args: _mcp_result(payload)
     assert _approved_call("aeve_tools_call") == payload
-    fake.call_result = lambda tool, args: _mcp_result({"status": "COMPLETE", "tools": [{"name": "aeve.x"}]})
-    assert mod_prod.aeve_tools_list() == {"status": "COMPLETE", "tools": [{"name": "aeve.x"}]}
+    fake.call_result = lambda tool, args: _mcp_result(_aeve_list_answer([{"name": "aeve.x"}]))
+    assert mod_prod.aeve_tools_list() == _aeve_list_answer([{"name": "aeve.x"}])
 
 
 def test_c2_result_mapping_variants(owner_store, fake):
@@ -349,7 +386,7 @@ def test_c2_real_fastmcp_wire_shape_round_trip(owner_store, monkeypatch):
 
     @m.tool()
     async def aeve_tools_call(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        return {"status": "COMPLETE", "tool_name": tool_name, "echo": arguments}
+        return {**_aeve_call_answer(tool_name, _routes_payload()), "echo": arguments}
 
     inner = m.streamable_http_app()
 
@@ -375,7 +412,8 @@ def test_c2_real_fastmcp_wire_shape_round_trip(owner_store, monkeypatch):
                                                        {"alias": "other", "exists": False}]}
         assert mod_prod.recent_audit_log(limit=3) == {"result": [{"i": 0}, {"i": 1}, {"i": 2}]}
         res = _approved_call("aeve_tools_call")
-        assert res == {"status": "COMPLETE", "tool_name": "aeve.routes.list", "echo": ARGS["aeve_tools_call"]["arguments"]}
+        assert res == {**_aeve_call_answer("aeve.routes.list", _routes_payload()),
+                       "echo": ARGS["aeve_tools_call"]["arguments"]}
         assert all("authorization" not in s["headers"] for s in seen)
     finally:
         srv.should_exit = True

@@ -14,13 +14,15 @@ connect/read time and response size, no stack traces or secrets in results.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import json
 import os
+import re
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
 import httpx
@@ -263,16 +265,19 @@ def _call_production(tool: str, arguments: dict[str, Any], read_timeout_s: float
     if result.get("isError"):
         return _error(first_text if first_text is not None else "tool error")
     requested = arguments.get("tool_name")  # the AEVE tool asked for; only aeve_tools_call has it
+    sent = arguments.get("arguments")  # and the arguments it was asked with
     structured = result.get("structuredContent")
     if isinstance(structured, dict):
-        return _normalize_outcome(tool, structured, requested)
+        return _normalize_outcome(tool, structured, requested, sent)
+    if tool in _AEVE_TOOLS and isinstance(content, list) and len(content) > 1:
+        return _unknown("INVALID_RESPONSE_AFTER_SEND")  # which item is the answer cannot be verified
     if first_text is not None:
         try:
             parsed = json.loads(first_text)
-        except ValueError:
-            return _normalize_outcome(tool, {"text": first_text})
-        return _normalize_outcome(tool, parsed if isinstance(parsed, dict) else {"result": parsed}, requested)
-    return _normalize_outcome(tool, {"text": ""})
+        except (ValueError, RecursionError):
+            return _normalize_outcome(tool, {"text": first_text}, requested)
+        return _normalize_outcome(tool, parsed if isinstance(parsed, dict) else {"result": parsed}, requested, sent)
+    return _normalize_outcome(tool, {"text": ""}, requested)
 
 
 # --- outcome normalisation: transport success is not execution success -------------------------------------
@@ -290,14 +295,143 @@ _UNKNOWN_STATUSES = frozenset({"UNREPORTED", "UNKNOWN", "UNCERTAIN", "QUARANTINE
 _UPSTREAM_MAX_STR = 2000
 _UPSTREAM_MAX_ITEMS = 25
 _UPSTREAM_MAX_DEPTH = 6
-# AEVE tool -> (status the bridge reports on success, payload schema_version, payload fields and their types).
-# A status of UNREPORTED stands for a payload that carries no ``status`` at all.
-_AEVE_SUCCESS: dict[str, tuple[str, str, dict[str, type]]] = {
-    "aeve.routes.list": ("AVAILABLE", "e12.routes.v2", {"routes": list, "catalog_sha256": str}),
-    "aeve.profile.get": ("AVAILABLE", "e12.profile-contract.v2", {"contract_utf8": str, "contract_sha256": str}),
-    "aeve.profiles.compose": ("AVAILABLE", "e12.profile-bundle.v3", {"bundle": list, "composition_sha256": str}),
-    "aeve.profiles.list": ("UNREPORTED", "e12.profiles.v1", {"profiles": list, "count": int}),
+# A listed payload must also be internally consistent the way profile_runtime.py builds it and must answer the
+# arguments sent (checks below). Upstream content itself is not authenticated: catalog_sha256 and source_sha256 hash
+# file bytes that neither the request nor the payload carries, so only their format is checked on their own.
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_PROFILE_KINDS = ("agent", "skill")
+
+
+def _text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _digest(value: Any) -> bool:
+    return isinstance(value, str) and _SHA256.fullmatch(value) is not None
+
+
+def _texts(value: Any) -> bool:
+    return isinstance(value, list) and all(_text(v) for v in value)
+
+
+def _contract_ok(item: dict[str, Any]) -> bool:
+    """A returned instruction body: non-blank, hashed as UTF-8, with its path and source digest."""
+    body = item.get("contract_utf8")
+    return (_text(body) and item.get("contract_sha256") == hashlib.sha256(body.encode("utf-8")).hexdigest()
+            and _digest(item.get("source_sha256")) and _text(item.get("contract_path")))
+
+
+def _valid_routes(payload: dict[str, Any]) -> bool:
+    routes = payload["routes"]
+    if not (_digest(payload["catalog_sha256"]) and routes):
+        return False
+    if not all(isinstance(r, dict) and _text(r.get("intent")) and _texts(r.get("roles")) and r["roles"]
+               and _texts(r.get("skills")) for r in routes):
+        return False
+    return len({r["intent"] for r in routes}) == len(routes)
+
+
+def _valid_profile(payload: dict[str, Any]) -> bool:
+    profile = payload.get("profile")
+    return (isinstance(profile, dict) and _text(profile.get("id")) and profile.get("kind") in _PROFILE_KINDS
+            and _contract_ok(payload))
+
+
+def _valid_bundle(payload: dict[str, Any]) -> bool:
+    bundle = payload["bundle"]
+    if not (_digest(payload["composition_sha256"]) and _digest(payload.get("catalog_sha256")) and bundle):
+        return False
+    if not all(isinstance(i, dict) and _text(i.get("profile_id")) and _contract_ok(i)
+               and isinstance(i.get("origins"), list) and i["origins"]
+               and _texts(i.get("selection_reasons")) and i["selection_reasons"] for i in bundle):
+        return False
+    ids = [i["profile_id"] for i in bundle]
+    return (len(set(ids)) == len(ids) and payload.get("selected_profile_ids") == ids
+            and payload.get("primary_role_id") == ids[0]
+            and [i.get("kind") for i in bundle] == ["agent"] + ["skill"] * (len(ids) - 1)
+            and payload.get("expected_profile_hashes") == {i["profile_id"]: i["contract_sha256"] for i in bundle}
+            and payload.get("expected_profile_source_hashes")
+            == {i["profile_id"]: i["source_sha256"] for i in bundle})
+
+
+def _valid_profiles(payload: dict[str, Any]) -> bool:
+    profiles = payload["profiles"]
+    if payload["count"] != len(profiles):
+        return False
+    if not all(isinstance(p, dict) and _text(p.get("id")) and p.get("kind") in _PROFILE_KINDS
+               and p.get("contract_status") in ("SPEC_PRESENT", "NOT_COVERED") for p in profiles):
+        return False
+    return len({(p["kind"], p["id"]) for p in profiles}) == len(profiles)  # ids are unique within a kind
+
+
+def _canonical(value: Any) -> str:
+    """profile_runtime._json: the form compose_profiles hashes."""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _answers_profile(payload: dict[str, Any], sent: dict[str, Any]) -> bool:
+    return payload["profile"]["id"] == str(sent.get("profile_id", ""))  # the runtime applies the same str()
+
+
+def _answers_bundle(payload: dict[str, Any], sent: dict[str, Any]) -> bool:
+    """The bundle echoes the composition request, and its composition_sha256 is the digest of that request together
+    with the catalog digest, profile ids and hashes returned."""
+    texts = ("intent", "primary_role_id", "selection_reason")
+    conditions = sent.get("condition_results")
+    candidates = sent.get("route_skill_candidates", [])  # the only optional argument
+    if not (set(sent) <= {*texts, "condition_results", "route_skill_candidates"}
+            and all(isinstance(sent.get(k), str) and payload.get(k) == sent[k] for k in texts)
+            and isinstance(conditions, list) and isinstance(candidates, list)
+            and all(isinstance(c, dict) and isinstance(c.get("condition_id"), str) for c in conditions)
+            and all(isinstance(c, dict) and isinstance(c.get("skill_id"), str)
+                    and isinstance(c.get("reason"), str) for c in candidates)):
+        return False
+    ordered = sorted(conditions, key=lambda c: c["condition_id"])
+    if _canonical(payload.get("condition_results")) != _canonical(ordered):
+        return False
+    primary, reason = payload["bundle"][0], sent["selection_reason"]
+    if primary["selection_reasons"] != [reason] or primary["origins"] != [{"type": "primary_role", "reason": reason}]:
+        return False
+    items = {i["profile_id"]: i for i in payload["bundle"]}
+    wanted = {c["skill_id"]: c["reason"] for c in candidates}
+    if {k for k, i in items.items() if {"type": "route_candidate"} in i["origins"]} != set(wanted) \
+            or any(why not in items[k]["selection_reasons"] for k, why in wanted.items()):
+        return False
+    identity = {
+        "catalog_sha256": payload["catalog_sha256"], "intent": sent["intent"],
+        "primary_role_id": sent["primary_role_id"], "selection_reason": reason,
+        "condition_results": ordered, "route_skill_candidates": candidates,
+        "selected_profile_ids": payload["selected_profile_ids"],
+        "expected_profile_hashes": payload["expected_profile_hashes"],
+        "expected_profile_source_hashes": payload["expected_profile_source_hashes"],
+    }
+    return payload["composition_sha256"] == hashlib.sha256(_canonical(identity).encode("utf-8")).hexdigest()
+
+
+# routes.list and profiles.list take no arguments, so there is nothing to bind for them.
+_AEVE_ANSWERS: dict[str, Callable[[dict[str, Any], dict[str, Any]], bool]] = {
+    "aeve.profile.get": _answers_profile, "aeve.profiles.compose": _answers_bundle,
 }
+
+
+# AEVE tool -> (status the bridge reports on success, payload schema_version, payload fields and their types,
+# consistency check). A status of UNREPORTED stands for a payload that carries no ``status`` at all.
+_AEVE_SUCCESS: dict[str, tuple[str, str, dict[str, type], Callable[[dict[str, Any]], bool]]] = {
+    "aeve.routes.list": ("AVAILABLE", "e12.routes.v2", {"routes": list, "catalog_sha256": str}, _valid_routes),
+    "aeve.profile.get": ("AVAILABLE", "e12.profile-contract.v2", {"contract_utf8": str, "contract_sha256": str},
+                         _valid_profile),
+    "aeve.profiles.compose": ("AVAILABLE", "e12.profile-bundle.v3", {"bundle": list, "composition_sha256": str},
+                              _valid_bundle),
+    "aeve.profiles.list": ("UNREPORTED", "e12.profiles.v1", {"profiles": list, "count": int}, _valid_profiles),
+}
+_LISTED_SCHEMAS = frozenset(entry[1] for entry in _AEVE_SUCCESS.values())
+# Success envelopes of personal_dc/aeve_bridge.py: what call_tool adds to the runtime answer besides ``status``,
+# ``operation_status``, ``tool_name`` and ``content``, and what list_tools returns besides its tools and paths.
+_CALL_ENVELOPE = {"bridge_status": "COMPLETE", "transport_status": "RECEIVED", "mcp_result_status": "COMPLETE"}
+_LIST_ENVELOPE = {"status": "COMPLETE", "bridge_status": "COMPLETE",
+                  "runtime_identity_scope": "ALL_PYTHON_SOURCES_UNDER_SRC_AEVE",
+                  "runtime_identity_status": "PINNED_AEVE_PYTHON_SOURCE_TREE_AND_ENTRYPOINT_ORIGIN"}
+_NOT_GIVEN: Any = object()
 
 
 def _bounded(value: Any, depth: int = 0) -> Any:
@@ -319,15 +453,15 @@ def _upper(value: Any) -> str | None:
     return value.strip().upper() if isinstance(value, str) and value.strip() else None
 
 
-def _listed_success(result: dict[str, Any], requested: Any) -> bool:
+def _listed_success(result: dict[str, Any], requested: Any, sent: Any = _NOT_GIVEN) -> bool:
     """True only when an aeve_tools_call result fully matches the success contract of the AEVE tool asked for:
-    a clean bridge envelope for that same tool, and one JSON payload of the expected schema and status."""
+    a clean bridge envelope for that same tool, and one JSON payload of the expected schema and status that, when
+    the ``sent`` arguments are given, answers them."""
     contract = _AEVE_SUCCESS.get(requested) if isinstance(requested, str) else None
     if contract is None:
         return False
-    status, schema, fields = contract
-    envelope = {"tool_name": requested, "status": status, "operation_status": status,
-                "bridge_status": "COMPLETE", "transport_status": "RECEIVED", "mcp_result_status": "COMPLETE"}
+    status, schema, fields, consistent = contract
+    envelope = {"tool_name": requested, "status": status, "operation_status": status, **_CALL_ENVELOPE}
     if any(result.get(k) != v for k, v in envelope.items()) or result.get("isError") not in (None, False) \
             or "error" in result:
         return False
@@ -346,16 +480,82 @@ def _listed_success(result: dict[str, Any], requested: Any) -> bool:
             return False
     elif payload.get("status") != status:
         return False
-    return all(type(payload.get(name)) is kind for name, kind in fields.items())
+    if not all(type(payload.get(name)) is kind for name, kind in fields.items()):
+        return False
+    answers = _AEVE_ANSWERS.get(requested)
+    try:
+        if not consistent(payload):
+            return False
+        return sent is _NOT_GIVEN or answers is None or (isinstance(sent, dict) and answers(payload, sent))
+    except UnicodeEncodeError:  # a lone surrogate cannot come from a UTF-8 contract file
+        return False
 
 
-def _normalize_outcome(tool: str, result: dict[str, Any], requested: Any = None) -> dict[str, Any]:
+def _complete_conflict(result: dict[str, Any], requested: Any) -> tuple[str, str] | None:
+    """Why an aeve_tools_call answer that says COMPLETE is still not a success: (outcome status, code), or None.
+    Only the full bridge envelope for the requested tool counts, and the bridge copies COMPLETE from that tool's
+    own JSON payload, so a contradiction here is never genuine."""
+    unverifiable = "UPSTREAM_OUTCOME_UNKNOWN"
+    if not isinstance(requested, str) or result.get("tool_name") != requested:
+        return unverifiable, "AEVE_TOOL_MISMATCH"
+    envelope = {"status": "COMPLETE", "operation_status": "COMPLETE", **_CALL_ENVELOPE}
+    if (any(result.get(k) != v for k, v in envelope.items()) or result.get("isError") not in (None, False)
+            or "content" not in result):
+        return unverifiable, "AEVE_ENVELOPE_INCOMPLETE"
+    listed = requested in _AEVE_SUCCESS
+    content = result["content"]
+    if not (isinstance(content, list) and content and all(
+            isinstance(c, dict) and c.get("type") == "text" and isinstance(c.get("text"), str) for c in content)):
+        return unverifiable, "AEVE_PAYLOAD_UNVERIFIABLE"
+    payloads = []
+    for item in content:
+        try:
+            payload = json.loads(item["text"])
+        except ValueError:
+            continue  # plain text from an unlisted tool contradicts nothing
+        except RecursionError:
+            return unverifiable, "AEVE_PAYLOAD_UNVERIFIABLE"
+        if not isinstance(payload, dict):
+            return unverifiable, "AEVE_PAYLOAD_UNVERIFIABLE"
+        payloads.append(payload)
+    for payload in payloads:
+        status = _upper(payload.get("status"))
+        if "error" in payload or (status not in (None, "COMPLETE") and status not in _UNKNOWN_STATUSES):
+            return "UPSTREAM_ERROR", "AEVE_PAYLOAD_FAILURE"
+        if "status" in payload and status != "COMPLETE":
+            return unverifiable, "AEVE_PAYLOAD_UNVERIFIABLE"
+        if not listed and payload.get("schema_version") in tuple(_LISTED_SCHEMAS):
+            return unverifiable, "AEVE_PAYLOAD_UNVERIFIABLE"
+    if payloads and not any("status" in payload for payload in payloads):
+        return unverifiable, "AEVE_PAYLOAD_UNVERIFIABLE"
+    if listed:  # a listed tool never reports COMPLETE: only _listed_success may accept its payload
+        return unverifiable, "AEVE_CONTRACT_NOT_MET"
+    return None
+
+
+def _list_conflict(result: dict[str, Any]) -> tuple[str, str] | None:
+    """Why an aeve_tools_list answer that says COMPLETE is not the catalog the bridge returns, or None."""
+    tools = result.get("tools")
+    if (all(result.get(k) == v for k, v in _LIST_ENVELOPE.items())
+            and _text(result.get("project_root")) and _text(result.get("runtime_file"))
+            and _digest(result.get("runtime_file_sha256")) and isinstance(tools, list)
+            and all(isinstance(t, dict) and isinstance(t.get("name"), str) and t["name"].startswith("aeve.")
+                    for t in tools)
+            and len({t["name"] for t in tools}) == len(tools)):
+        return None
+    return "UPSTREAM_OUTCOME_UNKNOWN", "AEVE_ENVELOPE_INCOMPLETE"
+
+
+def _normalize_outcome(tool: str, result: dict[str, Any], requested: Any = None,
+                       sent: Any = _NOT_GIVEN) -> dict[str, Any]:
     """Map an application-level failure that production returned as a normal result to UPSTREAM_ERROR, and an
     undeterminable outcome to UPSTREAM_OUTCOME_UNKNOWN; a clean success is returned unchanged. ``requested`` is
-    the AEVE tool name of an aeve_tools_call; without it only COMPLETE counts as success."""
+    the AEVE tool name of an aeve_tools_call and ``sent`` its arguments (the bridge always passes both; without
+    ``sent`` a listed payload is not bound to a request). A COMPLETE answer must also be the bridge success envelope of its
+    tool (``_complete_conflict`` / ``_list_conflict``); without ``requested`` no aeve_tools_call is a success."""
     if tool not in _AEVE_TOOLS:
         return result
-    if tool == "aeve_tools_call" and _listed_success(result, requested):
+    if tool == "aeve_tools_call" and _listed_success(result, requested, sent):
         return result
     status = _upper(result.get("status"))
     op_status = _upper(result.get("operation_status"))
@@ -377,6 +577,13 @@ def _normalize_outcome(tool: str, result: dict[str, Any], requested: Any = None)
         label = next((v for v in (status, op_status) if v and v != "COMPLETE"), "ERROR")
         return {"status": "UPSTREAM_ERROR", "code": "AEVE_" + label,
                 "message": f"Production reported {label} for {tool}; the operation did not complete successfully.",
+                "upstream": _bounded(result)}
+    conflict = _complete_conflict(result, requested) if tool == "aeve_tools_call" else _list_conflict(result)
+    if conflict is not None:
+        outcome, code = conflict
+        return {"status": outcome, "code": code,
+                "message": "The production result contradicts or cannot verify its COMPLETE status; "
+                           "verify its effect before any retry.",
                 "upstream": _bounded(result)}
     return result
 

@@ -482,14 +482,27 @@ def test_v5_real_tools_list_complete_is_unchanged_and_ok(real, wire):
     _assert_audited("aeve_tools_list", before, "OK")
 
 
-@pytest.mark.parametrize("tool", ["aeve.task.get", "aeve.routes.list", "aeve.profiles.list"])
+def _complete_non_json(tool: str) -> dict[str, Any]:
+    return {"status": "COMPLETE", "operation_status": "COMPLETE", "bridge_status": "COMPLETE",
+            "transport_status": "RECEIVED", "mcp_result_status": "COMPLETE", "tool_name": tool,
+            "content": [{"type": "text", "text": "y" * 5000}], "isError": False}
+
+
+@pytest.mark.parametrize("tool", ["aeve.task.get"])
 def test_v5_complete_success_is_unchanged_and_ok(wire, tool):
-    wire["result"] = {"status": "COMPLETE", "operation_status": "COMPLETE", "bridge_status": "COMPLETE",
-                      "transport_status": "RECEIVED", "mcp_result_status": "COMPLETE", "tool_name": tool,
-                      "content": [{"type": "text", "text": "y" * 5000}], "isError": False}
+    wire["result"] = _complete_non_json(tool)
     before = len(_done("aeve_tools_call"))
     assert _bridged(tool, {}) == wire["result"]
     _assert_audited("aeve_tools_call", before, "OK")
+
+
+@pytest.mark.parametrize("tool", ["aeve.routes.list", "aeve.profiles.list"])
+def test_v5_complete_non_json_under_a_listed_tool_is_rejected(wire, tool):
+    wire["result"] = _complete_non_json(tool)
+    before = len(_done("aeve_tools_call"))
+    got = _bridged(tool, {})
+    assert got["status"] == "UPSTREAM_OUTCOME_UNKNOWN", got
+    _assert_audited("aeve_tools_call", before, "UPSTREAM_OUTCOME_UNKNOWN")
 
 
 @pytest.mark.parametrize("status", ["AVAILABLE", "UNREPORTED", "BLOCKED"])
@@ -498,3 +511,429 @@ def test_v5_non_aeve_tool_is_not_normalised(real, fake, status):
     fake.call_result = lambda t, a: _mcp_result(body)
     assert mod_prod.health() == body
     assert mod_prod._normalize_outcome("h3_csv_read", dict(body), "aeve.routes.list") == body
+
+
+# ------------------------------------------------------------------------------------------ criterion 1
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+OTHER_SHA = _sha("some other text")
+BAD_HASHES = [("empty", ""), ("short", OTHER_SHA[:63]), ("long", OTHER_SHA + "0"), ("not hex", "z" * 64),
+              ("prefixed", "sha256:" + OTHER_SHA), ("word", "not-a-hash")]
+
+
+def _invalid_profile_get(p: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
+    body = p["contract_utf8"]
+    yield "sha of another text", {**p, "contract_sha256": OTHER_SHA}
+    yield "sha of utf-16 bytes", {**p, "contract_sha256": hashlib.sha256(body.encode("utf-16")).hexdigest()}
+    yield "body altered", {**p, "contract_utf8": body + "x"}
+    yield "body truncated", {**p, "contract_utf8": body[:-1]}
+    for label, bad in BAD_HASHES:
+        yield f"sha {label}", {**p, "contract_sha256": bad}
+
+
+def _invalid_compose(p: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
+    bundle, ids = p["bundle"], p["selected_profile_ids"]
+    first, rest = bundle[0], bundle[1:]
+    name = first["profile_id"]
+    yield "empty bundle", {**p, "bundle": []}
+    yield "empty bundle, ids and hashes emptied too", {
+        **p, "bundle": [], "selected_profile_ids": [], "expected_profile_hashes": {},
+        "expected_profile_source_hashes": {}}
+    yield "body altered", {**p, "bundle": [{**first, "contract_utf8": first["contract_utf8"] + "x"}, *rest]}
+    yield "item and expected hash agree but both wrong", {
+        **p, "bundle": [{**first, "contract_sha256": OTHER_SHA}, *rest],
+        "expected_profile_hashes": {**p["expected_profile_hashes"], name: OTHER_SHA}}
+    yield "expected hash differs", {**p, "expected_profile_hashes": {**p["expected_profile_hashes"], name: OTHER_SHA}}
+    yield "expected source hash differs", {
+        **p, "expected_profile_source_hashes": {**p["expected_profile_source_hashes"], name: OTHER_SHA}}
+    yield "expected hashes empty", {**p, "expected_profile_hashes": {}}
+    yield "selected ids reversed", {**p, "selected_profile_ids": ids[::-1]}
+    yield "selected ids short", {**p, "selected_profile_ids": ids[:-1]}
+    yield "selected ids extra", {**p, "selected_profile_ids": [*ids, "ghost"]}
+    yield "other primary role", {**p, "primary_role_id": "ghost"}
+    yield "item id unknown to the id list", {**p, "bundle": [first, *rest[:-1], {**rest[-1], "profile_id": "ghost"}]}
+    yield "duplicate item", {**p, "bundle": [*bundle, bundle[-1]], "selected_profile_ids": [*ids, ids[-1]]}
+    yield "item missing from bundle", {**p, "bundle": bundle[:-1]}
+    yield "item not an object", {**p, "bundle": [name]}
+    for label, bad in BAD_HASHES:
+        yield f"composition sha {label}", {**p, "composition_sha256": bad}
+
+
+def _invalid_profiles_list(p: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
+    n = len(p["profiles"])
+    yield "negative count", {**p, "count": -1}
+    yield "negative count, no profiles", {**p, "count": -1, "profiles": []}
+    yield "negated count", {**p, "count": -n}
+    yield "count zero", {**p, "count": 0}
+    yield "count one more", {**p, "count": n + 1}
+    yield "count one less", {**p, "count": n - 1}
+    yield "profile dropped", {**p, "profiles": p["profiles"][:-1]}
+
+
+def _invalid_routes(p: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
+    good = p["routes"][0]
+    others = p["routes"][1:]
+    for label, bad in (
+            ("a number", 1), ("a string", "route"), ("a list", []), ("an empty object", {}),
+            ("blank intent", {**good, "intent": " "}), ("numeric intent", {**good, "intent": 5}),
+            ("no intent", {k: v for k, v in good.items() if k != "intent"}),
+            ("empty roles", {**good, "roles": []}), ("roles a string", {**good, "roles": "role"}),
+            ("numeric role", {**good, "roles": [1]}), ("blank role", {**good, "roles": [""]}),
+            ("no roles", {k: v for k, v in good.items() if k != "roles"}),
+            ("skills a string", {**good, "skills": "skill"}), ("numeric skill", {**good, "skills": [2]})):
+        yield f"route is {label}", {**p, "routes": [bad, *others]}
+        yield f"last route is {label}", {**p, "routes": [*p["routes"], bad]}
+    yield "duplicate intent", {**p, "routes": [*p["routes"], good]}
+    for label, bad in BAD_HASHES:
+        yield f"catalog sha {label}", {**p, "catalog_sha256": bad}
+
+
+INVALID = {"aeve.profile.get": _invalid_profile_get, "aeve.profiles.compose": _invalid_compose,
+           "aeve.profiles.list": _invalid_profiles_list, "aeve.routes.list": _invalid_routes}
+
+
+def test_c1_real_digests_agree_with_hashlib(real):
+    """Control: the genuine results satisfy the independently computed digests the negatives break."""
+    routes = _payload(real["aeve.routes.list"])
+    assert routes["catalog_sha256"] == hashlib.sha256((CLONE / "config" / "profile_routes.json").read_bytes()).hexdigest()
+    profile = _payload(real["aeve.profile.get"])
+    assert profile["contract_sha256"] == _sha(profile["contract_utf8"])
+    bundle = _payload(real["aeve.profiles.compose"])["bundle"]
+    assert len(bundle) >= 2 and all(i["contract_sha256"] == _sha(i["contract_utf8"]) for i in bundle)
+    listed = _payload(real["aeve.profiles.list"])
+    assert listed["count"] == len(listed["profiles"]) > 0
+
+
+@pytest.mark.parametrize("tool", list(INVALID))
+def test_c1_typed_but_invalid_evidence_is_not_ok(real, tool):
+    wrong = []
+    for label, payload in INVALID[tool](_payload(real[tool])):
+        res = _with_payload(real[tool], payload)
+        got = mod_prod._normalize_outcome("aeve_tools_call", copy.deepcopy(res), tool)["status"]
+        if got != NON_OK_FOR[LISTED[tool][0]]:
+            wrong.append((label, got))
+    assert not wrong, wrong
+
+
+@pytest.mark.parametrize("tool", list(INVALID))
+def test_c1_invalid_evidence_over_fastmcp_is_audited_non_ok(real, wire, tool):
+    label, payload = next(INVALID[tool](_payload(real[tool])))
+    wire["result"] = _with_payload(real[tool], payload)
+    expected = NON_OK_FOR[LISTED[tool][0]]
+    before = len(_done("aeve_tools_call"))
+    assert _bridged(tool, ARGUMENTS[tool])["status"] == expected, label
+    _assert_audited("aeve_tools_call", before, expected)
+
+
+# ------------------------------------------------------------------------------------------ criterion 2
+NOT_SUCCESS = ("UPSTREAM_ERROR", "UPSTREAM_OUTCOME_UNKNOWN")
+TASK_TOOL = "aeve.task.finish"
+# profile_runtime.finish_task success shape
+FINISHED = {"status": "COMPLETE", "task_id": "a" * 32, "host_reasoning_status": "NOT_VERIFIED", "tool_calls": 0}
+
+
+def _through_bridge(tool: str, *payloads: dict[str, Any], is_error: bool = False) -> dict[str, Any]:
+    """The production AeveBridge.call_tool builds the envelope; only the runtime dispatch is replaced, so no
+    runtime task tool ever runs."""
+    bridge = aeve_bridge.AeveBridge()
+    bridge._tools = {tool: {"name": tool}}
+    wire_result = {"content": [{"type": "text", "text": json.dumps(p)} for p in payloads], "isError": is_error}
+    with mock.patch.object(bridge, "_initialize", lambda: None), \
+            mock.patch.object(bridge, "_dispatch", lambda *a, **k: {"result": copy.deepcopy(wire_result)}):
+        return bridge.call_tool(tool, {})
+
+
+def _assert_not_ok_over_wire(wire, requested: str, result: dict[str, Any]) -> None:
+    wire["result"] = result
+    before = len(_done("aeve_tools_call"))
+    got = _bridged(requested, {})
+    assert got["status"] in NOT_SUCCESS and got["code"].startswith("AEVE_"), got
+    _assert_audited("aeve_tools_call", before, got["status"])
+
+
+@pytest.mark.parametrize("extra", [0, 600_000], ids=["small", "large"])
+def test_c3_unlisted_tool_success_from_the_real_envelope_is_unchanged_and_ok(wire, extra):
+    result = _through_bridge(TASK_TOOL, {**FINISHED, "note": "q" * extra} if extra else FINISHED)
+    assert (result["status"], result["tool_name"]) == ("COMPLETE", TASK_TOOL)
+    wire["result"] = result
+    before = len(_done("aeve_tools_call"))
+    assert _bridged(TASK_TOOL, {}) == result
+    _assert_audited("aeve_tools_call", before, "OK")
+
+
+def test_c2_mismatched_tool_name_is_not_ok(wire):
+    _assert_not_ok_over_wire(wire, TASK_TOOL, _through_bridge("aeve.task.get", FINISHED))
+
+
+@pytest.mark.parametrize("result", [{"status": "COMPLETE"}, {"status": "COMPLETE", "tool_name": TASK_TOOL},
+                                    {"status": "COMPLETE", "operation_status": "COMPLETE"}],
+                         ids=["bare", "bare-with-name", "two-statuses"])
+def test_c2_bare_complete_is_not_ok(wire, result):
+    _assert_not_ok_over_wire(wire, TASK_TOOL, result)
+
+
+CALL_FIELDS = ["status", "operation_status", "bridge_status", "transport_status", "mcp_result_status", "tool_name",
+               "content"]
+
+
+@pytest.mark.parametrize("field", CALL_FIELDS)
+def test_c2_missing_call_envelope_field_is_not_ok(wire, field):
+    result = _through_bridge(TASK_TOOL, FINISHED)
+    del result[field]
+    _assert_not_ok_over_wire(wire, TASK_TOOL, result)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("operation_status", "OK"), ("bridge_status", "OK"), ("transport_status", "SENT"), ("mcp_result_status", "OK"),
+    ("tool_name", TASK_TOOL.upper()), ("tool_name", ""), ("content", []), ("content", "text"), ("content", None),
+    ("content", [{"type": "image", "data": "x"}]), ("isError", "false"), ("error", "boom")])
+def test_c2_wrong_call_envelope_value_is_not_ok(field, value):
+    result = {**_through_bridge(TASK_TOOL, FINISHED), field: value}
+    got = mod_prod._normalize_outcome("aeve_tools_call", result, TASK_TOOL)
+    assert got["status"] in NOT_SUCCESS, got
+
+
+APP_FAILURES = {
+    "error key in payload": ([{**FINISHED, "error": "boom"}], False),
+    "second item ERROR": ([FINISHED, {"status": "ERROR", "reason": "x"}], False),
+    "second item BLOCKED": ([FINISHED, {"status": "BLOCKED"}], False),
+    "second item NOT_FOUND": ([FINISHED, {"status": "NOT_FOUND"}], False),
+    "second item has only error": ([FINISHED, {"error": "boom"}], False),
+    "isError with COMPLETE payload": ([FINISHED], True),
+}
+
+
+@pytest.mark.parametrize("case", list(APP_FAILURES))
+def test_c2_application_failure_inside_a_complete_envelope_is_not_ok(wire, case):
+    payloads, is_error = APP_FAILURES[case]
+    result = _through_bridge(TASK_TOOL, *payloads, is_error=is_error)
+    assert result["status"] == "COMPLETE" and result["bridge_status"] == "COMPLETE"  # as the real bridge reports it
+    _assert_not_ok_over_wire(wire, TASK_TOOL, result)
+
+
+LIST_FIELDS = ["status", "bridge_status", "project_root", "runtime_file", "runtime_file_sha256",
+               "runtime_identity_scope", "runtime_identity_status", "tools"]
+
+
+def test_c2_real_list_envelope_has_exactly_the_checked_fields(real):
+    assert sorted(real["tools_list"]) == sorted(LIST_FIELDS)
+
+
+def _assert_list_not_ok(wire, result: dict[str, Any]) -> None:
+    wire["result"] = result
+    before = len(_done("aeve_tools_list"))
+    got = mod_prod.aeve_tools_list()
+    assert got["status"] in NOT_SUCCESS and got["code"].startswith("AEVE_"), got
+    _assert_audited("aeve_tools_list", before, got["status"])
+
+
+@pytest.mark.parametrize("field", LIST_FIELDS)
+def test_c2_missing_list_envelope_field_is_not_ok(real, wire, field):
+    _assert_list_not_ok(wire, {k: v for k, v in real["tools_list"].items() if k != field})
+
+
+@pytest.mark.parametrize("field,value", [
+    ("bridge_status", "OK"), ("project_root", ""), ("runtime_file", ""), ("runtime_file_sha256", "not-a-hash"),
+    ("runtime_identity_scope", "OTHER"), ("runtime_identity_status", "UNVERIFIED"), ("tools", "aeve.x"),
+    ("tools", None), ("tools", ["aeve.x"]), ("tools", [{}]), ("tools", [{"name": 5}]), ("error", "boom"),
+    ("isError", True)])
+def test_c2_wrong_list_envelope_value_is_not_ok(real, wire, field, value):
+    _assert_list_not_ok(wire, {**real["tools_list"], field: value})
+
+
+def test_c2_bare_complete_list_is_not_ok(wire):
+    _assert_list_not_ok(wire, {"status": "COMPLETE"})
+
+
+# ------------------------------------------------------------------------------------------ criterion 4
+def _digest_from_producer(request: dict[str, Any], payload: dict[str, Any]) -> str:
+    """composition_identity of profile_runtime.compose_profiles, built from the request, the catalog file bytes,
+    the returned bodies and the contract files of the pinned runtime."""
+    bundle = payload["bundle"]
+    identity = {
+        "catalog_sha256": hashlib.sha256((CLONE / "config" / "profile_routes.json").read_bytes()).hexdigest(),
+        "intent": request["intent"], "primary_role_id": request["primary_role_id"],
+        "selection_reason": request["selection_reason"],
+        "condition_results": sorted(request["condition_results"], key=lambda c: c["condition_id"]),
+        "route_skill_candidates": request.get("route_skill_candidates", []),
+        "selected_profile_ids": [i["profile_id"] for i in bundle],
+        "expected_profile_hashes": {i["profile_id"]: _sha(i["contract_utf8"]) for i in bundle},
+        "expected_profile_source_hashes": {
+            i["profile_id"]: hashlib.sha256((CLONE / i["contract_path"]).read_bytes()).hexdigest() for i in bundle},
+    }
+    return _sha(json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+
+
+ODD_TEXT = 'Причина: "quoted" C:\\x\\y\n\ttab, 中文, \U0001f600, é vs e\u0301, </script>'
+
+
+def _rich_request() -> dict[str, Any]:
+    """A composition with at least two conditions and two route candidates, all reasons non-ASCII."""
+    bindings = _catalog()["composition_contract"]["role_bindings"]
+    for route in _catalog()["routes"]:
+        for role in route["roles"]:
+            request = _compose_request(route, role, matched=True, candidates=True)
+            if len(request["condition_results"]) >= 2 and len(request["route_skill_candidates"]) >= 2:
+                assert role in bindings
+                request["selection_reason"] = ODD_TEXT
+                for n, item in enumerate(request["condition_results"]):
+                    item["reason"] = f"{ODD_TEXT} condition {n}"
+                for n, item in enumerate(request["route_skill_candidates"]):
+                    item["reason"] = f"{ODD_TEXT} candidate {n}"
+                return request
+    raise AssertionError("no route/role with two conditions and two candidates in the pinned catalog")
+
+
+@pytest.fixture(scope="module")
+def rich() -> dict[str, Any]:
+    request = _rich_request()
+    omitted = {k: v for k, v in request.items() if k != "route_skill_candidates"}
+    with _runtime(CLONE) as bridge:
+        full = bridge.call_tool("aeve.profiles.compose", copy.deepcopy(request))
+        bare = bridge.call_tool("aeve.profiles.compose", copy.deepcopy(omitted))
+    assert full["status"] == bare["status"] == "AVAILABLE", (_payload(full), _payload(bare))
+    return {"request": request, "full": full, "omitted": omitted, "bare": bare}
+
+
+def _classify(result: dict[str, Any], tool: str, sent: Any) -> Any:
+    return mod_prod._normalize_outcome("aeve_tools_call", copy.deepcopy(result), tool, copy.deepcopy(sent))
+
+
+def _assert_ok_over_wire(wire, tool: str, sent: dict[str, Any], result: dict[str, Any]) -> None:
+    wire["result"] = result
+    before = len(_done("aeve_tools_call"))
+    assert _bridged(tool, sent) == result
+    assert wire["calls"][-1] == (tool, sent)
+    _assert_audited("aeve_tools_call", before, "OK")
+
+
+def _assert_unbound_over_wire(wire, tool: str, sent: dict[str, Any], result: dict[str, Any]) -> None:
+    wire["result"] = result
+    before = len(_done("aeve_tools_call"))
+    assert _bridged(tool, sent)["status"] == "UPSTREAM_ERROR"
+    assert wire["calls"][-1] == (tool, sent)
+    _assert_audited("aeve_tools_call", before, "UPSTREAM_ERROR")
+
+
+@pytest.mark.parametrize("which", ["full", "bare"])
+def test_c4_independent_digest_matches_the_real_runtime(rich, which):
+    request = rich["request" if which == "full" else "omitted"]
+    payload = _payload(rich[which])
+    assert payload["composition_sha256"] == _digest_from_producer(request, payload)
+
+
+@pytest.mark.parametrize("variant", ["as sent", "conditions reversed", "candidates omitted", "candidates empty"])
+def test_c4_genuine_matching_answer_is_unchanged_and_ok(rich, wire, variant):
+    if variant in ("as sent", "conditions reversed"):
+        sent, result = copy.deepcopy(rich["request"]), rich["full"]
+        if variant == "conditions reversed":
+            sent["condition_results"].reverse()
+            assert sent != rich["request"]
+    else:
+        sent, result = copy.deepcopy(rich["omitted"]), rich["bare"]
+        if variant == "candidates empty":
+            sent["route_skill_candidates"] = []
+    _assert_ok_over_wire(wire, "aeve.profiles.compose", sent, result)
+
+
+def test_c4_every_real_profile_and_composition_matches_its_own_request(real):
+    routes = {r["intent"]: r for r in _catalog()["routes"]}
+    wrong, composed = [], 0
+    for tool, label, res in real["sweep"]:
+        if _payload(res)["status"] != "AVAILABLE":
+            continue
+        if tool == "aeve.profile.get":
+            sent = {"profile_id": label}
+        else:
+            intent, role, matched, cand = label.split("/")
+            sent = _compose_request(routes[intent], role, matched == "True", cand == "True")
+            composed += 1
+        if _classify(res, tool, sent) != res:
+            wrong.append((tool, label))
+    assert composed > 20
+    assert not wrong, wrong[:10]
+
+
+def _other_requests(r: dict[str, Any]) -> Iterator[tuple[str, Any]]:
+    conditions, candidates = r["condition_results"], r["route_skill_candidates"]
+    c0, k0 = conditions[0], candidates[0]
+    for key in ("intent", "primary_role_id", "selection_reason"):
+        yield f"other {key}", {**r, key: r[key] + "x"}
+        yield f"no {key}", {k: v for k, v in r.items() if k != key}
+    yield "selection reason NFC/NFD differs", {**r, "selection_reason": r["selection_reason"].replace("é", "e\u0301")}
+    yield "no condition_results", {k: v for k, v in r.items() if k != "condition_results"}
+    yield "condition flipped", {**r, "condition_results": [{**c0, "matched": not c0["matched"]}, *conditions[1:]]}
+    yield "condition matched as int", {**r, "condition_results": [{**c0, "matched": 1}, *conditions[1:]]}
+    yield "condition reason", {**r, "condition_results": [{**c0, "reason": "other"}, *conditions[1:]]}
+    yield "condition id", {**r, "condition_results": [{**c0, "condition_id": "ghost"}, *conditions[1:]]}
+    yield "condition dropped", {**r, "condition_results": conditions[1:]}
+    yield "condition added", {**r, "condition_results": [*conditions, {**c0, "condition_id": "ghost"}]}
+    yield "candidates omitted", {k: v for k, v in r.items() if k != "route_skill_candidates"}
+    yield "candidates empty", {**r, "route_skill_candidates": []}
+    yield "candidate dropped", {**r, "route_skill_candidates": candidates[1:]}
+    yield "candidate added", {**r, "route_skill_candidates": [*candidates, {"skill_id": "ghost", "reason": "r"}]}
+    yield "candidate reason", {**r, "route_skill_candidates": [{**k0, "reason": "other"}, *candidates[1:]]}
+    yield "candidate id", {**r, "route_skill_candidates": [{**k0, "skill_id": "ghost"}, *candidates[1:]]}
+    yield "candidates reordered", {**r, "route_skill_candidates": candidates[::-1]}
+    yield "extra argument", {**r, "surprise": 1}
+    yield "empty arguments", {}
+    yield "arguments null", None
+    yield "arguments a list", [r]
+
+
+def test_c4_compose_answer_to_other_arguments_is_not_ok(rich):
+    wrong = [label for label, sent in _other_requests(rich["request"])
+             if _classify(rich["full"], "aeve.profiles.compose", sent).get("status") != "UPSTREAM_ERROR"]
+    assert not wrong, wrong
+
+
+@pytest.mark.parametrize("field", ["composition_sha256", "catalog_sha256"])
+def test_c4_wrong_well_formed_digest_is_not_ok(rich, wire, field):
+    result = _with_payload(rich["full"], {**_payload(rich["full"]), field: OTHER_SHA})
+    _assert_unbound_over_wire(wire, "aeve.profiles.compose", rich["request"], result)
+
+
+def test_c4_source_hashes_changed_consistently_break_the_composition_digest(rich):
+    payload = _payload(rich["full"])
+    first = {**payload["bundle"][0], "source_sha256": OTHER_SHA}
+    payload["bundle"][0] = first
+    payload["expected_profile_source_hashes"][first["profile_id"]] = OTHER_SHA
+    got = _classify(_with_payload(rich["full"], payload), "aeve.profiles.compose", rich["request"])
+    assert got["status"] == "UPSTREAM_ERROR", got
+
+
+def test_c4_echo_rewritten_to_the_sent_request_with_a_stale_digest_is_not_ok(rich):
+    sent = {**rich["request"], "intent": rich["request"]["intent"] + "x"}
+    result = _with_payload(rich["full"], {**_payload(rich["full"]), "intent": sent["intent"]})
+    assert _classify(result, "aeve.profiles.compose", sent)["status"] == "UPSTREAM_ERROR"
+
+
+@pytest.mark.parametrize("change", ["intent", "primary_role_id", "selection_reason", "condition_results",
+                                    "route_skill_candidates", "extra argument", "empty arguments"])
+def test_c4_mismatched_compose_over_the_gated_call_is_audited_non_ok(rich, wire, change):
+    sent = copy.deepcopy(rich["request"])
+    if change == "condition_results":
+        sent[change][0]["matched"] = not sent[change][0]["matched"]
+    elif change == "route_skill_candidates":
+        sent[change] = sent[change][1:]
+    elif change == "extra argument":
+        sent["surprise"] = 1
+    elif change == "empty arguments":
+        sent = {}
+    else:
+        sent[change] += "x"
+    _assert_unbound_over_wire(wire, "aeve.profiles.compose", sent, rich["full"])
+
+
+@pytest.mark.parametrize("sent", [{"profile_id": "other-profile"}, {"profile_id": MAIN_ROLE.upper()},
+                                  {"profile_id": MAIN_ROLE + " "}, {}],
+                         ids=["other", "case", "trailing-space", "empty"])
+def test_c4_profile_answer_for_another_id_is_not_ok(real, wire, sent):
+    _assert_unbound_over_wire(wire, "aeve.profile.get", sent, real["aeve.profile.get"])
+
+
+@pytest.mark.parametrize("sent", [None, [], "x"], ids=["null", "list", "string"])
+def test_c4_profile_answer_without_an_arguments_object_is_not_ok(real, sent):
+    assert _classify(real["aeve.profile.get"], "aeve.profile.get", sent)["status"] == "UPSTREAM_ERROR"

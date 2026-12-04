@@ -528,3 +528,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the cancel test waited for any `done` record of the tool, so an older test's record satisfied it; it failed once on the merged branch and could also pass without looking at its own call.
 - **Root cause**: no correlation between the assertion and the operation under test. Layer that missed it: test author, earlier reviews; caught by the post-merge test run.
 - Rule next time: an assertion on a shared log selects its record by the identifier of the operation the test started.
+
+## 2026-12-04 -- A strict check was added beside a permissive fallback
+- **Kind**: FAILURE
+- **Facts**: S7 added per-tool success contracts but checked only field types, left the older COMPLETE branch able to accept what the contract rejected, and did not compare an answer with its request. External review found two MAJOR; the tester found the request binding gap afterwards.
+- **Root cause**: the author described the new success path instead of listing every path that can end in OK. Layer that missed it: author and the internal code review; caught by GPT-PM and tests.
+- Rule next time: when tightening a success classification, enumerate every path to success and require identity of tool and request on each.
