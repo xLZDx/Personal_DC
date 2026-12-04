@@ -139,7 +139,7 @@ def diff_exclusions(top: Path, name_status: str) -> tuple[list[str], list[str], 
         entries.append(names)
         try:
             for name in names:
-                policy.refuse_content(top / name)
+                policy.refuse_content(top / name, as_file=True)
         except PermissionError:
             refused.update(dict.fromkeys(names))
     excludes = [f":(top,exclude,literal){name}" for name in refused]

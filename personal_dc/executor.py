@@ -148,10 +148,13 @@ def run(executable: str, args: list[str], cwd: str | Path, timeout: int = 120,
         return result
     except subprocess.TimeoutExpired as exc:
         record("command", "TIMEOUT", executable=exe, args=safe_args, cwd=str(safe_cwd), timeout=timeout)
+        stdout, stderr = ((item.decode("utf-8", errors="replace") if full_output and isinstance(item, bytes)
+                           else item if isinstance(item, str) else "")
+                          for item in (exc.stdout, exc.stderr))
         return {
             "exit_code": None,
-            "stdout": (exc.stdout or "")[-MAX_CAPTURE:] if isinstance(exc.stdout, str) else "",
-            "stderr": (exc.stderr or "")[-MAX_CAPTURE:] if isinstance(exc.stderr, str) else "",
+            "stdout": stdout if full_output else stdout[-MAX_CAPTURE:],
+            "stderr": stderr[-MAX_CAPTURE:],
             "duration_s": round(time.monotonic() - started, 3),
             "timeout": True,
         }

@@ -209,22 +209,24 @@ def _enumerate_links(path: Path) -> list[Path]:
 
 
 def is_client_settings(path: Path) -> bool:
-    """Agent client settings and credential files. Other files in agent folders (agents, commands) are not."""
+    """Agent client settings and credential files, matched directly inside an agent folder (and their copies
+    named after them). Other files there or deeper (agents, commands, worktree sources) are not."""
     parts = [part.casefold() for part in path.parts]
     name = parts[-1] if parts else ""
     if name.startswith((".claude.json", ".credentials")):
         return True
-    agents = AGENT_DIR_COMPONENTS & set(parts[:-1])
-    if not agents:
+    folder = parts[-2] if len(parts) > 1 else ""
+    if folder not in AGENT_DIR_COMPONENTS:
         return False
-    return bool(_AGENT_PRIVATE.match(name)) or (".codex" in agents and name.startswith("config.toml"))
+    return bool(_AGENT_PRIVATE.match(name)) or (folder == ".codex" and name.startswith("config.toml"))
 
 
-def refuse_sensitive_read(path: Path) -> None:
+def refuse_sensitive_read(path: Path, *, as_file: bool = False) -> None:
     """Refuse reading gateway state, agent / cloud / SSH settings and credential stores.
 
     ``path`` must already be resolved by ``Policy.resolve_path``. Used by every dedicated tool that reads file
-    contents. Every hard link name of the file is checked.
+    contents. Every hard link name of the file is checked. ``as_file`` judges the name as a file's even when a
+    folder is there now (a name listed by git).
     """
     _home, local, _roaming = _user_dirs()
     folders = [local / "Personal_DC", local / "Personal_DC_V2", local / "Personal_DC_Ext",
@@ -233,8 +235,23 @@ def refuse_sensitive_read(path: Path) -> None:
         if _under_any(item, folders) or _is_packaged_claude(item, local):
             raise PolicyError("SENSITIVE_LOCATION_READ_REFUSED")
         name = item.name.casefold()
-        if (name in SENSITIVE_STORE_NAMES or name.endswith(".env") or is_client_settings(item)) and not item.is_dir():
+        secret = name in SENSITIVE_STORE_NAMES or name.endswith(".env") or is_client_settings(item)
+        if secret and (as_file or not item.is_dir()):
             raise PolicyError("SENSITIVE_FILE_READ_REFUSED")
+
+
+# Set while the entries of a folder that is moved or renamed are checked: an existing "*.env" file travels with
+# its folder, neither replaced nor removed. Every other write rule still applies.
+_MOVING_FOLDER: ContextVar[bool] = ContextVar("pdc_moving_folder", default=False)
+
+
+@contextlib.contextmanager
+def moving_folder_entries() -> Iterator[None]:
+    token = _MOVING_FOLDER.set(True)
+    try:
+        yield
+    finally:
+        _MOVING_FOLDER.reset(token)
 
 
 # The v1 file-tool destination rules below are skipped only while the extension, which has its own owner
@@ -330,15 +347,15 @@ class Policy:
         self.refuse_protected(path, write=write, requested=requested)
         return path
 
-    def refuse_content(self, path: Path) -> None:
+    def refuse_content(self, path: Path, *, as_file: bool = False) -> None:
         """Refuse a file whose content must not leave it (no allowed-roots test: git names files by repository).
         The name as given is judged too: a link called ``.env`` stays refused whatever it points to."""
         lexical = Path(os.path.abspath(path))
         self._refuse_name(lexical, False)
-        refuse_sensitive_read(lexical)
+        refuse_sensitive_read(lexical, as_file=as_file)
         resolved = path.resolve(strict=False)
         self.refuse_protected(resolved, write=False)
-        refuse_sensitive_read(resolved)
+        refuse_sensitive_read(resolved, as_file=as_file)
 
     def refuse_protected(self, path: Path, *, write: bool, requested: Path | None = None) -> None:
         """The protected-path rules for a resolved ``path`` and for every other hard link name of that file."""
@@ -372,7 +389,8 @@ class Policy:
         if write and self.is_agent_or_startup_path(path):
             raise PolicyError("AGENT_OR_STARTUP_LOCATION_PROTECTED")
         # A new "*.env" file may be created; an existing one, which cannot be read, is not replaced or removed.
-        if write and path.name.casefold().endswith(".env") and os.path.lexists(path) and not path.is_dir():
+        if (write and not _MOVING_FOLDER.get() and path.name.casefold().endswith(".env") and os.path.lexists(path)
+                and not path.is_dir()):
             raise PolicyError("EXISTING_ENV_FILE_PROTECTED")
 
     def is_protected_name(self, raw_name: str) -> bool:

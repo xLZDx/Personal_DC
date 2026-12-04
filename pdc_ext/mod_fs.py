@@ -26,7 +26,7 @@ from .scope import (NAMESPACE_LOCK, _on_c_drive, copy_file_new, deny_c_delete, e
 
 import personal_dc.server as v1
 from personal_dc.policy import (AGENT_DIR_COMPONENTS, CREDENTIAL_SUFFIXES, Policy, PolicyError, batch_checks,
-                                extension_mediated, refuse_sensitive_read)
+                                extension_mediated, moving_folder_entries, refuse_sensitive_read)
 from dc_v2 import binary_transfer as bt
 
 MAX_SEARCH = 2000
@@ -247,12 +247,13 @@ def fs_move(source: str, destination: str, overwrite: bool = False, approval_id:
             _check_moved(src, dst)
             if src.is_dir() and not is_link(src):
                 # PM-S1-03-R2: a directory move carries every descendant; refuse when the walk skipped anything.
-                for directory, files, refused in scoped_walk(src, write=True):
-                    checkpoint()
-                    if refused:
-                        raise ValueError("MOVE_REFUSED_PROTECTED_OR_LINK")
-                    for item in (directory, *files):
-                        _check_moved(item, dst / item.relative_to(src))
+                with moving_folder_entries():
+                    for directory, files, refused in scoped_walk(src, write=True):
+                        checkpoint()
+                        if refused:
+                            raise ValueError("MOVE_REFUSED_PROTECTED_OR_LINK")
+                        for item in (directory, *files):
+                            _check_moved(item, dst / item.relative_to(src))
             dst.parent.mkdir(parents=True, exist_ok=True)
             if os.path.lexists(dst):
                 if not replace:

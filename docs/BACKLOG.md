@@ -154,3 +154,17 @@
 - **Finding:** `dc_v2/winops/process_tools.py` checks the staged set of a native git call only when the call is trusted or approvals are waived, so an approved `git add .` can stage a nested secret. Two items of the last run are unexplained: (1) in `tests_ext/test_ext71_git_write_protection.py`, with `CLAUDE_CONFIG_DIR` set to the repository itself, the git read tools now exclude all files (this follows the read rule; the older test expects the diff); (2) an approved commit through a junction returned `GIT_WORKTREE_OUTSIDE_ALLOWED_ROOTS` once, and `_git_containment_risk` hides the cause.
 - **Recommended action:** probe the staged set after the approval and before the launch; decide the expected read result for a relocated config folder; report the exception type from the containment check.
 - **Acceptance:** an approved native `git add .` with a nested secret is refused, and both unexplained items have a recorded cause.
+
+## BL-22 — A repository-level .mcp.json is not classified as client settings
+
+- **State:** Open. Sprint S9 (2026-12-04), found by a read-only review (from reading the code).
+- **Finding:** `is_client_settings` matches names inside agent folders and the `.claude.json` and `.credentials` prefixes, so a `.mcp.json` at a repository root, which can carry server environment values, is read, diffed and staged like any file.
+- **Recommended action:** decide whether it is refused for reading and staging, given the owner's broad-access requirement.
+- **Acceptance:** a test shows the decided behaviour, or the decision to accept it is recorded.
+
+## BL-23 — The filtered git diff can pair renames differently from the listing
+
+- **State:** Open. Sprint S9 (2026-12-04), found by a read-only review (from reading the code).
+- **Finding:** the diff that runs with exclude pathspecs can detect renames differently from the `--name-status` listing; `verify_diff` then sees an unlisted patch header and refuses the whole diff (fails closed, nothing leaks).
+- **Recommended action:** derive the allowed headers from a listing taken with the same pathspecs, still refusing any protected name.
+- **Acceptance:** a test with such a change set returns the diff of the ordinary files.

@@ -654,3 +654,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the code-reviewer inferred from truncated test output that `.env` leaked into `git diff`; the session told the operator so and that the security review had missed the leak. A reproduction showed the file was `.claude/settings.json`, exactly the gap the security review had reported as MAJOR.
 - **Root cause**: the reviewer marked it as an inference and the session dropped that mark and did not compare the two reports. Layer that missed it: author.
 - Rule next time: keep a reviewer's "inferred" mark when relaying a finding, and reconcile two reports on the same path before drawing a conclusion.
+
+## 2026-12-04 -- A widened refusal rule blocked ordinary files
+- **Kind**: SHORTCOMING
+- **Facts**: the client-settings rule written for staging was reused for reading and refused ordinary source under any agent folder ancestor, including worktrees inside `.claude`.
+- **Root cause**: the pattern had no limit on depth and was reused for a wider purpose without rechecking what else it matches. Layer that missed it: author; caught by code review.
+- Rule next time: before reusing a refusal pattern for another operation, list ordinary paths it would newly refuse.

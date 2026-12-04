@@ -120,9 +120,19 @@ def _git(p: Path, args: list[str], *, timeout: float = 60, network: bool = False
                     env_drop_prefixes=("GIT_",), **io)
 
 
+# Largest git output that is loaded into memory to be checked.
+MAX_GIT_OUTPUT = 32 * 1024 * 1024
+
+
+def _within_limit(res: dict[str, Any]) -> None:
+    if res.get("stdout_over_limit"):
+        raise ValueError(f"GIT_OUTPUT_TOO_LARGE: {res['stdout_bytes']} bytes, limit {MAX_GIT_OUTPUT}")
+
+
 def _git_names(p: Path, args: list[str]) -> tuple[dict[str, Any], str]:
     """A git listing with complete output: (result with the usual bounded text stdout, the whole text)."""
-    res = _git(p, args, binary_stdout=True)
+    res = _git(p, args, binary_stdout=True, max_binary=MAX_GIT_OUTPUT)
+    _within_limit(res)
     raw = res.get("stdout", b"")
     text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
     if "stdout" in res:
@@ -152,8 +162,12 @@ def project_git_diff(project: str, staged: bool = False, max_chars: int = 40000)
     if excluded and not allowed:
         result = {**res, "stdout": "", "stdout_bytes": 0}
     else:
-        result = _git(p, [*args, "--", *excludes] if excludes else args, binary_stdout=True)
-        if "stdout" in result:  # verified complete, then bounded
+        result = _git(p, [*args, "--", *excludes] if excludes else args, binary_stdout=True,
+                      max_binary=MAX_GIT_OUTPUT)
+        if result.get("timed_out") or result.get("exit_code", 0) != 0:  # incomplete: nothing is returned
+            result.update(stdout="", stdout_bytes=0)
+        elif "stdout" in result:  # verified complete, then bounded
+            _within_limit(result)
             data, limit = result["stdout"], max(1000, min(int(max_chars), 200_000))
             verify_diff(data.decode("utf-8", errors="replace"), allowed)
             result["stdout"] = data[:limit].decode("utf-8", errors="replace")

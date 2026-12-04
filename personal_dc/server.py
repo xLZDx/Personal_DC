@@ -166,11 +166,19 @@ def list_directory(path: str, limit: int = 250) -> list[dict[str, Any]]:
     return result
 
 
+def _content_path(policy: Policy, raw: str) -> Path:
+    """Resolve a file whose content a tool reads. The requested spelling is judged too: resolving a junctioned
+    ``.claude`` folder loses the name that marks its settings."""
+    safe = policy.resolve_path(raw)  # first: it rejects unsafe syntax before any filesystem call
+    refuse_sensitive_read(Path(os.path.abspath(os.path.expanduser(str(raw)))))
+    refuse_sensitive_read(safe)
+    return safe
+
+
 @_tool(READ_ONLY)
 def read_text_file(path: str, max_chars: int = 30000) -> dict[str, Any]:
     """Read a UTF-8 text file inside allowed roots with a bounded response."""
-    safe = Policy().resolve_path(path)
-    refuse_sensitive_read(safe)
+    safe = _content_path(Policy(), path)
     if not safe.is_file():
         raise FileNotFoundError(str(safe))
     if safe.stat().st_size > 10 * 1024 * 1024:
@@ -195,8 +203,7 @@ _H3_SOURCE_FORMATS = {".pdf": "pdf", ".csv": "csv", ".xlsx": "xlsx",
 
 
 def _stable_source_bytes(path: str) -> tuple[Path, bytes, str, str]:
-    safe = Policy().resolve_path(path)
-    refuse_sensitive_read(safe)
+    safe = _content_path(Policy(), path)
     file_format = _H3_SOURCE_FORMATS.get(safe.suffix.casefold())
     if file_format is None or not safe.is_file():
         raise ValueError("UNSUPPORTED_H3_SOURCE_FILE")
@@ -658,7 +665,10 @@ def project_git_diff(project: str, staged: bool = False, max_chars: int = 40000)
         result = {**listing, "stdout": ""}
     else:
         result = query("git", [*args, "--", *excludes] if excludes else args, cwd)
-        verify_diff(result.get("stdout", ""), allowed)
+        if result["exit_code"] != 0:  # timed out or failed: incomplete output is not returned
+            result["stdout"] = ""
+        else:
+            verify_diff(result.get("stdout", ""), allowed)
     if excluded:
         result["excluded_protected_paths"] = excluded
     text = result.get("stdout", "").replace("\r\n", "\n")
@@ -897,8 +907,7 @@ def ssh_run(host: str, command: str, timeout: int = 120) -> dict[str, Any]:
 def ssh_upload(host: str, local_path: str, remote_path: str, overwrite: bool = False, timeout: int = 600) -> dict[str, Any]:
     """Copy one local file (inside the allowed roots) to an allowlisted SSH host with scp."""
     policy = Policy()
-    local = policy.resolve_path(local_path)
-    refuse_sensitive_read(local)
+    local = _content_path(policy, local_path)
     if not local.is_file():
         raise ValueError("local_path must be an existing file.")
     check_remote_path(remote_path)
