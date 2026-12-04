@@ -48,3 +48,24 @@
 - **Recommended action:** No Personal DC action. Keep the ERP test tunnel intact; do not stop or reconfigure it as part of Personal DC recovery.
 - **Owner:** Technical/system owner is `ERP_MCP_Lane_Autostart` and its `start_lane.ps1` launcher. No separate human owner is recorded; none is needed for the completed Personal DC work.
 - **Acceptance:** Met: the process is identified as the ERP test IdP tunnel, separate from Personal DC, with its registered launcher and lifecycle contract documented.
+
+## BL-06 — The AEVE bridge keeps answering from a cached root that has vanished
+
+- **State:** Open. Found in the sprint S6 review (2026-12-03); existing behaviour.
+- **Finding:** `AeveBridge` caches the initialized server and root until the backend restarts, so a `COMPLETE` catalog does not prove that the configured `AEVE` alias is usable.
+- **Recommended action:** On each call, check that the cached root still exists and equals the configured alias; fail closed otherwise.
+- **Acceptance:** A test removes or retargets the root after initialization and the next call reports a distinct error instead of `COMPLETE`.
+
+## BL-07 — AEVE initialization errors are masked
+
+- **State:** Open. GPT-PM finding PM-S6-05 (MINOR).
+- **Finding:** Different initialization failures reach the caller as `AEVE_RUNTIME_INITIALIZE_FAILED`, which hid that the configured folder was missing.
+- **Recommended action:** Return a bounded reason code (missing root, pin mismatch, path refused) without paths or source content.
+- **Acceptance:** A test per cause observes its own reason code.
+
+## BL-08 — Confirm the new AEVE root after the next production restart
+
+- **State:** Open. GPT-PM finding PM-S6-04 (MINOR). `NOT_RUN`: no production restart was done in sprint S6.
+- **Finding:** The running backend still answers from the cached root `D:\AEVE_runtime\6787c8db`, where a copy of the clone is kept for that reason.
+- **Recommended action:** After the next restart, call bridged `aeve_tools_list` and require `project_root` to equal `D:\Repo\AEVE_runtime\6787c8db`; only then remove the copy.
+- **Acceptance:** The recorded response shows the new root and `COMPLETE`.

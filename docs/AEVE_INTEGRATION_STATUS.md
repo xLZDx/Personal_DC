@@ -107,6 +107,8 @@ remediation, which has not yet been retested.
 The security review also found that the HTTP tools do not authenticate individual callers; source
 and memory tools therefore remain hidden until that boundary is addressed.
 
+> 2026-12-03 (PDC-AEVE-01): the `D:\Temp\AEVE-clean-runtime-6787c8db` snapshot no longer exists; the `AEVE` alias now names `D:\Repo\AEVE_runtime\6787c8db`.
+
 Implementation state: source/config edits are local and uncommitted on the existing `main` branch;
 no branch was created. A fresh stdio MCP process exposed `aeve_tools_list` and `aeve_tools_call`,
 listed eight filtered AEVE tools, and returned `AVAILABLE` from `aeve.routes.list`. The live
