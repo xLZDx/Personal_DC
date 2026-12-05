@@ -672,3 +672,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: to keep repositories deletable the delete walk replaced the full write check inside `.git` with a name check, which also dropped the refusals that depend on location. Found by the push-gate review after the full-sprint review had approved.
 - **Root cause**: one check carried two kinds of rules and the exception was written for one of them. Layer that missed it: author and earlier reviews.
 - Rule next time: when an exception skips a shared check, list every rule that check enforced and keep the ones the exception was not meant to lift.
+
+## 2026-12-05 -- An exemption matched a folder name instead of a place
+- **Kind**: SHORTCOMING
+- **Facts**: the delete walk skipped any folder called `objects`, `refs` or `logs` inside `.git`, wider than the accepted exemption. Found by security review.
+- **Root cause**: the exemption was written on the name alone. Layer that missed it: author.
+- Rule next time: write an exemption on the exact location it was accepted for, not on a name.

@@ -298,6 +298,12 @@ def _protected_in_git(policy: Policy, name: str) -> bool:
             or name in AGENT_DIR_COMPONENTS or name in policy.protected_components - {".git"})
 
 
+def _is_git_dir(directory: Path) -> bool:
+    """``.git`` itself or a submodule folder directly in ``.git/modules``: the places of git's data folders."""
+    names = [part.casefold() for part in directory.parts[-3:]]
+    return names[-1:] == [".git"] or names[:2] == [".git", "modules"]
+
+
 @batch_checks()
 def _refuse_protected_below(root: Path) -> None:
     """Before a folder is deleted: no entry below it may be protected. A link is judged by its own name (the
@@ -325,7 +331,7 @@ def _refuse_protected_below(root: Path) -> None:
                     if in_git and (_protected_in_git(policy, name)
                                    or (name.endswith(".env") and not entry.is_dir(follow_symlinks=False))):
                         refused.append(str(child))
-                    elif not is_link(child) and entry.is_dir(follow_symlinks=False)                             and not (in_git and name in GIT_DATA_DIRS):
+                    elif not is_link(child) and entry.is_dir(follow_symlinks=False)                             and not (name in GIT_DATA_DIRS and _is_git_dir(directory)):
                         stack.append((child, True))
                     continue
                 if is_link(child):

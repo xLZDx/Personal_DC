@@ -689,3 +689,7 @@ Durable decisions and evidence only. Newest entries at the bottom. Full per-comm
 ## 2026-12-05 -- S9: push-gate review asked for changes on 94ebffc
 * **Evidence:** the full-sprint review a9c488b7-9164-4ede-b38e-700371b5e0de approved 94ebffc; the push-gate review ba4d4330-3786-4397-be2c-090f186d8675 of the same head returned CHANGES_REQUESTED with 1 MAJOR (PM-S9-06): folder delete checked only names inside `.git`, so a credential store relocated there could be recycled. Confirmed by reading `pdc_ext/mod_fs.py` and `personal_dc/policy.py`. A first push-gate attempt from the scratch worktree did not run: that path has no PM Bridge project binding; running it from the project folder worked.
 * **Decision:** every entry the delete walk inspects at or inside `.git` is also checked against the location-based refusals; git's own data folders stay uninspected below their top (BL-20). The push waits for a new approval of the new head. Behaviour at the new head was not checked by a run.
+
+## 2026-12-05 -- S9: git data folders are skipped only where git keeps them
+* **Evidence:** security-reviewer on d55a7eb, reading only: the push-gate finding is closed; 0 BLOCKER, 0 MAJOR, 1 MINOR: `objects`, `refs` and `logs` were skipped at any depth inside `.git`.
+* **Decision:** the skip applies only directly in `.git` or in a folder directly in `.git/modules`; elsewhere they are inspected. Behaviour was not checked by a run.
