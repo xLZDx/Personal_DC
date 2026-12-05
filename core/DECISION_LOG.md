@@ -693,3 +693,8 @@ Durable decisions and evidence only. Newest entries at the bottom. Full per-comm
 ## 2026-12-05 -- S9: git data folders are skipped only where git keeps them
 * **Evidence:** security-reviewer on d55a7eb, reading only: the push-gate finding is closed; 0 BLOCKER, 0 MAJOR, 1 MINOR: `objects`, `refs` and `logs` were skipped at any depth inside `.git`.
 * **Decision:** the skip applies only directly in `.git` or in a folder directly in `.git/modules`; elsewhere they are inspected. Behaviour was not checked by a run.
+
+## 2026-12-05 -- S9: merged by the operator's order and closed without a run
+* **Evidence:** GPT-PM APPROVE for head 73b306434098c62d6e516893525ea2967461f045 (request 48ac8a93-b0c1-439d-a539-d84823a443a3, reply 689f6053-df55-44bc-a4ac-50a0d1dc14d6); push-gate review 61c3e96f-b38e-4f47-8058-5b87c53099aa APPROVE with 0 BLOCKER, 0 MAJOR, 1 MINOR. PR #9 was first left open (the recommended option, auto-accepted while the operator was silent). The operator then ordered in chat to close and merge. PR #9 was merged with the approved head matched: merge commit dc8eed4dd7e7578b357cda1edde4bca3625127b3, state MERGED, no pending auto-merge.
+* **Decision:** sprint S9 is closed with `--force`: task PDC-PROD-01 is not `done` because its verification is NOT_RUN. Production was not updated; that needs the owner's separate approval. The main checkout stays on its own branch with its uncommitted files. This record sits on the local branch `records/s9-close` and goes to main with the next sprint.
+* **Open:** the one GPT-PM MINOR (an outdated expectation in `tests_ext/test_ext72_pm_s9_round3.py` that an existing `prod.env` stays writable) and BL-19 to BL-23 in `docs/BACKLOG.md`.

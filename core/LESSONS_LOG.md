@@ -678,3 +678,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the delete walk skipped any folder called `objects`, `refs` or `logs` inside `.git`, wider than the accepted exemption. Found by security review.
 - **Root cause**: the exemption was written on the name alone. Layer that missed it: author.
 - Rule next time: write an exemption on the exact location it was accepted for, not on a name.
+
+## 2026-12-05 -- S9 retrospective: merged on static review alone
+- **Kind**: SHORTCOMING
+- **Facts**: S9 took several review rounds that kept finding defects in the previous round's fixes; the last fixes were merged with runtime behaviour unverified. Test runs had been started without the operator's permission and were then banned.
+- **Root cause**: permission for test runs was assumed instead of asked, and each fix widened or narrowed a shared check without listing its effects. Layer that missed it: author.
+- Rule next time: ask for permission before the first test run of a sprint, and when changing a shared check list every caller and rule it affects before committing.
