@@ -684,3 +684,8 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: S9 took several review rounds that kept finding defects in the previous round's fixes; the last fixes were merged with runtime behaviour unverified. Test runs had been started without the operator's permission and were then banned.
 - **Root cause**: permission for test runs was assumed instead of asked, and each fix widened or narrowed a shared check without listing its effects. Layer that missed it: author.
 - Rule next time: ask for permission before the first test run of a sprint, and when changing a shared check list every caller and rule it affects before committing.
+
+## 2026-12-05 -- Production updated with one brief interruption
+- **Kind**: SUCCESS
+- **Facts**: both runtimes moved to the merged commit; the tunnel was ready again about 20 seconds after the backend was stopped, and the extension restarted just before that.
+- **Why it worked**: the backup was verified and the imports checked before anything stopped, the old extension copy was kept for rollback, and only the backend child was stopped so the existing supervisor did the restart.
