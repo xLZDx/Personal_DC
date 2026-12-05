@@ -321,6 +321,7 @@ def _refuse_protected_below(root: Path) -> None:
             name = entry.name.casefold()
             try:
                 if in_git or name == ".git":
+                    policy.refuse_protected_location(child)  # a credential store may be relocated into .git
                     if in_git and (_protected_in_git(policy, name)
                                    or (name.endswith(".env") and not entry.is_dir(follow_symlinks=False))):
                         refused.append(str(child))

@@ -666,3 +666,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the staging tool accepted exit code 1 as "an ignored path was named"; the job runner also exits 1 when it kills a process on timeout, so a partial listing passed.
 - **Root cause**: the exit code was read without the timeout flag. Layer that missed it: author and two earlier reviews.
 - Rule next time: before accepting a nonzero exit code as harmless, check that the process was not killed.
+
+## 2026-12-05 -- An exception walked past the location rules together with the name rules
+- **Kind**: FAILURE
+- **Facts**: to keep repositories deletable the delete walk replaced the full write check inside `.git` with a name check, which also dropped the refusals that depend on location. Found by the push-gate review after the full-sprint review had approved.
+- **Root cause**: one check carried two kinds of rules and the exception was written for one of them. Layer that missed it: author and earlier reviews.
+- Rule next time: when an exception skips a shared check, list every rule that check enforced and keep the ones the exception was not meant to lift.

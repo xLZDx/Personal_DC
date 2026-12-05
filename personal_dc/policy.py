@@ -415,6 +415,14 @@ class Policy:
         targets.extend(base / "git" for base in _env_paths("XDG_CONFIG_HOME"))
         return _under_any(path, targets)
 
+    def refuse_protected_location(self, path: Path) -> None:
+        """The write refusals that depend on where ``path`` is, not on its name (relocated credential stores,
+        gateway state and control folders). For entries inside ``.git``, whose name rules are checked apart."""
+        guarded = [*self.internal_protected, *self.write_protected, *self.state_write_protected,
+                   *self.system_write_protected]
+        if _under_any(path, guarded) or self.is_agent_or_startup_path(path):
+            raise PolicyError("PROTECTED_LOCATION")
+
     def is_internal_path(self, raw: str | Path) -> bool:
         """Identify service-owned state so directory listings never expose its contents."""
         path = Path(raw).expanduser().resolve(strict=False)
