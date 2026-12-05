@@ -34,8 +34,9 @@ def test_f2_path_outside_fs_roots_refused(owner_store, workdir):
 
 def test_f2_default_scope_refuses_system_drive_paths(owner_store):
     win = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "win.ini"
-    with pytest.raises(REFUSAL):
-        fs_path(str(win))
+    with pytest.raises(REFUSAL) as ei:
+        fs_path(str(win), write=True)  # resolve only: nothing is written
+    assert "PROTECTED_WINDOWS_LOCATION" in str(ei.value)
 
 
 def test_f2_path_in_extension_state_refused(owner_store):

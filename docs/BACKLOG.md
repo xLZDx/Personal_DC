@@ -70,6 +70,41 @@
 - **Recommended action:** After the next restart, call bridged `aeve_tools_list` and require `project_root` to equal `D:\Repo\AEVE_runtime\6787c8db`; only then remove the copy.
 - **Acceptance:** The recorded response shows the new root and `COMPLETE`.
 
+## BL-10 — Register the extension tasks with Normal priority
+
+- **State:** Open. The live tasks were set to priority 4 by hand on 2026-12-03.
+- **Finding:** The registration procedure leaves the Task Scheduler default (7, BelowNormal), so a re-registration brings the slowdown back.
+- **Recommended action:** Set priority 4 wherever the extension tasks are registered and document it.
+- **Acceptance:** A test or recorded query shows priority 4 after a fresh registration.
+
+## BL-11 — Residual write routes around the v1 protected list
+
+- **State:** Open. Found by functional-test-reviewer in sprint S9 (2026-12-03).
+- **Finding:** command and process execution tools can write anywhere by running code (launch approval is off by default; unmediated execution is what the owner asked for). `deployment_apply` install_dir and the 1C `.vrd` repair and rollback writes use their own root lists; a junction inside a protected folder that points outside resolves outside and is accepted; 8.3 short-name variants were not testable on this host.
+- **Recommended action:** Route the remaining file-writing tools through the shared protected list; record execution tools as outside the path boundary unless a dedicated backend account is introduced.
+- **Acceptance:** A test per route shows the refusal, or the limitation is recorded in the user guide.
+
+## BL-12 — Isolate the H3 evidence tests and fix the baseline lifecycle failures
+
+- **State:** Open. Found in sprint S9 (2026-12-03).
+- **Finding:** `tests/test_h3_pdf_evidence.py` redirects the H3 state but not the manifest key; some `tests_phase03/test_binary_transfer.py` tests use the real audit state. Three `tests_winops/test_process_lifecycle.py` tests fail on origin/main in this agent shell.
+- **Recommended action:** Add a state-isolating fixture; run the lifecycle tests outside a parent job and diagnose.
+- **Acceptance:** The tests leave the real state folders untouched without environment overrides; the lifecycle file passes or has a recorded cause.
+
+## BL-13 — Items left after the S9 review fixes
+
+- **State:** Open. Review round 1 of sprint S9 (2026-12-03).
+- **Finding:** the global lock is held during a 1 GiB publish; a retry after a lost finish reply gets `UPLOAD_NOT_FOUND`; interrupted publishes and H3 writes can leave temp or `.corrupt-*` files that nothing sweeps; extension `mod_fs` upload metadata keeps the temp name; large H3 reads have no concurrency limit and receipt issue re-reads sources under the H3 lock; `project_git_diff` can print tracked content that a direct read refuses; `ssh_download` to a new C: path leaves a window before scp writes; git tools can still switch or commit in the production checkout; extension search, checksum, copy and archive tools do not apply the new read refusals; Python installations on other drives are not covered. A local path spelled `./~name` is read as a home reference by every v1 file tool (pathlib drops the leading `./`), the same as before this sprint. A junctioned agent settings folder written through its target path is not matched. A rewrite through a memory mapping that outlives every file handle may keep the download digest cache valid. When a writer has frozen the timestamps, chunks requested out of order after the last one may still carry the older cached digest (from reading the code, not tested). Review round 2 added: a junctioned PowerShell folder under a redirected Documents folder is not matched when written through its target path; queued `h3_pdf_read` calls can hold the shared worker threads for up to 25 s each; the isolated PDF parser cannot start when the server runs from a virtual environment (its job allows one active process, and `pypdf` is installed only in user site-packages). While another program holds a file open for writing, every download chunk hashes the whole file again, so a very large file in that state is practically not downloadable (availability only). Not covered by the relocated key-file list: `NETRC`, `PGPASSFILE`, `AZURE_FEDERATED_TOKEN_FILE`, `AZURE_CLIENT_CERTIFICATE_PATH`, `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`, `NPM_CONFIG_USERCONFIG`, `PIP_CONFIG_FILE`. `git add` of a folder checks the folder and not each file below it. This includes `git_stage_paths` with `.`, which stages a non-ignored `.env`; the approval-free `git add` in `dc_v2` has no protected-path check at all (from reading the code). `dc_v2/policy.py` keeps its own shorter protected-name list.
+- **Recommended action:** take these in a follow-up sprint, extension read refusals first.
+- **Acceptance:** each item has a test or a recorded decision to accept it.
+
+## BL-14 — A 0.22 s production-call deadline test fails under full CPU load
+
+- **State:** Open. Seen in sprint S7 (2026-12-04).
+- **Finding:** `tests_ext/test_ext43_gptpm_s4_fixes.py::test_h_call_production_terminates_within_deadline[c_body_dribbled-0.22-as_shipped]` failed twice while the CPU was at 100% (another test run in parallel). The same file then passed 159 of 159 on the same HEAD after the competing run was stopped.
+- **Recommended action:** give the case a margin that survives a loaded machine, or mark it as timing-sensitive and run it alone.
+- **Acceptance:** the case passes repeatedly during a parallel test run, or the sensitivity is documented next to the test.
+
 ## BL-15 — Non-AEVE bridged answers are compared less strictly
 
 - **State:** Open. code-reviewer MINOR on S7 head 6966bde (2026-12-04). Reachable only from a producer that is not the genuine production backend.
@@ -84,3 +119,52 @@
 - **Recommended action:** have the fake record an early close, or report the accepted connections in the assertion. This changes a protected test and needs the owner's approval.
 - **Acceptance:** the case passes repeatedly under load, or the cause is shown to be a product defect and fixed.
 - **Comparison (2026-12-04):** on `main` 6195bef the same short-deadline family fails under load (`a_headers_never_sent-0.22` and the finished-calls leak case), so the sensitivity predates S7. Likely fixes are test-side: a warm-up call, recording an early peer close in the fake, waiting for `calls()` before asserting.
+
+## BL-17 — The real-child kill case fails on main
+
+- **State:** Open. Seen in sprint S9 (2026-12-04).
+- **Finding:** `tests_ext/test_ext17_gptpm_round3.py::test_r3_27_real_child_killed_by_identity` fails 3 of 3 on `sprint/s9`, on `7c43b66` and on `origin/main` 907059d: the child is listed as `gone_or_reused` and another process as `terminated`. A possible cause is a descendant killed first; not proven.
+- **Recommended action:** identify the descendant, then fix the kill order or the test; changing the test needs the owner's approval.
+- **Acceptance:** the case passes repeatedly, or the cause is recorded as a product defect and fixed.
+
+## BL-18 — A 0.5 s slow-headers deadline case is intermittent on main
+
+- **State:** Open. Seen in sprint S9 (2026-12-04).
+- **Finding:** `tests_ext/test_ext43_gptpm_s4_fixes.py::test_a_slow_headers_total_exceeds_deadline_though_each_read_is_short` returned `UPSTREAM_DOWN/TIMEOUT` once in the full run; isolated it passed 3 of 3 on S9 and `7c43b66` and 2 of 3 on `origin/main`. Same family as BL-14 and BL-16.
+- **Recommended action:** handle with BL-16.
+- **Acceptance:** same as BL-16.
+
+## BL-19 — A refused commit probe leaves the secret blob in the object store
+
+- **State:** Open. Sprint S9 (2026-12-04), confirmed by a probe of the implementation-engineer.
+- **Finding:** a refused `commit -a` through the `dc_v2` guard still writes the secret's content as an unreferenced object into the repository's `.git/objects`. It is in no ref or index and a push does not send it.
+- **Recommended action:** give the probe a temporary `GIT_OBJECT_DIRECTORY` with the real store as an alternate.
+- **Acceptance:** a test shows no new object in the real store after a refused probe.
+
+## BL-20 — Limits of the S9 round-three protections
+
+- **State:** Open. Sprint S9 (2026-12-04).
+- **Finding:** races remain between each check and the following operation (staged file content, a hard link made after the check, a file recreated after a probe); under an active writer a download can be a torn view whose bytes still match the reported digest; recursive search, copy and folder deletion are slow on large trees (about 30 ms per entry in the existing walk); `objects`, `refs` and `logs` inside a `.git` below a deleted folder are not inspected; `dc_v2` `git show`, `log` and `diff` through command tools can still print secrets; Docker compose `env_file` and bind checks do not apply the read rules.
+- **Recommended action:** take the speed of the walk first, then the remaining read routes.
+- **Acceptance:** each item has a test or a recorded decision to accept it.
+
+## BL-21 — An untrusted native git call is not probed when approvals are required
+
+- **State:** Open. Sprint S9 (2026-12-04).
+- **Finding:** `dc_v2/winops/process_tools.py` checks the staged set of a native git call only when the call is trusted or approvals are waived, so an approved `git add .` can stage a nested secret. Two items of the last run are unexplained: (1) in `tests_ext/test_ext71_git_write_protection.py`, with `CLAUDE_CONFIG_DIR` set to the repository itself, the git read tools now exclude all files (this follows the read rule; the older test expects the diff); (2) an approved commit through a junction returned `GIT_WORKTREE_OUTSIDE_ALLOWED_ROOTS` once, and `_git_containment_risk` hides the cause.
+- **Recommended action:** probe the staged set after the approval and before the launch; decide the expected read result for a relocated config folder; report the exception type from the containment check.
+- **Acceptance:** an approved native `git add .` with a nested secret is refused, and both unexplained items have a recorded cause.
+
+## BL-22 — A repository-level .mcp.json is not classified as client settings
+
+- **State:** Open. Sprint S9 (2026-12-04), found by a read-only review (from reading the code).
+- **Finding:** `is_client_settings` matches names inside agent folders and the `.claude.json` and `.credentials` prefixes, so a `.mcp.json` at a repository root, which can carry server environment values, is read, diffed and staged like any file.
+- **Recommended action:** decide whether it is refused for reading and staging, given the owner's broad-access requirement.
+- **Acceptance:** a test shows the decided behaviour, or the decision to accept it is recorded.
+
+## BL-23 — The filtered git diff can pair renames differently from the listing
+
+- **State:** Open. Sprint S9 (2026-12-04), found by a read-only review (from reading the code).
+- **Finding:** the diff that runs with exclude pathspecs can detect renames differently from the `--name-status` listing; `verify_diff` then sees an unlisted patch header and refuses the whole diff (fails closed, nothing leaks).
+- **Recommended action:** derive the allowed headers from a listing taken with the same pathspecs, still refusing any protected name.
+- **Acceptance:** a test with such a change set returns the diff of the ordinary files.

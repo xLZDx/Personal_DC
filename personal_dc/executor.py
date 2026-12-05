@@ -99,12 +99,19 @@ def run_scp(alias: str, local: Path, remote_path: str, upload: bool = True, time
                                            "local": str(local), "remote": remote_path})
 
 
-def run(executable: str, args: list[str], cwd: str | Path, timeout: int = 120) -> dict[str, Any]:
+def run(executable: str, args: list[str], cwd: str | Path, timeout: int = 120,
+        *, literal_pathspecs: bool = False, stdin_text: str | None = None,
+        full_output: bool = False) -> dict[str, Any]:
+    """Run an allowlisted executable. ``literal_pathspecs`` (git only) makes git take every path argument as a
+    plain name, for callers that check each path before git sees it. ``full_output`` returns untruncated stdout
+    (read as UTF-8 without newline translation, so NUL-separated file names stay exact); ``stdin_text`` is sent
+    as UTF-8."""
     policy = Policy()
     safe_cwd = policy.resolve_path(cwd)
     exe, safe_args = policy.validate_command(executable, args)
     if Path(exe).name.casefold() in {"git", "git.exe"}:
-        safe_args = ["-c", "core.fsmonitor=false", *safe_args]
+        literal = ["--literal-pathspecs"] if literal_pathspecs else []
+        safe_args = [*literal, "-c", "core.fsmonitor=false", *safe_args]
     timeout = max(1, min(int(timeout), 1800))
     started = time.monotonic()
     record("command", "START", executable=exe, args=safe_args, cwd=str(safe_cwd), timeout=timeout)
@@ -113,18 +120,21 @@ def run(executable: str, args: list[str], cwd: str | Path, timeout: int = 120) -
             [exe, *safe_args],
             cwd=str(safe_cwd),
             env=_child_env(),
-            stdin=subprocess.DEVNULL,
+            **({"input": stdin_text.encode("utf-8") if full_output else stdin_text} if stdin_text is not None
+               else {"stdin": subprocess.DEVNULL}),
+            **({} if full_output else {"text": True, "errors": "replace",
+                                      **({"encoding": "utf-8"} if stdin_text is not None else {})}),
             capture_output=True,
-            text=True,
-            errors="replace",
             timeout=timeout,
             shell=False,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
+        stdout, stderr = ((item.decode("utf-8", errors="replace") if full_output else item)
+                          for item in (proc.stdout, proc.stderr))
         result = {
             "exit_code": proc.returncode,
-            "stdout": proc.stdout[-MAX_CAPTURE:],
-            "stderr": proc.stderr[-MAX_CAPTURE:],
+            "stdout": stdout if full_output else stdout[-MAX_CAPTURE:],
+            "stderr": stderr[-MAX_CAPTURE:],
             "duration_s": round(time.monotonic() - started, 3),
         }
         record(
@@ -138,10 +148,24 @@ def run(executable: str, args: list[str], cwd: str | Path, timeout: int = 120) -
         return result
     except subprocess.TimeoutExpired as exc:
         record("command", "TIMEOUT", executable=exe, args=safe_args, cwd=str(safe_cwd), timeout=timeout)
+        stdout, stderr = ((item.decode("utf-8", errors="replace") if full_output and isinstance(item, bytes)
+                           else item if isinstance(item, str) else "")
+                          for item in (exc.stdout, exc.stderr))
         return {
             "exit_code": None,
-            "stdout": (exc.stdout or "")[-MAX_CAPTURE:] if isinstance(exc.stdout, str) else "",
-            "stderr": (exc.stderr or "")[-MAX_CAPTURE:] if isinstance(exc.stderr, str) else "",
+            "stdout": stdout[-MAX_CAPTURE:],  # partial after a timeout, so never needed in full
+            "stderr": stderr[-MAX_CAPTURE:],
             "duration_s": round(time.monotonic() - started, 3),
             "timeout": True,
         }
+
+
+def query(executable: str, args: list[str], cwd: str | Path, timeout: int = 60,
+          *, literal_pathspecs: bool = False) -> dict[str, Any]:
+    """``run`` with complete output, for the checks a tool makes before or after its actual command."""
+    return run(executable, args, cwd, timeout, literal_pathspecs=literal_pathspecs, full_output=True)
+
+
+def feed(executable: str, args: list[str], cwd: str | Path, stdin_text: str, timeout: int = 60) -> dict[str, Any]:
+    """``run`` with ``stdin_text`` as the command's input (a pathspec list too long for a command line)."""
+    return run(executable, args, cwd, timeout, stdin_text=stdin_text)

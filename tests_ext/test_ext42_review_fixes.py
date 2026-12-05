@@ -418,7 +418,8 @@ def test_b_emergency_stop_cancels_run_project_tests_and_closes_connection(owner_
 
 def test_b_cancelled_bridged_call_reports_cancel_and_audits_non_ok_done(owner_store, fake):
     """Coordinator decision: a cancelled bridged call may end UPSTREAM_OUTCOME_UNKNOWN (it was already sent) or
-    CANCELLED, but the result must carry cancelled=True and cancel_reason=EMERGENCY_STOP, and done is not OK."""
+    CANCELLED, but the result must carry cancelled=True and cancel_reason=EMERGENCY_STOP, and the done audit record
+    has status CANCELLED."""
     _open_on(owner_store)
     fake.on_call = lambda h, b: _hold(h, 30.0)
     GATE.start_watcher(interval=0.5, write_status=False)

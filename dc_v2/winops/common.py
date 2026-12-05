@@ -42,7 +42,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from personal_dc.policy import CREDENTIAL_SUFFIXES, Policy, PolicyError
+from personal_dc.policy import CREDENTIAL_SUFFIXES, Policy, PolicyError, state_protected, link_names
 
 READ_ONLY = "read_only"
 WORKSPACE_WRITE = "workspace_write"
@@ -445,7 +445,7 @@ _DEFAULT_CONFIG: dict[str, Any] = {
                         "C:\\Program Files\\nodejs"],
     "limits": {"max_managed_processes": 8, "max_output_bytes_per_stream": 8388608,
                "max_timeout_s": 3600, "max_process_lifetime_s": 86400, "default_timeout_s": 60,
-               "max_page_bytes": 65536, "max_download_bytes": 104857600, "process_retention_days": 14,
+               "max_page_bytes": 65536, "max_download_bytes": 1073741824, "process_retention_days": 14,
                "plan_max_age_s": 86400},
     "service_allowlist": [],
     "service_denylist_extra": [],
@@ -495,11 +495,7 @@ def limit(name: str) -> int:
 
 # -------------------------------------------------------------- path safety
 def _state_protected() -> list[Path]:
-    paths = [state_dir(), Path.home() / ".claude", Path.home() / ".ssh"]
-    local = os.environ.get("LOCALAPPDATA")
-    if local:
-        paths.append(Path(local) / "Personal_DC")
-    return [p.resolve(strict=False) for p in paths]
+    return state_protected(state_dir())
 
 
 def _is_under(path: Path, root: Path) -> bool:
@@ -555,18 +551,18 @@ def safe_path(raw: str | Path, *, write: bool = False, extra_roots: list[str] | 
         roots = [Path(r).resolve(strict=False) for r in extra_roots]
         if not any(_is_under(resolved, r) for r in roots):
             raise
-        parts = {p.casefold() for p in resolved.parts}
-        name = resolved.name.casefold()
-        if parts & policy.protected_components or name in policy.protected_names or name.startswith(".env") \
-                or resolved.suffix.casefold() in CREDENTIAL_SUFFIXES:
-            raise PolicyError("PROTECTED_PATH")
-    for protected in _state_protected():
-        if _is_under(resolved, protected):
+        for item in (resolved, *link_names(resolved)):
+            parts = {p.casefold() for p in item.parts}
+            if parts & policy.protected_components or policy.is_protected_name(item.name) \
+                    or item.suffix.casefold() in CREDENTIAL_SUFFIXES:
+                raise PolicyError("PROTECTED_PATH")
+            if write and (policy.is_agent_or_startup_path(item) or policy.is_agent_or_startup_path(lexical)):
+                raise PolicyError("AGENT_OR_STARTUP_LOCATION_PROTECTED")
+    for item in (resolved, *link_names(resolved)):  # a hard link carries the rules of every name of the file
+        if any(_is_under(item, protected) for protected in _state_protected()):
             raise PolicyError("PROTECTED_LOCATION")
-    if write:
-        for prefix in native_config()["protected_write_prefixes"]:
-            if _is_under(resolved, Path(prefix)):
-                raise PolicyError("PROTECTED_WINDOWS_LOCATION")
+        if write and any(_is_under(item, Path(p)) for p in native_config()["protected_write_prefixes"]):
+            raise PolicyError("PROTECTED_WINDOWS_LOCATION")
     assert_no_reparse_chain(lexical, roots)
     assert_no_reparse_chain(resolved, roots)
     return resolved

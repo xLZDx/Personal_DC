@@ -103,8 +103,10 @@ def _read_bounded(path: Path, limit: int) -> tuple[str, bool, int]:
 
 def run(argv: list[str], *, timeout: float = 60, cwd: str | None = None, env: dict[str, str] | None = None,
         max_out: int = 60_000, stdin_bytes: bytes | None = None, binary_stdout: bool = False,
-        memory_mb: int | None = None, env_drop_prefixes: tuple[str, ...] = ()) -> dict[str, Any]:
-    """Run ``argv`` (no shell). Returns exit code, bounded stdout/stderr, timing; raises Cancelled."""
+        max_binary: int | None = None, memory_mb: int | None = None,
+        env_drop_prefixes: tuple[str, ...] = ()) -> dict[str, Any]:
+    """Run ``argv`` (no shell). Returns exit code, bounded stdout/stderr, timing; raises Cancelled. A
+    ``binary_stdout`` output above ``max_binary`` bytes is not read: stdout is empty, ``stdout_over_limit`` set."""
     if not argv:
         raise ValueError("EMPTY_ARGV")
     checkpoint()
@@ -172,16 +174,19 @@ def run(argv: list[str], *, timeout: float = 60, cwd: str | None = None, env: di
             insp_status = "CANCELLED"
             raise Cancelled(f"INSPECTION_CANCELLED:{insp.reason}")
         insp_status = "TIMEOUT" if timed_out else "DONE"
+        over_limit = False
         if binary_stdout:
-            data = out_path.read_bytes()
-            stdout: Any = data
-            out_cut, out_size = False, len(data)
+            out_size = out_path.stat().st_size
+            over_limit = max_binary is not None and out_size > max_binary
+            stdout: Any = b"" if over_limit else out_path.read_bytes()
+            out_cut = over_limit
         else:
             stdout, out_cut, out_size = _read_bounded(out_path, max_out)
         stderr, err_cut, _ = _read_bounded(err_path, 20_000)
         return {"argv0": Path(argv[0]).name, "exit_code": proc.returncode, "timed_out": timed_out,
                 "stdout": stdout, "stderr": stderr, "stdout_truncated": out_cut, "stderr_truncated": err_cut,
-                "stdout_bytes": out_size, "duration_s": round(time.monotonic() - started, 3)}
+                "stdout_bytes": out_size, "duration_s": round(time.monotonic() - started, 3),
+                **({"stdout_over_limit": True} if over_limit else {})}
     finally:
         if proc is not None and proc.poll() is None:
             job.terminate()

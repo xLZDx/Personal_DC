@@ -519,6 +519,87 @@ Durable decisions and evidence only. Newest entries at the bottom. Full per-comm
 * **Tests:** functional-test-reviewer, Git Bash, TEMP and TMP on D:\Temp, PYTHONDONTWRITEBYTECODE=1, `python -m pytest tests/test_aeve_alias_policy.py tests/test_aeve_bridge.py -p no:cacheprovider -o addopts="" -q -rf` at HEAD be00599 plus the then uncommitted edits: 30 passed (7 alias, 23 bridge). In copies outside the worktree with only the alias changed, the alias file gave 4 failed 3 passed for the vanished D:\Temp alias and 1 failed 6 passed for D:\AEVE_runtime\6787c8db. Junction demonstration of the containment test: control passed, both escaping junctions failed.
 * **NOT_RUN:** real AEVE runtime start, production restart, full suites.
 
+## 2026-12-03 -- Open mode verified; extension tasks raised from BelowNormal to Normal priority
+* **Evidence:** the owner enabled open mode (control seq 3). Through the forwarder on 18791 PowerShell, cmd and `adb_shell echo` ran without an approval, `adb_devices` listed both phones on the third try, and `fs_delete` on a nonexistent C: path returned DELETE_ON_C_DENIED. ChatGPT then reported timeouts: its python command had timeout_s 25. Machine CPU was 100 %. Both extension tasks had Task Scheduler priority 7, so their processes and children ran BelowNormal. Direct `python -c "print(12345)"`: Normal 3.4, 2.9, 2.4 s; BelowNormal 26.4, 5.9, 4.7 s.
+* **Decision (owner approved):** set priority 4 on Personal_DC_Ext_Backend and Personal_DC_Ext_Proxy and restart both. Task XML backups were kept outside git. Production task and tunnel untouched. Rollback: set priority 7 and restart.
+* **Result:** through Personal DC the python command fell from 39.6 s to 6.9 s (one run each, CPU still 100 %), cmd echo 1.8 s to 1.5 s; open_mode stayed true.
+* **Open:** the source of the CPU load is not established; a re-registration of the tasks would restore priority 7 (BL-10). Calls from ChatGPT itself are NOT_RUN.
+
+## 2026-12-03 -- S9: wide roots exposed the gateway control files; one obsolete test changed with the owner's confirmation
+* **Evidence:** functional-test-reviewer on the uncommitted S9 content: H3 10 passed; transfer and registry 49 passed; binary and acceptance 92 passed 2 failed; AEVE files 29 passed 1 failed; ext13 and ext14 153 passed here against 144 passed 9 failed on origin/main (all 9 were paths outside the old three roots). Defect: v1 `server.write_text_file` could overwrite files in the v2 state folder; a resolve-only probe accepted the real native config overlay, approval grant files, the Personal_DC local app data folder and the user's Claude settings. The same policy content is live in the production main checkout.
+* **Decision:** fix in the v1 Policy by refusing writes to what v2 protects, the extension state and the deployed extension. The owner confirmed in chat changing `test_configured_policy_refuses_the_rejected_clone_location` ("Обновить тест"). Rejected: narrowing access to D: to keep the old assertion.
+
+## 2026-12-03 -- S9 protection verified; two more gaps closed
+* **Evidence:** functional-test-reviewer: acceptance file 187 passed 10 skipped; required write refusals hold for every v1 file write tool; gaps: production H3 state readable under a state override, production config writable when the running home is elsewhere.
+* **Decision:** protect the default H3 folder for read and write, and `D:\Repo\Personal_DC\config` and `logs` for write. Execution tools stay outside the path boundary (BL-11).
+* **Incident:** the tester ran tests_phase03/test_binary_transfer.py against the real v2 state folder and left one upload record (id 9d00c8576633da30a105f5f3df6d8cff, 0 bytes); it was not deleted and expires after 24 h.
+
+## 2026-12-03 -- S9: Windows folder is write-protected for v1; three obsolete tests changed with the owner's confirmation
+* **Evidence:** with C: allowed, v1 accepted writes under the Windows folder at policy level; three existing tests expected the old roots or the 25 MiB limit.
+* **Decision (owner chose it in chat):** refuse v1 writes under SystemRoot with PROTECTED_WINDOWS_LOCATION, reads stay open; update `test_windows_directory_is_denied`, `test_f2_default_scope_refuses_system_drive_paths` (write refusal instead of read) and `test_path_and_size_fail_closed` (1 GiB limit, isolated state). Rejected: changing tests only; leaving the tests failing.
+
+## 2026-12-03 -- S9: v1 refuses writes to the same system prefixes as v2; verification before commit
+* **Evidence:** functional-test-reviewer on the uncommitted tree: acceptance file 208 passed 10 skipped (8.3 names unavailable); test_policy, H3 and AEVE alias files 22 passed; ext06 14 passed; binary_transfer 5 passed; transfer and large-binary 55 passed; test_process_lifecycle 3 failed 47 passed both here and on a clean origin/main export (JOB_HOLDER_NOT_INDEPENDENT_OF_PARENT_JOB, cause inferred, not verified). Gap: v1 did not refuse writes under Program Files, Program Files (x86) and ProgramData.
+* **Decision:** refuse them too (v2 and the extension already do); reads stay open. This narrows nothing the extension allowed.
+* **Open:** tests/test_h3_pdf_evidence.py does not isolate the manifest key; run it with PDC_V2_STATE_DIR set (BL-12).
+
+## 2026-12-03 -- S9 review round 1 on c07c6b8: owner decisions on the security findings
+* **Evidence:** security-reviewer (run on the owner's request) 3 BLOCKER 2 MAJOR; code-reviewer 1 BLOCKER 2 MAJOR 4 MINOR; reliability-reviewer 2 MAJOR 6 MINOR; silent-failure-hunter 2 MAJOR 4 MINOR. All static reading.
+* **Owner decisions (chosen in chat):** H3 receipt issue is off by default and only the owner enables it in protected config; v1 file tools may not write into `D:\Repo\Personal_DC` or the Python installations; v1 file tools may not overwrite or modify existing files on C:.
+* **Orchestrator decisions:** refuse v1 and binary reads of gateway and agent state folders and known credential stores; refuse writes to agent settings and the Startup folder; keep CLAUDE.md and AGENTS.md writable (development files). Fix the PDF encoding and atomic publication of keys and receipts.
+
+## 2026-12-03 -- S9 review fixes: owner confirmed changing the three receipt tests
+* **Decision:** the owner chose "Разрешить" in chat: the three tests in tests/test_h3_receipt_signing.py may enable receipt issue in an isolated test config, because the owner made issue disabled by default. Other changes by the implementer: parser runs with -E -P (not -I, pypdf is only in user site-packages); the extension's reuse of v1 helpers is exempt from the v1-only destination rules.
+
+## 2026-12-03 -- S9 review fixes verified before commit
+* **Evidence:** functional-test-reviewer, isolated state folders: acceptance file 386 passed 10 skipped (8.3 names unavailable); policy, H3, AEVE and ssh files 135 passed; extension files ext06, 13, 14, 18, 40: 327 passed; transfer and gate files 122 passed; ext06 with TEMP on C: 14 passed.
+* **Side effects accepted for now:** no file-tool writes into any `.claude`, `.codex` or `.gemini` folder (also project folders, also v2 and extension); files named `Cookies`, `Local State`, `Web Data` are unreadable anywhere.
+* **NOT_RUN:** full suites, lint, typecheck, live production checks.
+
+## 2026-12-03 -- S9 review round 2 on edbcc6e: decisions and fixes
+* **Evidence:** post-commit verification on edbcc6e: 970 passed, 10 skipped, 0 failed. security-reviewer 0 BLOCKER 1 MAJOR 2 MINOR; python-reviewer 0 BLOCKER/MAJOR 6 MINOR; code-reviewer 0 BLOCKER/MAJOR 1 MINOR. Reviews are static reading.
+* **Decision (orchestrator):** refuse reading the Claude Desktop settings (`%APPDATA%\Claude`, packaged `%LOCALAPPDATA%\Packages\Claude_*`, also refused for write) and `%APPDATA%\tunnel-client`; refuse writing any `*profile.ps1` inside a `PowerShell` or `WindowsPowerShell` folder; refuse an H3 receipt or freeze manifest above 64 KiB before it is published; report a missing `pypdf` as `PDF_PARSER_DEPENDENCY_MISSING`; close the parser pipes; never replace a blank H3 signing key automatically (the manifest key is still recovered). Rejected: regenerating the signing identity with only an audit record.
+* **Deferred to BL-13:** parser thread occupation, virtual-environment parser start, extension search and checksum read refusals.
+
+## 2026-12-03 -- S9: junction bypass of the PowerShell profile refusal found by the tester and closed
+* **Evidence:** functional-test-reviewer on the uncommitted round-two fixes: groups acceptance 468 passed 11 skipped, policy/H3/AEVE/ssh 135, extension 327, transfer and gate 122, 0 failed. A probe wrote `work\PowerShell\profile.ps1` through a junction because the rule saw only the resolved folder name.
+* **Decision:** apply the name rule to the requested path as well as the resolved one, and refuse a profile written into the resolved target of the default `Documents` PowerShell folders. A redirected, junctioned folder elsewhere, written through its target path, stays uncovered.
+
+## 2026-12-04 -- S9 review round 3 on 6fe226b: two minor findings fixed
+* **Evidence:** functional-test-reviewer on the clean commit: 1067 passed, 11 skipped (8.3 names 10, long paths 1), 0 failed. code-reviewer: no findings. security-reviewer: no BLOCKER or MAJOR, 2 MINOR (static reading): ssh_download into a directory dropped the requested folder spelling; `%APPDATA%\tunnel-client` was read-refused but writable.
+* **Decision:** fix both. A redirected, junctioned PowerShell folder outside the default Documents folders, written through its target path, remains accepted and is listed in BL-13.
+
+## 2026-12-04 -- S9: a regression in the directory download fix, found by review and closed
+* **Evidence:** code-reviewer on 810a9b8 (static reading): with `local_path` of `.` a remote name beginning with `~` was expanded as a home reference.
+* **Decision:** expand and absolutize the requested folder spelling before joining the remote name.
+
+## 2026-12-04 -- S9: one folder derivation for both directory download checks
+* **Evidence:** code-reviewer on 71c9d70 (static reading): for `./~x` the first check and the final path expanded the folder differently.
+* **Decision:** derive the folder through pathlib user expansion at both points.
+
+## 2026-12-04 -- S9: `./~name` stays a home reference
+* **Evidence:** functional-test-reviewer: four new cases expecting a literal `./~x` folder failed; the first policy check (unchanged since before this sprint) reads it as a home reference in every v1 tool.
+* **Decision:** keep one rule for all tools in this sprint; the download only has to use the same folder the check used. Changing the shared expansion is recorded in BL-13. The tests are corrected to that contract.
+
+## 2026-12-04 -- S9: GPT-PM requested changes on fbe5c98 (4 MAJOR), all accepted and fixed
+* **Evidence:** GPT-PM request 7d1c4a52-9b0e-4f3a-8c61-2e5f9a0b4d17, verdict CHANGES_REQUESTED for fbe5c98: PM-S9-01 relocated `CLAUDE_CONFIG_DIR` writable; PM-S9-02 a junctioned `.claude`/`.codex`/`.gemini` folder lost its name on resolution; PM-S9-03 Windows credential stores readable; PM-S9-04 the download digest cache could return a stale SHA-256 after a same-size, same-mtime replacement. The first three were confirmed by reading the source, as was the cache key for the fourth.
+* **Decision:** one list of client settings and credential stores serves both the read and the write refusal (so `.docker`, `.kube`, gcloud and gh settings become write-refused too); agent refusals are evaluated on the requested and the resolved path; the digest is cached by file identity including the file-system change time and one open handle serves identity, digest and bytes.
+
+## 2026-12-04 -- S9: whole-mechanism security review on c959e08 (1 MAJOR, 3 MINOR), all fixed
+* **Evidence:** functional-test-reviewer on c959e08: 1233 passed, 11 skipped, 0 failed. security-reviewer (static reading): the backup copy of the Claude client settings was readable; AWS, Azure and GnuPG folders and relocation variables were ignored; the digest cache could stay valid while a writer kept the file open; project write tools checked only the resolved project folder.
+* **Decision:** client settings names are refused by prefix; the listed folders and variables (also `KUBECONFIG`) join the shared client list; the digest is cached only while the read handle shuts writers out; project write tools check the configured spelling. A mapped-memory rewrite stays recorded in BL-13.
+
+## 2026-12-04 -- Owner raised the extension command ceiling to 24 hours
+* **Decision (owner chose it in chat):** `limits.max_timeout_s` 86400 in the extension's operator overlay `v2state/config/native.json`; no restart; per-call defaults unchanged. Rejected: 6 hours; a new download-only tool; keeping one hour. Revert by deleting the overlay file.
+* **Evidence:** live `command_start` with `timeout_s` 86400 was accepted by the running backend.
+
+## 2026-12-04 -- S9: two defects found by the tester on the whole-review fixes, both fixed
+* **Evidence:** functional-test-reviewer on the uncommitted tree: acceptance 800 passed 5 failed 11 skipped; the other three groups 135, 327, 122 passed. `git_stage_paths` accepted a `.claude` junction project for an absolute file path; a digest cached before a timestamp-freezing writer was served after it closed.
+* **Decision:** `git_stage_paths` and `git_push` pass the project write check; `file_info` always hashes the bytes and the last download chunk hashes the file again. Rejected: dropping the digest cache, which would hash a large file once per chunk.
+
+## 2026-12-04 -- S9 verification of the whole-review fixes before commit
+* **Evidence:** functional-test-reviewer on c959e08 plus the uncommitted fixes: `tests_winops/test_pdc_prod01_acceptance.py` 832 passed 11 skipped; six `tests/` files 135 passed; five `tests_ext/` files 327 passed; binary transfer, registry, security and v1 gate files 122 passed; 0 failed. NOT_RUN: 10 short-name (8.3) cases and 1 long-path case. Recorded BL-14 (S7 timing case under load) and one untested digest-order case in BL-13.
+
 ## 2026-12-03 -- S7 PDC-AEVE-02: per-tool success contracts for bridged AEVE results (PM-S6-01)
 * **Evidence:** `personal_dc/aeve_bridge.py` returns `COMPLETE` from `list_tools`, and for `call_tool` copies `status` from the AEVE tool's JSON payload into `status` and `operation_status` (`UNREPORTED` when the payload has none), with the payload as serialized text in `content`. In the pinned runtime (`D:\Repo\AEVE_runtime\6787c8db\src\aeve\profile_runtime.py`) a successful `aeve.routes.list`, `aeve.profile.get` and `aeve.profiles.compose` says `AVAILABLE`, `aeve.profiles.list` has no status, and the `aeve.task.*` tools say `COMPLETE`. `pdc_ext/mod_prod.py` accepted only `COMPLETE`, so these successes became errors or unknown outcomes and their strings were cut to 2000 characters.
 * **Decision:** a table `_AEVE_SUCCESS` lists the four tools. A result is a success only when the bridge envelope is clean for the same tool that was requested and the single JSON payload has the listed schema version, status and fields; it is then returned unchanged. Everything else classifies as before. Rejected: adding `AVAILABLE` to the generic success status (it would admit any tool and any shape) and accepting `UNREPORTED` generically (the outcome would be guessed).
@@ -559,3 +640,56 @@ Durable decisions and evidence only. Newest entries at the bottom. Full per-comm
 ## 2026-12-04 -- S7 timing failures compared with main: no regression
 * **Evidence:** second run on 537d51a with no other pytest: 890 passed, 1 failed (`e_initialize_hang-0.22-disabled`, 0.934 s against 0.57 s, CPU 59-100%). functional-test-reviewer A/B of the 20 deadline cases, three alternations each: `main` 6195bef and the sprint head failed the same `a_headers_never_sent-0.22` case; a finished-calls case failed 3 of 3 on both; the two `e_initialize_hang` failures did not reproduce on either; the sprint diff changes nothing before or during the initialize wait.
 * **Decision:** verification is recorded as passed for the sprint's behaviour with this exception stated: no single all-green six-file run exists at this head (the same product code gave 891 passed once before commit). The timing cases stay in BL-16. Rejected: editing the protected timing tests inside this sprint.
+
+## 2026-12-04 -- S7 merged into main
+* **Evidence:** PR https://github.com/xLZDx/Personal_DC/pull/8, approved head e7fbebe48932955dae2d0557f35da40c3d962505 (GPT-PM reviews 5e2b8c14 and 8d1f4a62, push-gate review 65bd94c4, all APPROVE), merge commit 907059d7c763569e0e85efeca439fb64688e9397, `gh pr view` state MERGED, no auto-merge request. Sprint S7 closed in the ledger. Production was not updated.
+* **Note:** the first GPT-PM APPROVE was refused by the ledger parser because findings-list lines began with "Rejection"; a compact verdict was requested and recorded instead of bypassing the check.
+
+## 2026-12-04 -- S9: four MINOR of the fix-delta review closed before the full-sprint review
+* **Evidence:** security-reviewer on 7c43b66: no BLOCKER or MAJOR, four MINOR. functional-test-reviewer: new cases passed (60 in `test_ext71`, 17 in the acceptance file) and failed on an export of 7c43b66.
+* **Decision:** mutating extension git tools apply the v1 write check on the configured spelling and the extension write check on the resolved folder, so ordinary junction projects keep working; a retried finish rehashes; the two token-file variables are protected; listings use the shared name rule. The rehash cost for a file held open by a writer and the uncovered variables stay in BL-13.
+
+## 2026-12-04 -- S9 merged with main and tested before the merge commit
+* **Evidence:** functional-test-reviewer on the conflict-resolved tree, one batch at a time: acceptance 849 passed 11 skipped; seven further batches including the S7 files and `test_ext71`; total 2651 passed, 2 failed, 11 skipped. Both failures reproduce on `origin/main` 907059d (BL-17, BL-18). NOT_RUN: 10 short-name cases, 1 long-path case, full suite, lint, typecheck, CI.
+* **Decision:** the two failures predate the sprint and go to the backlog; the conflicts in the logs and backlog keep both sides, the generated report takes main's copy.
+
+## 2026-12-04 -- S9: git staging takes paths literally
+* **Evidence:** security-reviewer on 5ebc4b9: one MINOR, a glob such as `[.]env` passed the literal check and git expanded it onto protected files. functional-test-reviewer on the fix: `test_ext71` 86 passed; the acceptance file 849 passed with 24 failures from a missing file in the new fixture, those 24 passed after the fixture fix; policy, smoke and ssh files 96 passed.
+* **Decision:** both staging tools run git with `--literal-pathspecs`; callers can no longer stage by glob. Rejected here: listing and checking every file below a staged folder (BL-13), because it needs its own limits and the execution tools are unrestricted by the owner's choice.
+
+## 2026-12-04 -- S9 verification at 4b63f0b
+* **Evidence:** functional-test-reviewer on a clean tree: acceptance 873 passed 11 skipped, `test_ext71` 86 passed, ten further files 228 passed; 0 failed. The merge-commit run covered the extension and AEVE files (2651 passed, 2 failed as on main, BL-17 and BL-18); those extension files were not run again after 4b63f0b, which changes only the two staging tools and the executor flag. code-reviewer on that delta: no findings. NOT_RUN: 10 short-name cases, 1 long-path case, full suite, lint, typecheck, CI, live services.
+
+## 2026-12-04 -- S9: GPT-PM asked for changes on c91622e
+* **Evidence:** request 2a7c9e51-4d38-4b16-8f02-c5a1d94e7b60: CHANGES_REQUESTED with 5 MAJOR: PM-S9-05 copy and archive read protected files; PM-S9-06 directory move and delete reach protected files below; PM-S9-07 staging a directory and then reading the diff exposes `.env`; PM-S9-08 NTFS hard links give a protected file a second, unprotected name; PM-S9-04-R2 a writer holding a shared read handle can change a download between hashing and reading. The next review is limited to these five and their direct regressions; the owner's unrestricted execution and open mode were accepted.
+* **Decision:** secret and client settings or credential files are not stageable and are not shown in diffs; other agent-folder files, backend code, configuration and removals stay stageable. Staging no longer accepts globs. Ordinary repository folders stay deletable: a `.git` below a folder does not block, `objects`, `refs` and `logs` inside it are not inspected; secrets and agent settings below still block, so trees holding `.env` or `.pem` files (some `venv` or `node_modules`) are now refused. Downloads record a hash per 256 KiB block and return bytes only from matching blocks; shared handles are not refused, because idle writers are normal.
+* **Limits:** BL-19 and BL-20 in `docs/BACKLOG.md`.
+
+## 2026-12-04 -- S9: two internal security reviews of those fixes
+* **Evidence:** first review: 3 MAJOR (the hand-parsed commit probe failed open; `--dry-run` appended after the arguments could leave a real add; staging refused too much through write rules and removals) and 5 MINOR. Second review: 1 MAJOR (the `--no-dry-run` refusal stopped at `--`, so the probe could really commit) and 2 MINOR (a secret marked assume-unchanged; agent auth files stageable). All were fixed by implementation-engineer; probes ran on git 2.53.0.
+* **Decision:** the dc_v2 staging guard asks git itself what would be staged: a dry run against a temporary copy of the index, with a quarantine path, and HEAD and refs compared before and after. It fails closed, except for an ignored path and git's "pathspec did not match", which an existing test requires to stay allowed. Rejected: parsing git's arguments ourselves.
+
+## 2026-12-04 -- S9: operator stops pytest; the fixes are committed without a finished run
+* **Evidence:** the operator asked who had allowed `pytest` and then chose "no pytest" in chat. The running tester was stopped and no `pytest` process remained. Its last completed run on the fix code, before the operator's instruction, reported 14 failed and 970 passed; the tester had said some were wrong expectations in its own new tests, and its diagnosis did not finish.
+* **Decision:** from here S9 is checked by read-only reviewers and GPT-PM only; verification is NOT_RUN and no ledger `verify` pass is recorded. The two new test files are committed unverified. The 14 reported failures are not treated as resolved: reviewers classify each one by reading the code. If the ledger refuses the merge without a run, the sprint stays unmerged.
+
+## 2026-12-04 -- S9: diff leak and review findings fixed after the 2d591e5 reviews
+* **Evidence:** security-reviewer on c91622e..2d591e5 (reading only): 0 BLOCKER, 1 MAJOR (repository-level AI client settings and credential files readable and diffed), 2 MINOR. code-reviewer: the 8 diff failures are a product bug (BLOCKER), extension download lacks `expected_sha256` (MAJOR). implementation-engineer reproduced the leak with plain git on the preserved test repository: the leaked file was `.claude/settings.json`; the exclude pathspecs for `.env` and the other listed files worked.
+* **Decision:** client settings and credential files are refused for reading everywhere, repository-level ones included (agent definitions stay readable); the diff additionally verifies every patch header and fails closed; the extension download takes an optional `expected_sha256` (additive change of the tool schema, needed to close PM-S9-04-R2); an existing `*.env` file cannot be overwritten or deleted, a new one can be created; undecodable git names refuse the operation. The untrusted native git call with approvals required, the relocated-config-folder expectation and the junction commit failure are recorded in BL-21. The relocated-config-folder test is not changed without the owner's confirmation.
+* **Limits:** pytest and tests NOT_RUN by operator order; only manual git and function probes by the implementer. Archive, scp and the published tool schema were not exercised.
+
+## 2026-12-04 -- S9: minor findings of the 853de67 reviews
+* **Evidence:** code-reviewer: 0 BLOCKER, 0 MAJOR, 5 MINOR. security-reviewer: 0 BLOCKER, 0 MAJOR, 4 MINOR. implementation-engineer fixed them and ran manual probes only; pytest and tests NOT_RUN.
+* **Decision:** agent credential and settings names are refused only directly inside an agent folder, because the broader match blocked ordinary worktree source and the owner requires broad access (deeper copies such as a backups subfolder are readable again); git diff judges listed names as files; v1 reads judge the requested spelling too; the extension diff and listings are capped at 32 MiB; moving a folder that holds an existing `*.env` stays allowed. `.mcp.json` classification and rename pairing are BL-22 and BL-23.
+
+## 2026-12-04 -- S9: review of 4fec4c9 and its three fixes
+* **Evidence:** code-reviewer on 853de67..4fec4c9, reading only: 0 BLOCKER, 1 MAJOR (a timed-out `git add --dry-run` exited 1 and its partial listing was accepted; in a narrow inferred case a cut line could name a directory holding a secret), 2 MINOR. No defect found in the folder-move exception or the narrowed settings rule.
+* **Decision:** a timed-out dry run returns without staging; timeout output of a v1 query is bounded; `replace_text` judges the requested spelling too. pytest and tests NOT_RUN by operator order.
+
+## 2026-12-05 -- S9: push-gate review asked for changes on 94ebffc
+* **Evidence:** the full-sprint review a9c488b7-9164-4ede-b38e-700371b5e0de approved 94ebffc; the push-gate review ba4d4330-3786-4397-be2c-090f186d8675 of the same head returned CHANGES_REQUESTED with 1 MAJOR (PM-S9-06): folder delete checked only names inside `.git`, so a credential store relocated there could be recycled. Confirmed by reading `pdc_ext/mod_fs.py` and `personal_dc/policy.py`. A first push-gate attempt from the scratch worktree did not run: that path has no PM Bridge project binding; running it from the project folder worked.
+* **Decision:** every entry the delete walk inspects at or inside `.git` is also checked against the location-based refusals; git's own data folders stay uninspected below their top (BL-20). The push waits for a new approval of the new head. Behaviour at the new head was not checked by a run.
+
+## 2026-12-05 -- S9: git data folders are skipped only where git keeps them
+* **Evidence:** security-reviewer on d55a7eb, reading only: the push-gate finding is closed; 0 BLOCKER, 0 MAJOR, 1 MINOR: `objects`, `refs` and `logs` were skipped at any depth inside `.git`.
+* **Decision:** the skip applies only directly in `.git` or in a folder directly in `.git/modules`; elsewhere they are inspected. Behaviour was not checked by a run.

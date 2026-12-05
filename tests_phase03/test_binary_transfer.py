@@ -58,11 +58,12 @@ def test_invalid_chunk_and_offset(monkeypatch, tmp_path):
         b.binary_upload_chunk(u, 0, base64.b64encode(b"x"*11).decode())
 
 
-def test_path_and_size_fail_closed():
+def test_path_and_size_fail_closed(monkeypatch, tmp_path):
+    monkeypatch.setenv("PDC_V2_STATE_DIR", str(tmp_path / "state"))
     with pytest.raises(PolicyError):
         b._target("C:/Windows/System32/malware.exe")
     with pytest.raises(PolicyError, match="INVALID_UPLOAD_SIZE"):
-        b.binary_upload_begin("D:/Downloads/x.zip", 26*1024*1024, "0"*64)
+        b.binary_upload_begin("D:/Downloads/x.zip", 1024*1024*1024 + 1, "0"*64)
     with pytest.raises(PolicyError, match="INVALID_UPLOAD_ID"):
         b.binary_upload_finish("../etc/passwd")
 

@@ -188,7 +188,7 @@ def test_incomplete_upload_cannot_be_finished(work):
     assert not (work / "inc.bin").exists()
 
 
-@pytest.mark.parametrize("size", [0, -1, 25 * 1024 * 1024 + 1, True, "5", 1.5, None])
+@pytest.mark.parametrize("size", [0, -1, 1024 * 1024 * 1024 + 1, True, "5", 1.5, None])
 def test_invalid_upload_size_rejected(work, size):
     with pytest.raises(PolicyError, match="INVALID_UPLOAD_SIZE"):
         bt.binary_upload_begin(str(work / "s.bin"), size, "0" * 64)

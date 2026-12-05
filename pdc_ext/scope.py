@@ -20,6 +20,7 @@ from . import state_root
 from .control import store, _under
 
 from dc_v2.winops.common import safe_path
+from personal_dc.policy import batch_checks, link_names, refuse_sensitive_read
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -230,12 +231,13 @@ def fs_path(raw: str, *, write: bool = False) -> Path:
     roots = store().read()["scopes"]["fs_roots"]
     if not _under(str(path), roots):
         raise ValueError("PATH_OUTSIDE_OWNER_SCOPE")
-    if _under(str(path), [str(state_root())]):
-        raise ValueError("PATH_IN_PROTECTED_CONTROL_STATE")
-    if write and (write_protected(path) or _under(str(state_root()), [str(path)])):
-        raise ValueError("PATH_IN_PROTECTED_CODE")
-    if write and _under(str(path), list(SYSTEM_WRITE_PREFIXES)):
-        raise ValueError("PROTECTED_WINDOWS_LOCATION")
+    for item in (path, *link_names(path)):  # a hard link carries the rules of every name of the file
+        if _under(str(item), [str(state_root())]):
+            raise ValueError("PATH_IN_PROTECTED_CONTROL_STATE")
+        if write and (write_protected(item) or _under(str(state_root()), [str(item)])):
+            raise ValueError("PATH_IN_PROTECTED_CODE")
+        if write and _under(str(item), list(SYSTEM_WRITE_PREFIXES)):
+            raise ValueError("PROTECTED_WINDOWS_LOCATION")
     if write:
         _busy_check(path)
     return path
@@ -256,14 +258,23 @@ def is_link(path: Path | str) -> bool:
     return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT)
 
 
-def entry_ok(path: Path | str, *, write: bool = False) -> bool:
+def read_path(raw: str) -> Path:
+    """``fs_path`` for a tool that reads the file's contents: secrets and credential stores are refused."""
+    path = fs_path(raw)
+    refuse_sensitive_read(path)
+    return path
+
+
+def entry_ok(path: Path | str, *, write: bool = False, read: bool = False) -> bool:
     """One entry met during a recursive walk: never a link, and allowed by the full shared policy
     (``fs_path``: owner roots, extension state, v1 secret/credential denylist, reparse chain, and for
     ``write`` the protected code). A broken control state still raises (fail closed for the whole call)."""
     if is_link(path):
         return False
     try:
-        fs_path(str(path), write=write)
+        resolved = fs_path(str(path), write=write)
+        if read:
+            refuse_sensitive_read(resolved)
     except (ValueError, PermissionError, OSError):
         return False
     return True
@@ -275,12 +286,13 @@ NAMESPACE_LOCK = threading.RLock()
 
 
 def scoped_walk(base: Path, *, max_depth: int | None = None, skip_names: tuple[str, ...] = (),
-                write: bool = False, identities: dict[Path, os.stat_result] | None = None):
+                write: bool = False, read: bool = False, identities: dict[Path, os.stat_result] | None = None):
     """Walk ``base`` (already checked with ``fs_path``) without following links. Yields
     ``(directory, files, refused)`` where every listed file and every descended directory passed
     :func:`entry_ok` (with ``write`` for a move/delete source); ``refused`` counts the entries skipped by the
-    policy or because they are links. ``identities`` (optional) receives each listed file's ``os.lstat`` taken
+    policy or because they are links. With ``read`` (contents will be read) secrets are refused too. ``identities`` (optional) receives each listed file's ``os.lstat`` taken
     BEFORE its validation, so a consumer can prove with :func:`open_verified` that it opens the same file."""
+    roots: dict[str, Path] = {}
     stack: list[tuple[Path, int]] = [(Path(base), 0)]
     while stack:
         directory, depth = stack.pop()
@@ -302,7 +314,9 @@ def scoped_walk(base: Path, *, max_depth: int | None = None, skip_names: tuple[s
             except OSError:
                 refused += 1
                 continue
-            if not entry_ok(p, write=write):
+            with batch_checks(roots):
+                allowed = entry_ok(p, write=write, read=read)
+            if not allowed:
                 refused += 1
                 continue
             try:
