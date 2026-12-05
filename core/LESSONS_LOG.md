@@ -689,3 +689,4 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Kind**: SUCCESS
 - **Facts**: both runtimes moved to the merged commit; the tunnel was ready again about 20 seconds after the backend was stopped, and the extension restarted just before that.
 - **Why it worked**: the backup was verified and the imports checked before anything stopped, the old extension copy was kept for rollback, and only the backend child was stopped so the existing supervisor did the restart.
+- Rule next time: before restarting a supervised service, verify a backup, check that the new code imports, keep the old copy and stop only the child its supervisor restarts.
