@@ -690,3 +690,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: both runtimes moved to the merged commit; the tunnel was ready again about 20 seconds after the backend was stopped, and the extension restarted just before that.
 - **Why it worked**: the backup was verified and the imports checked before anything stopped, the old extension copy was kept for rollback, and only the backend child was stopped so the existing supervisor did the restart.
 - Rule next time: before restarting a supervised service, verify a backup, check that the new code imports, keep the old copy and stop only the child its supervisor restarts.
+
+## 2026-12-06 -- A fail-closed startup check had no alert and stayed down for 15 hours
+- **Kind**: SHORTCOMING
+- **Facts**: the extension refused to start because a stale record's pid was reused by a process that could not be queried; the supervisor restarted only the tunnel, and nobody was told until the owner's ChatGPT session failed.
+- **Root cause**: the identity probe treats "cannot query" as "may be alive", and no alert exists for a long extension outage. Layer that missed it: author and reviewers (the pid-reuse case was not considered).
+- Rule next time: for every fail-closed startup refusal, add an alert for the outage and decide how an unreadable process is judged when its image differs from the record.

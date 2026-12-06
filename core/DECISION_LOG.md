@@ -707,3 +707,8 @@ Durable decisions and evidence only. Newest entries at the bottom. Full per-comm
 ## 2026-12-05 -- Rule line added to the production update lesson
 * **Evidence:** the post-commit lessons import reported one entry skipped for having no rule.
 * **Decision:** the rule line was added in a follow-up commit on the same local records branch.
+
+## 2026-12-06 -- Extension outage: stale process record blocked startup
+* **Evidence:** ChatGPT's `control_status` failed internally. Local checks: port 18790 refused connections, the extension task had exited with code 2 since 2026-12-06 00:49 local, and its start printed `ORPHANS_UNRECONCILED`. The record `prc-d8b10f48b4c2f670` was an exited `cmd` command of 2026-12-03 (exit code 0); its pid 14168 now belongs to `FortiVPN.exe`, whose start time cannot be read, so the probe could not prove the record gone. The tunnel supervisor logged 249 consecutive failures because the tunnel's readiness probe through 18791 to the dead 18790 never passed.
+* **Decision:** following the recovery procedure in `docs/v2_2_ext/04_USER_GUIDE.md`, the record folder was copied and moved to `%LOCALAPPDATA%\Personal_DC_Ext\v2state\procs-evidence-20261206`, `run\unresolved-procs.json` was copied aside as `.corrupt-<timestamp>` and replaced by an empty registry, and the extension task was started. No process was killed and no code was changed. Afterwards `control_status` answers on 18790 and 18791 and the tunnel reports `ready`. The code gap is BL-24.
+* **Limits:** the cause of the 00:49 restart is not established; a call from ChatGPT itself was not made.

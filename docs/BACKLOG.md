@@ -168,3 +168,9 @@
 - **Finding:** the diff that runs with exclude pathspecs can detect renames differently from the `--name-status` listing; `verify_diff` then sees an unlisted patch header and refuses the whole diff (fails closed, nothing leaks).
 - **Recommended action:** derive the allowed headers from a listing taken with the same pathspecs, still refusing any protected name.
 - **Acceptance:** a test with such a change set returns the diff of the ordinary files.
+
+## BL-24 Extension refuses to start when a stale process record's pid is reused by an unreadable process
+- **State:** Open. Found 2026-12-06 after a 15-hour outage of the extension (ChatGPT saw `The tool failed internally`).
+- **Finding:** an exited command record from 2026-12-03 named pid 14168. Windows later gave that pid to `FortiVPN.exe`, whose start time cannot be read by the owner's account, so the probe answered "access denied", the sweep took the record as `ROOT_UNVERIFIED` and the backend refused to start (`ORPHANS_UNRECONCILED`). It repeated on every restart; the tunnel supervisor restarted the tunnel 249 times without effect.
+- **Recommended action:** treat a record whose command has ended (state `exited`, `ended_at` set) and whose pid now runs a different image as gone, without reading its start time; alert when the extension is down for more than a few minutes.
+- **Acceptance:** a test where the recorded pid is reused by a process that cannot be queried starts the backend; a live process with the recorded identity still blocks it.
