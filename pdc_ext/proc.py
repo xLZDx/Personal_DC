@@ -66,6 +66,55 @@ def terminate_job_verified(job: Any, settle_s: float = 1.0) -> bool:
         time.sleep(0.05)
 
 
+def _snapshot_create_time(pid: int) -> int | None:
+    """BL-24: creation time (FILETIME, 100 ns since 1601) of ``pid`` from the system process list
+    (NtQuerySystemInformation, class SystemProcessInformation). Unlike OpenProcess it needs no access to the
+    process, so it also answers for a process of another account (a VPN service, for example). Returns None
+    when the list cannot be read, the layout is not the known 64-bit one, or the pid is not listed."""
+    import ctypes
+    import struct
+    if ctypes.sizeof(ctypes.c_void_p) != 8:
+        return None
+    try:
+        nt = ctypes.WinDLL("ntdll", use_last_error=True)
+        size = 1 << 20
+        for _ in range(8):
+            buf = ctypes.create_string_buffer(size)
+            need = ctypes.c_ulong(0)
+            status = nt.NtQuerySystemInformation(5, buf, size, ctypes.byref(need))
+            if status == 0:
+                break
+            if (status & 0xFFFFFFFF) != 0xC0000004:  # STATUS_INFO_LENGTH_MISMATCH: grow and retry
+                return None
+            size = max(size * 2, int(need.value) + (1 << 16))
+        else:
+            return None
+        data = buf.raw
+        offset = 0
+        while offset + 88 <= len(data):
+            next_off = struct.unpack_from("<I", data, offset)[0]
+            create = struct.unpack_from("<q", data, offset + 32)[0]
+            unique_pid = struct.unpack_from("<Q", data, offset + 80)[0]
+            if unique_pid == int(pid):
+                return int(create)
+            if next_off == 0:
+                return None
+            offset += next_off
+    except Exception:
+        return None
+    return None
+
+
+def _unreadable_outcome(pid: int, created: int) -> str:
+    """The process could not be opened or queried. A different creation time in the system process list proves
+    the recorded process is gone and its pid was reused (identity_changed). An equal or unlisted time proves
+    nothing, so the outcome stays access_denied (unverified, treated as alive)."""
+    seen = _snapshot_create_time(pid)
+    if seen is not None and seen != int(created):
+        return "identity_changed"
+    return "access_denied"
+
+
 def probe_outcome(pid: int, created: int) -> str:
     """Verified, identity-aware classification of a process: exited | identity_changed |
     termination_failed (alive, same identity) | access_denied (cannot verify; treated as alive).
@@ -78,11 +127,11 @@ def probe_outcome(pid: int, created: int) -> str:
         err = ctypes.get_last_error()
         if err == 87:  # ERROR_INVALID_PARAMETER: no such process
             return "exited"
-        return "access_denied"  # ERROR_ACCESS_DENIED or anything else: unverified, never "gone"
+        return _unreadable_outcome(pid, created)  # ERROR_ACCESS_DENIED or anything else: never "gone" unless identity differs
     try:
         c, e, kt, ut = procs._FILETIME(), procs._FILETIME(), procs._FILETIME(), procs._FILETIME()
         if not k.GetProcessTimes(handle, c, e, kt, ut):
-            return "access_denied"
+            return _unreadable_outcome(pid, created)
         if c.value() != created:
             return "identity_changed"
         code = wintypes.DWORD(0)

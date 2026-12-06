@@ -696,3 +696,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the extension refused to start because a stale record's pid was reused by a process that could not be queried; the supervisor restarted only the tunnel, and nobody was told until the owner's ChatGPT session failed.
 - **Root cause**: the identity probe treats "cannot query" as "may be alive", and no alert exists for a long extension outage. Layer that missed it: author and reviewers (the pid-reuse case was not considered).
 - Rule next time: for every fail-closed startup refusal, add an alert for the outage and decide how an unreadable process is judged when its image differs from the record.
+
+## 2026-12-07 -- BL-24 fixed by a second source for the start time
+- **Kind**: SUCCESS
+- **Facts**: the system process list gives the start time of a process the owner's account cannot open, so a reused pid is told apart without relaxing the fail-closed rule.
+- **Why it worked**: the fix adds evidence instead of lowering the bar; a manual probe on pid 4 reproduced the unopenable case.
+- Rule next time: when a safety check fails on missing information, look for another source of the same fact before loosening the check.

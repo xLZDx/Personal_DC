@@ -170,7 +170,8 @@
 - **Acceptance:** a test with such a change set returns the diff of the ordinary files.
 
 ## BL-24 Extension refuses to start when a stale process record's pid is reused by an unreadable process
-- **State:** Open. Found 2026-12-06 after a 15-hour outage of the extension (ChatGPT saw `The tool failed internally`).
+- **State:** Code fix made 2026-12-07 on branch `fix/bl24-pid-reuse` (identity check only; the alert and a test are still open, see below). Found 2026-12-06 after a 15-hour outage of the extension (ChatGPT saw `The tool failed internally`).
 - **Finding:** an exited command record from 2026-12-03 named pid 14168. Windows later gave that pid to `FortiVPN.exe`, whose start time cannot be read by the owner's account, so the probe answered "access denied", the sweep took the record as `ROOT_UNVERIFIED` and the backend refused to start (`ORPHANS_UNRECONCILED`). It repeated on every restart; the tunnel supervisor restarted the tunnel 249 times without effect.
 - **Recommended action:** treat a record whose command has ended (state `exited`, `ended_at` set) and whose pid now runs a different image as gone, without reading its start time; alert when the extension is down for more than a few minutes.
 - **Acceptance:** a test where the recorded pid is reused by a process that cannot be queried starts the backend; a live process with the recorded identity still blocks it.
+- **Fix made:** when a recorded process cannot be opened, `pdc_ext/proc.py` now reads its start time from the system process list; a different start time means the pid was reused (`identity_changed`), an equal or missing one stays unverified. Nothing was weakened for a live process with the recorded identity. Still open: the extension-down alert, and an automated test of the two acceptance cases (NOT_RUN, the operator banned pytest).
