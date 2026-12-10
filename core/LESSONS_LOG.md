@@ -702,3 +702,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the system process list gives the start time of a process the owner's account cannot open, so a reused pid is told apart without relaxing the fail-closed rule.
 - **Why it worked**: the fix adds evidence instead of lowering the bar; a manual probe on pid 4 reproduced the unopenable case.
 - Rule next time: when a safety check fails on missing information, look for another source of the same fact before loosening the check.
+
+## 2026-12-10 -- Reviewer agents launched before a pause produced nothing
+- **Kind**: SHORTCOMING
+- **Facts**: two reviewer agents started on 2026-12-09 left empty output files; the work waited a day before this was noticed and they were relaunched.
+- **Root cause**: the session paused and the agents did not survive it; nobody checked their output files. Layer that missed it: author.
+- Rule next time: after any pause, check the size and time of each background agent's output file before reporting that you are waiting for it.

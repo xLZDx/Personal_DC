@@ -718,3 +718,7 @@ Durable decisions and evidence only. Newest entries at the bottom. Full per-comm
 * **Evidence:** manual probe, no pytest: own pid start time equal to GetProcessTimes; pid 4 (not openable) found in the list, wrong time gives `identity_changed`, right time stays `access_denied`, absent pid gives None.
 * **Limits:** no automated test, no extension-down alert, not deployed to production, not reviewed.
 * **Ledger:** the fix is task PDC-BL24-01 in sprint S10 (branch `fix/bl24-pid-reuse`); the commit was re-created to carry the `Task:` trailer. Owner ordered push and production update on 2026-12-09.
+
+## 2026-12-10 -- BL-24 review fixes
+* **Evidence:** fresh python-reviewer and reliability-reviewer found no BLOCKER/MAJOR; 9 MINOR in total. Manual probe after the fixes (no pytest): self-check trusted True; pid 4 wrong time -> identity_changed, right time -> access_denied, created 0 -> access_denied; own pid right -> termination_failed, wrong -> identity_changed; absent pid -> exited.
+* **Decision:** fixed now: stale docstring of `probe_outcome`, explicit ctypes signature of `NtQuerySystemInformation`, a once-per-process self-check (the system-list time of the own pid must equal GetProcessTimes, else the fallback is off), a plausibility bound `0 < time <= now`, and `created <= 0` stays unverified. Deferred to the backlog: logging why the snapshot failed, one snapshot per pass instead of per probe, and the automated acceptance test (pytest banned by the operator).

@@ -77,11 +77,14 @@ def _snapshot_create_time(pid: int) -> int | None:
         return None
     try:
         nt = ctypes.WinDLL("ntdll", use_last_error=True)
+        query = nt.NtQuerySystemInformation
+        query.restype = ctypes.c_long
+        query.argtypes = [ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong)]
         size = 1 << 20
         for _ in range(8):
             buf = ctypes.create_string_buffer(size)
             need = ctypes.c_ulong(0)
-            status = nt.NtQuerySystemInformation(5, buf, size, ctypes.byref(need))
+            status = query(5, buf, size, ctypes.byref(need))
             if status == 0:
                 break
             if (status & 0xFFFFFFFF) != 0xC0000004:  # STATUS_INFO_LENGTH_MISMATCH: grow and retry
@@ -105,12 +108,31 @@ def _snapshot_create_time(pid: int) -> int | None:
     return None
 
 
+_SNAPSHOT_TRUSTED: bool | None = None  # None until the self-check below has run once
+
+
+def _snapshot_trusted() -> bool:
+    """The system-list reader is used only when it returns, for this very process, exactly the creation time
+    GetProcessTimes gives. A different Windows layout therefore disables the fallback instead of misreading it."""
+    global _SNAPSHOT_TRUSTED
+    if _SNAPSHOT_TRUSTED is None:
+        try:
+            own = procs.creation_time(os.getpid())
+            _SNAPSHOT_TRUSTED = bool(own) and _snapshot_create_time(os.getpid()) == own
+        except Exception:
+            _SNAPSHOT_TRUSTED = False
+    return _SNAPSHOT_TRUSTED
+
+
 def _unreadable_outcome(pid: int, created: int) -> str:
     """The process could not be opened or queried. A different creation time in the system process list proves
-    the recorded process is gone and its pid was reused (identity_changed). An equal or unlisted time proves
-    nothing, so the outcome stays access_denied (unverified, treated as alive)."""
+    the recorded process is gone and its pid was reused (identity_changed). An equal or unlisted time, an
+    invalid recorded time or an untrusted reader proves nothing, so the outcome stays access_denied."""
+    if int(created) <= 0 or not _snapshot_trusted():
+        return "access_denied"
     seen = _snapshot_create_time(pid)
-    if seen is not None and seen != int(created):
+    now = time.time_ns() // 100 + 116444736000000000  # current time as FILETIME (100 ns since 1601)
+    if seen is not None and 0 < seen <= now and seen != int(created):
         return "identity_changed"
     return "access_denied"
 
@@ -118,7 +140,8 @@ def _unreadable_outcome(pid: int, created: int) -> str:
 def probe_outcome(pid: int, created: int) -> str:
     """Verified, identity-aware classification of a process: exited | identity_changed |
     termination_failed (alive, same identity) | access_denied (cannot verify; treated as alive).
-    Unlike ``procs.is_alive`` an unopenable or unqueryable process is never reported as gone."""
+    Unlike ``procs.is_alive`` an unopenable or unqueryable process is never reported as gone, unless the
+    system process list shows a different creation time for its pid (BL-24: the pid was reused)."""
     import ctypes
     from ctypes import wintypes
     k = procs.k32()
