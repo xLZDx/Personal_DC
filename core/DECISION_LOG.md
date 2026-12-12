@@ -722,3 +722,7 @@ Durable decisions and evidence only. Newest entries at the bottom. Full per-comm
 ## 2026-12-10 -- BL-24 review fixes
 * **Evidence:** fresh python-reviewer and reliability-reviewer found no BLOCKER/MAJOR; 9 MINOR in total. Manual probe after the fixes (no pytest): self-check trusted True; pid 4 wrong time -> identity_changed, right time -> access_denied, created 0 -> access_denied; own pid right -> termination_failed, wrong -> identity_changed; absent pid -> exited.
 * **Decision:** fixed now: stale docstring of `probe_outcome`, explicit ctypes signature of `NtQuerySystemInformation`, a once-per-process self-check (the system-list time of the own pid must equal GetProcessTimes, else the fallback is off), a plausibility bound `0 < time <= now`, and `created <= 0` stays unverified. Deferred to the backlog: logging why the snapshot failed, one snapshot per pass instead of per probe, and the automated acceptance test (pytest banned by the operator).
+
+## 2026-12-13 -- BL-24: a temporary self-check failure is no longer cached
+* **Evidence:** python-reviewer on 105c29c: no BLOCKER/MAJOR, MINOR-1 said a failed first self-check switched the fallback off until restart. Manual probe after the fix (no pytest): trusted True and cached; a failed read returns False and stays uncached; a retry returns True; a real layout mismatch returns False and is cached; pid 4 wrong time -> identity_changed, right time -> access_denied, created 0 -> access_denied.
+* **Decision:** `_snapshot_trusted` caches only a result where both times were read.

@@ -708,3 +708,9 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: two reviewer agents started on 2026-12-09 left empty output files; the work waited a day before this was noticed and they were relaunched.
 - **Root cause**: the session paused and the agents did not survive it; nobody checked their output files. Layer that missed it: author.
 - Rule next time: after any pause, check the size and time of each background agent's output file before reporting that you are waiting for it.
+
+## 2026-12-13 -- A cached safety self-check must not cache a temporary failure
+- **Kind**: SHORTCOMING
+- **Facts**: the first version of the self-check cached False after any read failure, which would have switched the BL-24 fix off until a restart.
+- **Root cause**: the author treated every failure as a verdict. Layer that caught it: python-reviewer.
+- Rule next time: cache a check result only when every input was read; a failed read is retried, never remembered.

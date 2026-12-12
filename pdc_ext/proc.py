@@ -115,12 +115,16 @@ def _snapshot_trusted() -> bool:
     """The system-list reader is used only when it returns, for this very process, exactly the creation time
     GetProcessTimes gives. A different Windows layout therefore disables the fallback instead of misreading it."""
     global _SNAPSHOT_TRUSTED
-    if _SNAPSHOT_TRUSTED is None:
-        try:
-            own = procs.creation_time(os.getpid())
-            _SNAPSHOT_TRUSTED = bool(own) and _snapshot_create_time(os.getpid()) == own
-        except Exception:
-            _SNAPSHOT_TRUSTED = False
+    if _SNAPSHOT_TRUSTED is not None:
+        return _SNAPSHOT_TRUSTED
+    try:
+        own = procs.creation_time(os.getpid())
+        seen = _snapshot_create_time(os.getpid())
+    except Exception:
+        return False  # a temporary failure is not cached: the next probe tries again
+    if not own or seen is None:
+        return False  # a value could not be read: not cached either
+    _SNAPSHOT_TRUSTED = seen == own  # cached only when both were read: a real match, or a real layout mismatch
     return _SNAPSHOT_TRUSTED
 
 
