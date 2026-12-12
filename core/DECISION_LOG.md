@@ -693,3 +693,36 @@ Durable decisions and evidence only. Newest entries at the bottom. Full per-comm
 ## 2026-12-05 -- S9: git data folders are skipped only where git keeps them
 * **Evidence:** security-reviewer on d55a7eb, reading only: the push-gate finding is closed; 0 BLOCKER, 0 MAJOR, 1 MINOR: `objects`, `refs` and `logs` were skipped at any depth inside `.git`.
 * **Decision:** the skip applies only directly in `.git` or in a folder directly in `.git/modules`; elsewhere they are inspected. Behaviour was not checked by a run.
+
+## 2026-12-05 -- S9: merged by the operator's order and closed without a run
+* **Evidence:** GPT-PM APPROVE for head 73b306434098c62d6e516893525ea2967461f045 (request 48ac8a93-b0c1-439d-a539-d84823a443a3, reply 689f6053-df55-44bc-a4ac-50a0d1dc14d6); push-gate review 61c3e96f-b38e-4f47-8058-5b87c53099aa APPROVE with 0 BLOCKER, 0 MAJOR, 1 MINOR. PR #9 was first left open (the recommended option, auto-accepted while the operator was silent). The operator then ordered in chat to close and merge. PR #9 was merged with the approved head matched: merge commit dc8eed4dd7e7578b357cda1edde4bca3625127b3, state MERGED, no pending auto-merge.
+* **Decision:** sprint S9 is closed with `--force`: task PDC-PROD-01 is not `done` because its verification is NOT_RUN. Production was not updated; that needs the owner's separate approval. The main checkout stays on its own branch with its uncommitted files. This record sits on the local branch `records/s9-close` and goes to main with the next sprint.
+* **Open:** the one GPT-PM MINOR (an outdated expectation in `tests_ext/test_ext72_pm_s9_round3.py` that an existing `prod.env` stays writable) and BL-19 to BL-23 in `docs/BACKLOG.md`.
+
+## 2026-12-05 -- Production and the extension updated to main dc8eed4
+* **Evidence:** the owner approved in chat. Backup `%LOCALAPPDATA%\Personal_DC\backups\20261205-114150_eecb5ca36b` verified PASS (1210 files, 0 mismatches); the merged modules imported in an isolated folder. Extension tasks stopped, runtime swapped, tasks started; the production backend was stopped by PID and its supervisor restarted backend and tunnel (backend ready 11:43:56, tunnel ready 11:43:57 local). Live probes: no token and a wrong token get 401; 108 tools listed; `health` ok on 18790 and 18791; `aeve_tools_list` returned COMPLETE; a dummy text file was read; a dummy `.claude/settings.json` was refused with SENSITIVE_FILE_READ_REFUSED; a `cmd` echo ran without approval with exit code 0; tunnel `/healthz` live, `/readyz` ready. Not probed: a call from ChatGPT itself, deletion and staging protections, large transfers, H3 freeze and receipt.
+* **Decision:** the main checkout moved from `sprint/v22-ext-s1` (eecb5ca) to `main`; its uncommitted files are kept in `git stash` entry "pre-promotion 2026-12-05 production uncommitted (eecb5ca)".
+* **Rollback:** extension: stop tasks `Personal_DC_Ext_Proxy` and `Personal_DC_Ext_Backend`, rename `D:\Personal_DC_Ext_runtime\app` aside, rename `app.prev-28d4e4e` back to `app`, start the tasks. Production: in `D:\Repo\Personal_DC` run `git switch sprint/v22-ext-s1`, then `git stash pop`, then stop the `personal_dc.server` process; the supervisor restarts it.
+
+## 2026-12-05 -- Rule line added to the production update lesson
+* **Evidence:** the post-commit lessons import reported one entry skipped for having no rule.
+* **Decision:** the rule line was added in a follow-up commit on the same local records branch.
+
+## 2026-12-06 -- Extension outage: stale process record blocked startup
+* **Evidence:** ChatGPT's `control_status` failed internally. Local checks: port 18790 refused connections, the extension task had exited with code 2 since 2026-12-06 00:49 local, and its start printed `ORPHANS_UNRECONCILED`. The record `prc-d8b10f48b4c2f670` was an exited `cmd` command of 2026-12-03 (exit code 0); its pid 14168 now belongs to `FortiVPN.exe`, whose start time cannot be read, so the probe could not prove the record gone. The tunnel supervisor logged 249 consecutive failures because the tunnel's readiness probe through 18791 to the dead 18790 never passed.
+* **Decision:** following the recovery procedure in `docs/v2_2_ext/04_USER_GUIDE.md`, the record folder was copied and moved to `%LOCALAPPDATA%\Personal_DC_Ext\v2state\procs-evidence-20261206`, `run\unresolved-procs.json` was copied aside as `.corrupt-<timestamp>` and replaced by an empty registry, and the extension task was started. No process was killed and no code was changed. Afterwards `control_status` answers on 18790 and 18791 and the tunnel reports `ready`. The code gap is BL-24.
+* **Limits:** the cause of the 00:49 restart is not established; a call from ChatGPT itself was not made.
+
+## 2026-12-07 -- BL-24: judge an unreadable process by its start time from the system list
+* **Decision:** on the owner's "Меняй", `probe_outcome` in `pdc_ext/proc.py` falls back to `NtQuerySystemInformation` for the start time when OpenProcess or GetProcessTimes is refused. A different time returns `identity_changed`; an equal or unlisted pid stays `access_denied`. Rejected: treating every unreadable pid as gone (would let a hidden live orphan pass), and judging by command state alone.
+* **Evidence:** manual probe, no pytest: own pid start time equal to GetProcessTimes; pid 4 (not openable) found in the list, wrong time gives `identity_changed`, right time stays `access_denied`, absent pid gives None.
+* **Limits:** no automated test, no extension-down alert, not deployed to production, not reviewed.
+* **Ledger:** the fix is task PDC-BL24-01 in sprint S10 (branch `fix/bl24-pid-reuse`); the commit was re-created to carry the `Task:` trailer. Owner ordered push and production update on 2026-12-09.
+
+## 2026-12-10 -- BL-24 review fixes
+* **Evidence:** fresh python-reviewer and reliability-reviewer found no BLOCKER/MAJOR; 9 MINOR in total. Manual probe after the fixes (no pytest): self-check trusted True; pid 4 wrong time -> identity_changed, right time -> access_denied, created 0 -> access_denied; own pid right -> termination_failed, wrong -> identity_changed; absent pid -> exited.
+* **Decision:** fixed now: stale docstring of `probe_outcome`, explicit ctypes signature of `NtQuerySystemInformation`, a once-per-process self-check (the system-list time of the own pid must equal GetProcessTimes, else the fallback is off), a plausibility bound `0 < time <= now`, and `created <= 0` stays unverified. Deferred to the backlog: logging why the snapshot failed, one snapshot per pass instead of per probe, and the automated acceptance test (pytest banned by the operator).
+
+## 2026-12-13 -- BL-24: a temporary self-check failure is no longer cached
+* **Evidence:** python-reviewer on 105c29c: no BLOCKER/MAJOR, MINOR-1 said a failed first self-check switched the fallback off until restart. Manual probe after the fix (no pytest): trusted True and cached; a failed read returns False and stays uncached; a retry returns True; a real layout mismatch returns False and is cached; pid 4 wrong time -> identity_changed, right time -> access_denied, created 0 -> access_denied.
+* **Decision:** `_snapshot_trusted` caches only a result where both times were read.

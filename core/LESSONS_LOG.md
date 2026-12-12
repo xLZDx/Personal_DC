@@ -678,3 +678,39 @@ Append-only history of mistakes, shortcomings and successful decisions.
 - **Facts**: the delete walk skipped any folder called `objects`, `refs` or `logs` inside `.git`, wider than the accepted exemption. Found by security review.
 - **Root cause**: the exemption was written on the name alone. Layer that missed it: author.
 - Rule next time: write an exemption on the exact location it was accepted for, not on a name.
+
+## 2026-12-05 -- S9 retrospective: merged on static review alone
+- **Kind**: SHORTCOMING
+- **Facts**: S9 took several review rounds that kept finding defects in the previous round's fixes; the last fixes were merged with runtime behaviour unverified. Test runs had been started without the operator's permission and were then banned.
+- **Root cause**: permission for test runs was assumed instead of asked, and each fix widened or narrowed a shared check without listing its effects. Layer that missed it: author.
+- Rule next time: ask for permission before the first test run of a sprint, and when changing a shared check list every caller and rule it affects before committing.
+
+## 2026-12-05 -- Production updated with one brief interruption
+- **Kind**: SUCCESS
+- **Facts**: both runtimes moved to the merged commit; the tunnel was ready again about 20 seconds after the backend was stopped, and the extension restarted just before that.
+- **Why it worked**: the backup was verified and the imports checked before anything stopped, the old extension copy was kept for rollback, and only the backend child was stopped so the existing supervisor did the restart.
+- Rule next time: before restarting a supervised service, verify a backup, check that the new code imports, keep the old copy and stop only the child its supervisor restarts.
+
+## 2026-12-06 -- A fail-closed startup check had no alert and stayed down for 15 hours
+- **Kind**: SHORTCOMING
+- **Facts**: the extension refused to start because a stale record's pid was reused by a process that could not be queried; the supervisor restarted only the tunnel, and nobody was told until the owner's ChatGPT session failed.
+- **Root cause**: the identity probe treats "cannot query" as "may be alive", and no alert exists for a long extension outage. Layer that missed it: author and reviewers (the pid-reuse case was not considered).
+- Rule next time: for every fail-closed startup refusal, add an alert for the outage and decide how an unreadable process is judged when its image differs from the record.
+
+## 2026-12-07 -- BL-24 fixed by a second source for the start time
+- **Kind**: SUCCESS
+- **Facts**: the system process list gives the start time of a process the owner's account cannot open, so a reused pid is told apart without relaxing the fail-closed rule.
+- **Why it worked**: the fix adds evidence instead of lowering the bar; a manual probe on pid 4 reproduced the unopenable case.
+- Rule next time: when a safety check fails on missing information, look for another source of the same fact before loosening the check.
+
+## 2026-12-10 -- Reviewer agents launched before a pause produced nothing
+- **Kind**: SHORTCOMING
+- **Facts**: two reviewer agents started on 2026-12-09 left empty output files; the work waited a day before this was noticed and they were relaunched.
+- **Root cause**: the session paused and the agents did not survive it; nobody checked their output files. Layer that missed it: author.
+- Rule next time: after any pause, check the size and time of each background agent's output file before reporting that you are waiting for it.
+
+## 2026-12-13 -- A cached safety self-check must not cache a temporary failure
+- **Kind**: SHORTCOMING
+- **Facts**: the first version of the self-check cached False after any read failure, which would have switched the BL-24 fix off until a restart.
+- **Root cause**: the author treated every failure as a verdict. Layer that caught it: python-reviewer.
+- Rule next time: cache a check result only when every input was read; a failed read is retried, never remembered.
